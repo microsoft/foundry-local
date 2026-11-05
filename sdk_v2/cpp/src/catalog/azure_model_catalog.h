@@ -42,6 +42,9 @@ class AzureModelCatalog : public RemoteModelCatalog {
   virtual std::unique_ptr<ICatalogClient> CreateCatalogClient(const std::string& url,
                                                               const std::string& filter) const;
   std::string GetModelPath(const ModelInfo& info, Query query) const override;
+  VariantEligibility MakeVariantEligibility() const override;
+  VariantEligibility MakeVariantVisibility() const override;
+  void FilterCapacityIncompatibleModels(std::vector<Model>& models) const override;
   void RefreshRetainedVariantCache(Model& model) const override;
 
  private:
@@ -59,6 +62,8 @@ class AzureModelCatalog : public RemoteModelCatalog {
 
   static constexpr const char* kDefaultCatalogUrl = Configuration::kDefaultCatalogUrl;
   static constexpr const char* kDefaultCatalogFilter = Configuration::kDefaultCatalogFilter;
+
+  VariantEligibility MakeCompatibilityPredicate(bool capacity_only) const;
 
   CatalogResult GetLiveCatalogOrLocalSnapshot(const std::vector<std::string>& cached_model_ids) const;
   std::vector<std::pair<std::string, std::optional<std::string>>> catalog_urls_;

@@ -4,7 +4,10 @@
 #include "catalog/azure_catalog_client.h"
 #include "catalog/catalog_cache.h"
 #include "catalog/catalog_client.h"
+#include "catalog/capacity_compatibility.h"
 #include "catalog/local_model_scanner.h"
+#include "inferencing/execution_provider.h"
+#include "inferencing/generative/genai_config.h"
 #include "model.h"
 #include "model_info.h"
 #include "telemetry/telemetry.h"
@@ -14,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <iterator>
 #include <mutex>
 #include <unordered_map>
@@ -159,6 +163,113 @@ AzureModelCatalog::AzureModelCatalog(std::vector<std::pair<std::string, std::opt
 
 AzureModelCatalog::~AzureModelCatalog() = default;
 
+BaseModelCatalog::VariantEligibility AzureModelCatalog::MakeVariantEligibility() const {
+  return MakeCompatibilityPredicate(false);
+}
+
+BaseModelCatalog::VariantEligibility AzureModelCatalog::MakeVariantVisibility() const {
+  return [this, compatible = VariantEligibility{}](const Model& variant) mutable {
+    if (variant.Info().device_type != DeviceType::kGPU ||
+        !variant.Info().GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT)) {
+      return true;
+    }
+    if (!compatible) {
+      compatible = MakeCompatibilityPredicate(true);
+    }
+    return compatible(variant);
+  };
+}
+
+BaseModelCatalog::VariantEligibility AzureModelCatalog::MakeCompatibilityPredicate(bool capacity_only) const {
+  std::unordered_set<std::string> providers;
+  for (const auto& [device, eps] : CatalogDevices().GetAvailableDevicesToEPs()) {
+    for (const auto& ep : eps) {
+      providers.insert(ToLower(EPUtils::NormalizeRegistrationName(ep)));
+    }
+  }
+
+  std::unordered_map<std::string, std::vector<DeviceCapacity>> capacities;
+  for (auto& [provider, devices] : CatalogDevices().GetDeviceCapacities()) {
+    auto& target = capacities[ToLower(EPUtils::NormalizeRegistrationName(provider))];
+    target.insert(target.end(), devices.begin(), devices.end());
+  }
+
+  // Cache config requirements only within this pass so artifact edits and provider changes are seen on refresh.
+  return [this, capacity_only, providers = std::move(providers), capacities = std::move(capacities),
+          configured_providers = std::unordered_map<std::string, std::optional<std::string>>{}](
+             const Model& variant) mutable {
+    const auto& info = variant.Info();
+    ModelCapacityRequirements requirements;
+    if (const auto* bytes = info.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT); bytes && *bytes >= 0) {
+      requirements.minimum_vram_bytes = static_cast<uint64_t>(*bytes);
+    }
+    if (capacity_only && (info.device_type != DeviceType::kGPU || !requirements.minimum_vram_bytes)) {
+      return true;
+    }
+    const auto meets_capacity = [&](const std::string& provider) {
+      const auto found = capacities.find(provider);
+      return MeetsCapacityRequirements(info.device_type == DeviceType::kGPU, requirements,
+                                       found == capacities.end() ? std::span<const DeviceCapacity>{} : found->second);
+    };
+    if (info.model_id.find("generic-gpu") != std::string::npos &&
+        (providers.contains("cudaexecutionprovider") || providers.contains("webgpuexecutionprovider"))) {
+      return (providers.contains("cudaexecutionprovider") && meets_capacity("cudaexecutionprovider")) ||
+             (providers.contains("webgpuexecutionprovider") && meets_capacity("webgpuexecutionprovider"));
+    }
+
+    auto provider = info.execution_provider;
+    if (provider.empty()) {
+      const auto local_path = variant.LocalPathSnapshot();
+      if (!local_path.empty()) {
+        auto [entry, inserted] = configured_providers.try_emplace(local_path);
+        if (inserted) {
+          try {
+            const auto config_path = std::filesystem::path(local_path) / "genai_config.json";
+            entry->second = GenAIConfig::LoadFromFile(config_path.string()).DefaultProvider();
+          } catch (const std::exception& ex) {
+            logger_.Log(LogLevel::Warning,
+                        fmt::format("Cannot determine execution provider for model '{}': {}", info.model_id, ex.what()));
+          }
+        }
+
+        if (!entry->second) {
+          return capacity_only;
+        }
+
+        provider = *entry->second;
+      }
+    }
+
+    if (provider.empty()) {
+      provider = EPUtils::RequiredEpForModelId(info.model_id);
+    }
+
+    provider = ToLower(EPUtils::NormalizeRegistrationName(provider));
+    return (capacity_only || provider.empty() || provider == "cpuexecutionprovider" || providers.contains(provider)) &&
+           meets_capacity(provider);
+  };
+}
+
+void AzureModelCatalog::FilterCapacityIncompatibleModels(std::vector<Model>& models) const {
+  const bool has_requirements = std::any_of(models.begin(), models.end(), [](const Model& model) {
+    return model.Info().device_type == DeviceType::kGPU &&
+           model.Info().GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT) != nullptr;
+  });
+  if (!has_requirements) {
+    return;
+  }
+  auto compatible = MakeCompatibilityPredicate(true);
+  std::erase_if(models, [&](const Model& model) {
+    if (compatible(model)) {
+      return false;
+    }
+    logger_.Log(LogLevel::Information,
+                fmt::format("Catalog: filtering variant '{}' because its minimum total GPU VRAM exceeds capacity.",
+                            model.Info().model_id));
+    return true;
+  });
+}
+
 std::unique_ptr<ICatalogClient> AzureModelCatalog::CreateCatalogClient(const std::string& url,
                                                                        const std::string& filter) const {
   return MakeCatalogClient(url, filter, CatalogDevices(), logger_, cache_dir_);
@@ -209,7 +320,10 @@ AzureModelCatalog::CatalogResult AzureModelCatalog::GetLiveCatalogOrLocalSnapsho
 }
 
 std::string AzureModelCatalog::GetModelPath(const ModelInfo& info, Query query) const {
-  if (query == Query::History) return {};
+  if (query == Query::History) {
+    return {};
+  }
+
   std::lock_guard lock(paths_mutex_);
   const auto found = scanned_local_models_.find(info.model_id);
   return found == scanned_local_models_.end() ? std::string{} : found->second;

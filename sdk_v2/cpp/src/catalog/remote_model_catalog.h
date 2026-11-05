@@ -30,7 +30,7 @@ class RemoteModelCatalog : public BaseModelCatalog {
   std::vector<Model> FetchModelsByIds(const std::vector<std::string>& ids) const final;
   std::vector<Model> FetchModelVersions(const std::string& alias, const std::string& name,
                                        int max_versions) const final;
-  VariantEligibility MakeVariantEligibility() const final;
+  VariantEligibility MakeVariantEligibility() const override;
 
   virtual std::vector<ModelInfo> FetchModelInfos() const = 0;
   virtual std::optional<std::vector<ModelInfo>> FetchLookupModelInfos() const { return std::nullopt; }
@@ -39,6 +39,7 @@ class RemoteModelCatalog : public BaseModelCatalog {
                                                        int max_versions) const = 0;
   virtual std::string GetModelPath(const ModelInfo& info, Query query) const = 0;
   virtual bool RequiresCompletedCache() const { return false; }
+  virtual void FilterCapacityIncompatibleModels(std::vector<Model>&) const {}
 
   std::vector<Model> CreateModels(const std::vector<ModelInfo>& infos, Query query = Query::Exact) const;
   bool IsModelCompatible(const ModelInfo& info) const;

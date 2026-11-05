@@ -49,6 +49,11 @@ class RemoteModelCatalog::Devices final : public IEpDetector {
     return hosted_ ? *hosted_ : local_.GetAvailableDevicesToEPs();
   }
 
+  std::map<std::string, std::vector<DeviceCapacity>> GetDeviceCapacities() const override {
+    std::lock_guard lock(mutex_);
+    return hosted_ ? std::map<std::string, std::vector<DeviceCapacity>>{} : local_.GetDeviceCapacities();
+  }
+
   bool Set(std::map<std::string, std::vector<std::string>> devices) {
     std::lock_guard lock(mutex_);
     if (hosted_ && *hosted_ == devices) return false;
@@ -97,6 +102,7 @@ std::vector<Model> RemoteModelCatalog::CreateModels(const std::vector<ModelInfo>
     if (eligible && !eligible(model)) continue;
     models.push_back(std::move(model));
   }
+  FilterCapacityIncompatibleModels(models);
   return models;
 }
 

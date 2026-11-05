@@ -108,6 +108,7 @@ class BaseModelCatalog : public ICatalog {
   /// Each selection pass uses one provider snapshot; an empty predicate makes every variant eligible.
   using VariantEligibility = std::function<bool(const Model&)>;
   virtual VariantEligibility MakeVariantEligibility() const { return {}; }
+  virtual VariantEligibility MakeVariantVisibility() const { return {}; }
 
   virtual bool ShouldRethrowFetchErrors() const { return false; }
 
