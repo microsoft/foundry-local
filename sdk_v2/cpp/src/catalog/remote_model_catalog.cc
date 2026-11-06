@@ -102,7 +102,9 @@ std::vector<Model> RemoteModelCatalog::CreateModels(const std::vector<ModelInfo>
     if (eligible && !eligible(model)) continue;
     models.push_back(std::move(model));
   }
-  FilterCapacityIncompatibleModels(models);
+  if (query == Query::History) {
+    FilterCapacityIncompatibleModels(models);
+  }
   return models;
 }
 
