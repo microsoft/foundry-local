@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #include "download/download_manager.h"
 #include "catalog/non_generative_package.h"
+#include "http/model_http_transport.h"
 #include "platform/cross_process_file_lock.h"
 #include "download/inference_model_writer.h"
 #include "exception.h"
@@ -269,7 +270,8 @@ DownloadManager::DownloadManager(std::string cache_directory, std::string_view c
                                  ILogger& logger, ITelemetry& telemetry, bool disable_region_fallback,
                                  std::unique_ptr<ModelRegistryClient> registry_client,
                                  std::unique_ptr<IBlobDownloader> blob_downloader,
-                                 std::function<ModelContainer(const ModelInfo&)> artifact_resolver)
+                                 std::function<ModelContainer(const ModelInfo&)> artifact_resolver,
+                                 std::shared_ptr<http::ModelHttpTransport> model_http_transport)
     : cache_directory_(std::move(cache_directory)),
       config_region_(NormalizeConfiguredRegion(catalog_region)),
       max_concurrency_(max_concurrency),
@@ -277,8 +279,9 @@ DownloadManager::DownloadManager(std::string cache_directory, std::string_view c
       registry_client_(registry_client ? std::move(registry_client)
                                        : std::make_unique<ModelRegistryClient>(
                                              kDefaultRegistryRegion, logger,
-                                             std::make_unique<RegionFallback>(logger, !disable_region_fallback))),
-      blob_downloader_(blob_downloader ? std::move(blob_downloader) : std::make_unique<AzureBlobDownloader>(logger)),
+                                             std::make_unique<RegionFallback>(logger, !disable_region_fallback),
+                                             HttpGetResponseFn{}, model_http_transport)),
+      blob_downloader_(blob_downloader ? std::move(blob_downloader) : std::make_unique<AzureBlobDownloader>(logger, model_http_transport ? model_http_transport->AzureTransport() : nullptr)),
       artifact_resolver_(std::move(artifact_resolver)),
       telemetry_(telemetry) {}
 

@@ -73,7 +73,7 @@ inline uint32_t api_version() {
     for (uint32_t candidate = FOUNDRY_LOCAL_API_VERSION; candidate >= 2; --candidate) {
       if (FoundryLocalGetApi(candidate)) return candidate;
     }
-    throw std::runtime_error("Foundry Local runtime does not support API versions 4, 3 or 2");
+    throw std::runtime_error("Foundry Local runtime does not support API versions 5, 4, 3 or 2");
   }();
   return version;
 }
@@ -293,6 +293,11 @@ class Configuration {
   /// Optional. Use the packaged native shared host instead of in-process execution. Defaults to false.
   /// Requires an API v3 runtime when enabled. Cannot be combined with SetExternalServiceUrl.
   Configuration& SetUseSharedHost(bool enabled);
+
+  /// Optional. Override model HTTP transport; nullptr restores the default. Requires an API v4 runtime.
+  /// Copies the validated table and retains its context; already-created managers keep their transport snapshot.
+  /// See flHttpTransport for callback, cancellation, timeout, and request/response lifetime requirements.
+  Configuration& SetModelHttpTransport(const flHttpTransport* transport);
 
   /// Optional. Azure region for the model registry download endpoint.
   /// Defaults to "centralus" when not set.
