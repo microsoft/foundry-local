@@ -51,13 +51,48 @@ class RemoteModelCatalog::Devices final : public IEpDetector {
 
   std::map<std::string, std::vector<DeviceCapacity>> GetDeviceCapacities() const override {
     std::lock_guard lock(mutex_);
-    return hosted_ ? std::map<std::string, std::vector<DeviceCapacity>>{} : local_.GetDeviceCapacities();
+    if (!hosted_) {
+      return local_.GetDeviceCapacities();
+    }
+
+    std::map<std::string, std::vector<DeviceCapacity>> capacities;
+    for (const auto& target : execution_targets_) {
+      capacities[target.provider].push_back(target.capacity);
+    }
+
+    return capacities;
   }
 
-  bool Set(std::map<std::string, std::vector<std::string>> devices) {
+  std::vector<ExecutionTarget> GetExecutionTargets() const override {
     std::lock_guard lock(mutex_);
-    if (hosted_ && *hosted_ == devices) return false;
+    if (!hosted_) {
+      return local_.GetExecutionTargets();
+    }
+
+    auto targets = execution_targets_;
+    for (const auto& [type, providers] : *hosted_) {
+      for (const auto& provider : providers) {
+        if (std::none_of(targets.begin(), targets.end(), [&](const auto& target) {
+              return ToLower(EPUtils::NormalizeRegistrationName(target.provider)) ==
+                     ToLower(EPUtils::NormalizeRegistrationName(provider));
+            })) {
+          targets.push_back({provider, 0, type, {}});
+        }
+      }
+    }
+
+    return targets;
+  }
+
+  bool Set(std::map<std::string, std::vector<std::string>> devices,
+           std::vector<ExecutionTarget> execution_targets) {
+    std::lock_guard lock(mutex_);
+    if (hosted_ && *hosted_ == devices && execution_targets_ == execution_targets) {
+      return false;
+    }
+
     hosted_ = std::move(devices);
+    execution_targets_ = std::move(execution_targets);
     return true;
   }
 
@@ -65,6 +100,7 @@ class RemoteModelCatalog::Devices final : public IEpDetector {
   const IEpDetector& local_;
   mutable std::mutex mutex_;
   std::optional<std::map<std::string, std::vector<std::string>>> hosted_;
+  std::vector<ExecutionTarget> execution_targets_;
 };
 
 RemoteModelCatalog::RemoteModelCatalog(std::string name, CatalogType type, ModelFactory factory,
@@ -74,8 +110,11 @@ RemoteModelCatalog::RemoteModelCatalog(std::string name, CatalogType type, Model
 
 RemoteModelCatalog::~RemoteModelCatalog() = default;
 
-void RemoteModelCatalog::SetRuntimeDevices(std::map<std::string, std::vector<std::string>> devices) {
-  if (devices_->Set(std::move(devices))) InvalidateCache();
+void RemoteModelCatalog::SetRuntimeDevices(std::map<std::string, std::vector<std::string>> devices,
+                                          std::vector<ExecutionTarget> execution_targets) {
+  if (devices_->Set(std::move(devices), std::move(execution_targets))) {
+    InvalidateCache();
+  }
 }
 
 const IEpDetector& RemoteModelCatalog::CatalogDevices() const { return *devices_; }
