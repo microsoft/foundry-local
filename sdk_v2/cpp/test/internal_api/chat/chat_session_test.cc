@@ -5,6 +5,7 @@
 // Integration tests run actual inference against the shared test model.
 
 #include "inferencing/generative/chat/chat_session.h"
+#include "inferencing/generative/chat/inference_failure.h"
 #include "inferencing/generative/chat/chat_generator.h"
 #include "inferencing/generative/chat/chat_template.h"
 #include "inferencing/generative/chat/onnx_chat_generator.h"
@@ -37,6 +38,7 @@
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <ort_genai.h>
 
 #include <algorithm>
 #include <array>
@@ -1916,7 +1918,8 @@ class QwenNativeProductionIntegrationTest : public ::testing::Test {
                                            bool include_custom_tool = false,
                                            std::optional<bool> parallel_tool_calls = std::nullopt,
                                            bool closed_schema = false,
-                                           const std::vector<std::string>& stop_sequences = {}) {
+                                           const std::vector<std::string>& stop_sequences = {},
+                                           const nlohmann::json* lookup_schema = nullptr) {
     if (chunks != nullptr) {
       session.SetStreamingCallback(
           [chunks](flStreamingCallbackData event, void*) {
@@ -1969,6 +1972,9 @@ class QwenNativeProductionIntegrationTest : public ::testing::Test {
       }
     }
 
+    if (lookup_schema) {
+      body["tools"][0]["function"]["parameters"] = *lookup_schema;
+    }
     if (include_custom_tool) {
       body["tools"].push_back(
           {{"type", "custom"},
@@ -2020,6 +2026,454 @@ class QwenNativeProductionIntegrationTest : public ::testing::Test {
   static inline test::FakeServiceBindings services_;
   TelemetryLogger telemetry_{"qwen-native-production-test", test::NullLog()};
 };
+
+TEST_F(QwenNativeProductionIntegrationTest, RejectedParallelBatchAndFailedRepairReportOnlyConsumedWork) {
+  for (auto* native_model : {model_, engine_model_, qualified_models_[0], qualified_models_[1]}) {
+    for (const bool json_request : {false, true}) {
+      SCOPED_TRACE(native_model->ModelId());
+      SCOPED_TRACE(json_request);
+      size_t attempts = 0;
+      bool native_protocol = false;
+      const auto lookup_schema = nlohmann::json::parse(
+          R"({"type":"object","properties":{"city":{"type":"string"},"region":{"type":"string"}},)"
+          R"("required":["city","region"],"additionalProperties":false})");
+      TextChatGeneratorFactory factory = [&](const auto&, const auto&, auto& instance, const auto& context, bool) {
+        const bool retry = attempts++ != 0;
+        if (!retry) {
+          native_protocol = context.native_qwen_xml_tool_calls;
+        }
+        const auto wire = native_protocol
+                              ? retry ? R"("lookup","arguments":{"city":"Paris"}}</tool_call>)"
+                                      : "<tool_call>\n<function=clock>\n<parameter=zone>\nUTC\n</parameter>\n"
+                                        "</function>\n</tool_call><tool_call>\n<function=lookup>\n"
+                                        "<parameter=city>\nParis\n</parameter>\n"
+                                        "</function>\n</tool_call>"
+                          : retry ? R"(<tool_call>[{"name":"lookup","parameters":{"city":"Paris"}}]</tool_call>)"
+                                  : R"(<tool_call>[{"name":"clock","parameters":{"zone":"UTC"}},)"
+                                    R"({"name":"lookup","parameters":{"city":"Paris"}}]</tool_call>)";
+        auto generator = std::make_unique<FixedOutputGenerator>(
+            wire, BackendTerminationCause::kNaturalEnd, false, nullptr, 4,
+            native_protocol ? (retry ? 2 : 6) : 3);
+        generator->EnableAuthoritativeControls(
+            instance.GetGenAIConfig().GetChatBackendKind() == ChatBackendKind::kEngine ? 0 : kClassicControlOffset);
+        return generator;
+      };
+      auto catalog_model = MakeCatalogModel();
+      ChatSession session(catalog_model, *native_model, *logger_, telemetry_, {}, std::move(factory));
+      Response response;
+      std::vector<nlohmann::json> chunks;
+      try {
+        if (json_request) {
+          RunChatCompletions(session, "auto", &chunks, false, std::nullopt, true, {}, &lookup_schema);
+        } else {
+          session.AddToolDefinition({"lookup", "Look up a city.", lookup_schema.dump(), ToolKind::kFunction});
+          session.AddToolDefinition(
+              {"clock", "Read a clock.",
+               R"({"type":"object","properties":{"zone":{"type":"string"}},"required":["zone"],)"
+               R"("additionalProperties":false})",
+               ToolKind::kFunction});
+          auto request = MakeStatefulRequest("route this");
+          session.ProcessRequest(request, response);
+        }
+        FAIL() << "Expected both the original batch and its sole repair to be rejected";
+      } catch (const InferenceFailureException& ex) {
+        EXPECT_EQ(ex.code(), FOUNDRY_LOCAL_ERROR_INTERNAL);
+        const auto& details = ex.details();
+        EXPECT_EQ(details.cause, InferenceFailureCause::kToolRecoveryFailed);
+        EXPECT_TRUE(details.recovery_attempted);
+        EXPECT_NE(details.original_error.find("region"), std::string::npos) << details.original_error;
+        ASSERT_TRUE(details.usage);
+        EXPECT_TRUE(details.usage->complete);
+        EXPECT_EQ(details.usage->prompt_tokens, 8);
+        EXPECT_EQ(details.usage->completion_tokens, native_protocol ? 8 : 6);
+        EXPECT_EQ(details.usage->reasoning_tokens, 0);
+        EXPECT_EQ(details.usage->cached_prompt_tokens, 0);
+      }
+
+      EXPECT_EQ(attempts, 2u);
+      EXPECT_TRUE(response.items.empty());
+      EXPECT_TRUE(session.Transcript().Empty());
+      for (const auto& chunk : chunks) {
+        EXPECT_FALSE(chunk.at("choices").at(0).at("delta").contains("tool_calls"));
+      }
+    }
+  }
+}
+
+TEST_F(QwenNativeProductionIntegrationTest, BackendFailureDuringSoleRepairPreservesOriginalErrorAndKnownAttempts) {
+  class FailedBackendGenerator final : public FixedOutputGenerator {
+   public:
+    FailedBackendGenerator(bool usage_available, bool completed_failure, GenerationTrace& trace)
+        : FixedOutputGenerator("unused", BackendTerminationCause::kNaturalEnd, false, {}, 4, 1, [] { FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "injected backend generation failure"); }, &trace), usage_available_(usage_available), completed_failure_(completed_failure), trace_(trace) {}
+
+    bool IsDone() const override {
+      return completed_failure_ || FixedOutputGenerator::IsDone();
+    }
+
+    std::optional<ChatTurnUsage> GetTurnUsage() const override {
+      if (usage_available_) {
+        return FixedOutputGenerator::GetTurnUsage();
+      }
+      trace_.usage_requested = true;
+      trace_.canceled_before_usage = trace_.canceled;
+      if (completed_failure_) {
+        throw std::runtime_error("injected backend completed usage failure");
+      }
+
+      throw std::runtime_error("backend usage unavailable");
+    }
+
+   private:
+    bool usage_available_;
+    bool completed_failure_;
+    GenerationTrace& trace_;
+  };
+
+  for (auto* model : {model_, engine_model_, qualified_models_[0], qualified_models_[1]}) {
+    for (const bool json_api : {false, true}) {
+      for (const auto* fault : {"creation", "generation", "usage-unavailable", "completed-usage"}) {
+        SCOPED_TRACE(model->ModelId());
+        SCOPED_TRACE(json_api);
+        SCOPED_TRACE(fault);
+        int attempts = 0;
+        GenerationTrace trace;
+        auto catalog = MakeCatalogModel();
+        ChatSession session(
+            catalog, *model, *logger_, telemetry_, {},
+            [&](const auto& messages, const auto& options, auto& instance, const auto& context,
+                bool full_context) -> std::unique_ptr<ChatGenerator> {
+              if (++attempts == 1) {
+                return OutputFactory(context.native_qwen_xml_tool_calls
+                                         ? "<tool_call>\n<function=lookup>\n</function>\n</tool_call>"
+                                         : R"(<tool_call>[{"name":"lookup","parameters":{}}]</tool_call>)")(
+                    messages, options, instance, context, full_context);
+              }
+              if (std::string_view(fault) == "creation") {
+                FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "injected backend creation failure");
+              }
+              return std::make_unique<FailedBackendGenerator>(
+                  std::string_view(fault) == "generation", std::string_view(fault) == "completed-usage", trace);
+            });
+        Response response;
+        std::vector<nlohmann::json> chunks;
+        try {
+          if (json_api) {
+            RunChatCompletions(session, "auto", &chunks, false, std::nullopt, true);
+          } else {
+            AddFunctionTools(session, true);
+            auto request = MakeStatefulRequest("route this");
+            session.ProcessRequest(request, response);
+          }
+          FAIL() << "Expected the backend failure to remain terminal";
+        } catch (const InferenceFailureException& error) {
+          EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_INTERNAL);
+          EXPECT_NE(std::string(error.what()).find("injected backend"), std::string::npos);
+          const auto& details = error.details();
+          EXPECT_EQ(details.cause, InferenceFailureCause::kToolRecoveryFailed);
+          EXPECT_EQ(details.recovery_cause, InferenceFailureCause::kBackendFailure);
+          EXPECT_TRUE(details.recovery_attempted);
+          EXPECT_NE(details.original_error.find("city"), std::string::npos);
+          ASSERT_TRUE(details.attempts[0]);
+          EXPECT_EQ(details.attempts[0]->prompt_tokens, 4);
+          EXPECT_EQ(details.attempts[0]->completion_tokens, 1);
+          ASSERT_TRUE(details.usage);
+          if (std::string_view(fault) == "generation") {
+            EXPECT_FALSE(details.usage->complete);
+            EXPECT_EQ(details.usage->prompt_tokens, 8);
+            EXPECT_EQ(details.usage->completion_tokens, 1);
+            EXPECT_FALSE(details.usage->reasoning_tokens);
+          } else {
+            EXPECT_FALSE(details.usage->complete);
+            EXPECT_FALSE(details.usage->prompt_tokens);
+            EXPECT_FALSE(details.usage->completion_tokens);
+          }
+        }
+        EXPECT_EQ(attempts, 2);
+        EXPECT_TRUE(response.items.empty());
+        EXPECT_TRUE(session.Transcript().Empty());
+        if (std::string_view(fault) != "creation") {
+          EXPECT_TRUE(trace.canceled);
+          EXPECT_EQ(trace.canceled_before_usage, std::string_view(fault) != "completed-usage");
+        }
+        for (const auto& chunk : chunks) {
+          EXPECT_FALSE(chunk.at("choices").at(0).at("delta").contains("tool_calls"));
+        }
+      }
+    }
+  }
+}
+
+TEST_F(QwenNativeProductionIntegrationTest, ReasoningOnlyOutputLimitRejectsRequiredToolsButPreservesTextLength) {
+  for (auto* native_model : {model_, engine_model_, qualified_models_[0], qualified_models_[1]}) {
+    for (const bool json_request : {false, true}) {
+      for (const std::string choice : {"required", "auto", "none"}) {
+        SCOPED_TRACE(native_model->ModelId());
+        SCOPED_TRACE(json_request);
+        SCOPED_TRACE(choice);
+        size_t attempts = 0;
+        TextChatGeneratorFactory factory = [&](const auto&, const auto&, auto& instance, const auto&, bool) {
+          ++attempts;
+          auto generator = std::make_unique<FixedOutputGenerator>(
+              "ponder", BackendTerminationCause::kOutputTokenLimit, true, nullptr, 4, 1);
+          generator->EnableAuthoritativeControls(
+              instance.GetGenAIConfig().GetChatBackendKind() == ChatBackendKind::kEngine ? 0 : kClassicControlOffset);
+          return generator;
+        };
+        auto catalog_model = MakeCatalogModel(true);
+        ChatSession session(catalog_model, *native_model, *logger_, telemetry_, {}, std::move(factory));
+        KeyValuePairs options;
+        options.Add(FOUNDRY_LOCAL_PARAM_MAX_OUTPUT_TOKENS, "1");
+        session.SetSessionOptions(options);
+        Response response;
+        std::vector<nlohmann::json> chunks;
+        const auto run = [&] {
+          if (json_request) {
+            const auto completion = RunChatCompletions(session, choice, &chunks);
+            EXPECT_EQ(completion.at("choices").at(0).at("finish_reason"), "length");
+          } else {
+            AddFunctionTools(session);
+            Request request;
+            request.AddOwnedItem(std::make_unique<MessageItem>(FOUNDRY_LOCAL_ROLE_USER, "route this"));
+            request.options.Add(FOUNDRY_LOCAL_PARAM_TOOL_CHOICE, choice);
+            session.ProcessRequest(request, response);
+            EXPECT_EQ(response.finish_reason, FOUNDRY_LOCAL_FINISH_LENGTH);
+          }
+        };
+
+        if (choice == "required") {
+          try {
+            run();
+            FAIL() << "A reasoning-only required-tool turn cannot complete successfully";
+          } catch (const InferenceFailureException& ex) {
+            const auto& details = ex.details();
+            EXPECT_EQ(details.cause, InferenceFailureCause::kOutputBudgetExhausted);
+            EXPECT_FALSE(details.recovery_attempted);
+            ASSERT_TRUE(details.usage);
+            EXPECT_TRUE(details.usage->complete);
+            EXPECT_EQ(details.usage->prompt_tokens, 4);
+            EXPECT_EQ(details.usage->completion_tokens, 1);
+            EXPECT_EQ(details.usage->reasoning_tokens, 1);
+          }
+          EXPECT_TRUE(response.items.empty());
+          EXPECT_TRUE(session.Transcript().Empty());
+        } else {
+          EXPECT_NO_THROW(run());
+        }
+
+        EXPECT_EQ(attempts, 1u);
+        for (const auto& chunk : chunks) {
+          EXPECT_FALSE(chunk.at("choices").at(0).at("delta").contains("tool_calls"));
+        }
+      }
+    }
+  }
+}
+
+TEST_F(QwenNativeProductionIntegrationTest, RepairContextOverflowPreservesOriginalFailureAndCancellation) {
+  for (const bool cancel : {false, true}) {
+    SCOPED_TRACE(cancel);
+    auto catalog = MakeCatalogModel();
+    auto counters = std::make_shared<GeneratorCounters>();
+    auto request = MakeStatefulRequest("Look up Paris.");
+    request.options.Add(FOUNDRY_LOCAL_PARAM_MAX_OUTPUT_TOKENS, "16");
+    int attempts = 0;
+    std::optional<int> retry_reserve;
+    ChatSession session(
+        catalog, *model_, *logger_, telemetry_, {},
+        [&](const auto& messages, const auto& options, auto& instance, const auto& context,
+            bool full_context) -> std::unique_ptr<ChatGenerator> {
+          if (++attempts == 1) {
+            EXPECT_EQ(ValidateGeneratorRequestBudget(4, *options.max_output_tokens, 32), 20);
+            return OutputFactory(R"(<tool_call>[{"name":"lookup","parameters":{}}]</tool_call>)", counters)(
+                messages, options, instance, context, full_context);
+          }
+          retry_reserve = options.max_output_tokens;
+          EXPECT_GT(*retry_reserve, 0);
+          EXPECT_LT(*retry_reserve, 16);
+          if (cancel) {
+            request.Cancel();
+          }
+          ValidateGeneratorRequestBudget(32, *options.max_output_tokens, 32);
+          ADD_FAILURE() << "Expected the private repair prompt to exceed context capacity";
+          return nullptr;
+        });
+    AddFunctionTools(session, true);
+    Response response;
+    if (cancel) {
+      try {
+        session.ProcessRequest(request, response);
+        FAIL() << "Expected caller cancellation";
+      } catch (const Exception& error) {
+        EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_OPERATION_CANCELLED);
+        EXPECT_EQ(dynamic_cast<const InferenceFailureException*>(&error), nullptr);
+      }
+    } else {
+      try {
+        session.ProcessRequest(request, response);
+        FAIL() << "Expected repair-only context overflow";
+      } catch (const InferenceFailureException& error) {
+        EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_INTERNAL);
+        const auto& details = error.details();
+        EXPECT_EQ(details.cause, InferenceFailureCause::kToolRecoveryFailed);
+        EXPECT_EQ(details.recovery_cause, InferenceFailureCause::kContextLengthExceeded);
+        EXPECT_NE(details.original_error.find("city"), std::string::npos);
+        ASSERT_TRUE(details.budget);
+        EXPECT_EQ(details.budget->prompt_tokens, 32);
+        EXPECT_EQ(details.budget->output_reserve_tokens, retry_reserve);
+        EXPECT_EQ(details.budget->deficit_tokens, retry_reserve);
+        ASSERT_TRUE(details.usage);
+        EXPECT_TRUE(details.usage->complete);
+        EXPECT_EQ(details.usage->completion_tokens, 1);
+        ASSERT_TRUE(details.attempts[0]);
+        EXPECT_FALSE(details.attempts[1]);
+      }
+    }
+    EXPECT_EQ(attempts, 2);
+    EXPECT_EQ(counters->created, 1);
+    EXPECT_TRUE(response.items.empty());
+    EXPECT_TRUE(session.Transcript().Empty());
+  }
+}
+
+TEST_F(QwenNativeProductionIntegrationTest, AutomaticAndDisabledToolsShareLiteralHistoryWithoutExecutableNonePlan) {
+  const std::string literal = "literal <think></think><tool_call></tool_call>\n\"quoted\"\\path";
+  const std::string final_user = literal + "\nFINAL_SHARED_SENTINEL";
+  const auto schema = nlohmann::json{
+      {"type", "object"}, {"properties", {{"city", {{"type", "string"}}}}}, {"required", {"city"}}, {"additionalProperties", false}};
+  const auto tools = nlohmann::json::array(
+      {{{"type", "function"},
+        {"function", {{"name", "lookup"}, {"description", literal}, {"parameters", schema}}}}});
+  for (auto* model : {model_, engine_model_, qualified_models_[0], qualified_models_[1]}) {
+    for (const bool json_api : {false, true}) {
+      SCOPED_TRACE(model->ModelId());
+      SCOPED_TRACE(json_api);
+      std::vector<PreparedChatPrompt> prompts;
+      for (const auto* choice : {"auto", "none", "none", "auto"}) {
+        SCOPED_TRACE(choice);
+        auto catalog = MakeCatalogModel(true);
+        const bool tools_disabled = std::string_view(choice) == "none";
+        ChatSession session(
+            catalog, *model, *logger_, telemetry_, {},
+            [&](const auto& messages, const auto& options, auto& instance, const auto& context, bool full_context) {
+              EXPECT_NE(context.prompt_projection, ToolPromptProjection::kDefault);
+              EXPECT_EQ(context.tool_output, !tools_disabled);
+              EXPECT_EQ(context.tool_plan == nullptr, tools_disabled);
+              if (tools_disabled) {
+                EXPECT_FALSE(context.native_qwen_xml_tool_calls);
+                EXPECT_FALSE(context.native_tagged_json_tool_calls);
+                EXPECT_TRUE(context.guidance_type.empty());
+                EXPECT_FALSE(context.tool_body_grammar.has_value());
+              }
+              prompts.push_back(PrepareTextChatPrompt(messages, instance, context));
+              if (tools_disabled && context.prompt_projection == ToolPromptProjection::kCanonical) {
+                EXPECT_NE(prompts.back().prompt.find("For this turn, do not add MESSAGE protocol framing"),
+                          std::string::npos);
+              }
+              return OutputFactory(context.UsesAssistantTextFraming() ? "MESSAGE\nFinished." : "Finished.")(
+                  messages, options, instance, context, full_context);
+            });
+        if (!json_api) {
+          session.AddToolDefinition({"lookup", literal, schema.dump(), ToolKind::kFunction});
+        }
+
+        Request request;
+        if (json_api) {
+          const auto body = nlohmann::json{
+              {"model", model->ModelId()}, {"tools", tools}, {"tool_choice", choice}, {"messages", {{{"role", "user"}, {"content", literal}}, {{"role", "assistant"}, {"content", literal}, {"reasoning_content", literal}, {"tool_calls", {{{"id", "call_1"}, {"type", "function"}, {"function", {{"name", "lookup"}, {"arguments", R"({"city":"Paris"})"}}}}}}}, {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", literal}}, {{"role", "user"}, {"content", final_user}}}}};
+          request.AddOwnedItem(std::make_unique<TextItem>(body.dump(), FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON));
+        } else {
+          request.options.Add(FOUNDRY_LOCAL_PARAM_TOOL_CHOICE, choice);
+          request.AddOwnedItem(std::make_unique<MessageItem>(FOUNDRY_LOCAL_ROLE_USER, literal));
+          request.AddOwnedItem(std::make_unique<MessageItem>(FOUNDRY_LOCAL_ROLE_ASSISTANT, literal));
+          request.AddOwnedItem(std::make_unique<MessageItem>(FOUNDRY_LOCAL_ROLE_USER, final_user));
+        }
+        Response response;
+        session.ProcessRequest(request, response);
+        EXPECT_TRUE(Calls(response).empty());
+        if (json_api) {
+          ASSERT_EQ(response.items.size(), 1u);
+          const auto completion = nlohmann::json::parse(static_cast<const TextItem&>(*response.items.front()).text);
+          EXPECT_EQ(completion.at("choices").at(0).at("message").at("content"), "Finished.");
+        } else {
+          ASSERT_FALSE(session.Transcript().Messages().empty());
+          EXPECT_EQ(session.Transcript().Messages().back().VisibleText(), "Finished.");
+        }
+      }
+      ASSERT_EQ(prompts.size(), 4u);
+      EXPECT_EQ(prompts[0].token_ids, prompts[3].token_ids);
+      EXPECT_EQ(prompts[1].token_ids, prompts[2].token_ids);
+      EXPECT_NE(prompts[0].prompt, prompts[1].prompt);
+      const auto common_end = std::mismatch(prompts[0].token_ids.begin(), prompts[0].token_ids.end(),
+                                            prompts[1].token_ids.begin(), prompts[1].token_ids.end())
+                                  .first;
+      auto decoder = model->GetPreprocessor().CreateSpecialTokenizerStream();
+      std::string common_text;
+      for (auto token = prompts[0].token_ids.begin(); token != common_end; ++token) {
+        common_text += decoder->Decode(*token);
+      }
+      EXPECT_NE(common_text.find("FINAL_SHARED_SENTINEL"), std::string::npos);
+      EXPECT_NE(common_text.find(literal), std::string::npos);
+      EXPECT_NE(prompts[1].prompt.find(ToolCallContext::kToolsDisabledInstruction), std::string::npos);
+    }
+  }
+}
+
+TEST_F(QwenNativeProductionIntegrationTest, DisabledCanonicalToolsOverrideFramingWithoutChangingLiteralText) {
+  const std::string visible = "MESSAGE\nFinished.\nMESSAGE\nliteral";
+  for (auto* model : {model_, engine_model_}) {
+    for (const bool json_api : {false, true}) {
+      SCOPED_TRACE(model->ModelId());
+      SCOPED_TRACE(json_api);
+      auto catalog = MakeCatalogModel();
+      ChatSession session(
+          catalog, *model, *logger_, telemetry_, {},
+          [&](const auto& messages, const auto& options, auto& instance, const auto& context, bool full_context) {
+            EXPECT_EQ(context.prompt_projection, ToolPromptProjection::kCanonical);
+            EXPECT_FALSE(context.UsesAssistantTextFraming());
+            const auto prompt = PrepareTextChatPrompt(messages, instance, context);
+            const nlohmann::json projected =
+                nlohmann::json::parse(BuildCanonicalToolMessagesJson(messages.Messages(), context));
+            EXPECT_NE(projected.front().at("content").get<std::string>().find(
+                          "When tools are disabled for the current turn"),
+                      std::string::npos);
+            EXPECT_NE(prompt.prompt.find("For this turn, do not add MESSAGE protocol framing"), std::string::npos);
+            return OutputFactory(visible, {}, BackendTerminationCause::kNaturalEnd, 1, 1)(
+                messages, options, instance, context, full_context);
+          });
+      std::string streamed;
+      if (json_api) {
+        std::vector<nlohmann::json> chunks;
+        const auto completion = RunChatCompletions(session, "none", &chunks);
+        for (const auto& chunk : chunks) {
+          const auto& delta = chunk.at("choices").at(0).at("delta");
+          streamed += delta.value("content", "");
+          EXPECT_FALSE(delta.contains("tool_calls"));
+        }
+        EXPECT_EQ(completion.at("choices").at(0).at("message").at("content"), visible);
+      } else {
+        AddFunctionTools(session);
+        session.SetStreamingCallback([&](flStreamingCallbackData event, void*) {
+          auto* queue = reinterpret_cast<ItemQueue*>(event.item_queue);
+          while (auto item = queue->TryPop()) {
+            EXPECT_EQ(item->type, FOUNDRY_LOCAL_ITEM_TEXT);
+            if (item->type == FOUNDRY_LOCAL_ITEM_TEXT) {
+              streamed += static_cast<const TextItem&>(*item).text;
+            }
+          }
+          return 0;
+        });
+        auto request = MakeStatefulRequest("Reply with the requested literal text.");
+        request.options.Add(FOUNDRY_LOCAL_PARAM_TOOL_CHOICE, "none");
+        Response response;
+        session.ProcessRequest(request, response);
+        EXPECT_TRUE(Calls(response).empty());
+        ASSERT_FALSE(session.Transcript().Messages().empty());
+        EXPECT_EQ(session.Transcript().Messages().back().VisibleText(), visible);
+      }
+      EXPECT_EQ(streamed, visible);
+    }
+  }
+}
 
 TEST_F(QwenNativeProductionIntegrationTest, QualifiedNativeChoicesDoNotRequestGuidanceAcrossBackends) {
   for (auto* model : qualified_models_) {
@@ -5730,6 +6184,7 @@ TEST_F(QwenNativeProductionIntegrationTest, Qwen2InheritedRequiredChoiceUsesFenc
       const auto guidance = ResolveTurnGuidanceOptions(context, false);
       if (text_only) {
         EXPECT_FALSE(guidance.has_value());
+        EXPECT_FALSE(context.UsesAssistantTextFraming());
       } else {
         EXPECT_TRUE(context.fenced_tool_call_output);
         EXPECT_FALSE(context.guidance_disabled);

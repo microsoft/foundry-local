@@ -16,11 +16,17 @@ namespace fl {
 
 class ToolCallPlan;
 
+enum class ToolPromptProjection { kDefault,
+                                  kCanonical,
+                                  kNative };
+
 /// Request-scoped context for tool calling behavior.
 /// Built from catalog metadata + request fields (tool_choice, response_format).
 /// Flows through ChatSession → OnnxChatGenerator to control guidance and detection.
 struct ToolCallContext {
   static constexpr std::string_view kAssistantTextPrefix = "MESSAGE\n";
+  static constexpr std::string_view kToolsDisabledInstruction =
+      "Tools are disabled for this turn. Do not call any tool; answer the user's request with ordinary text.";
 
   /// Whether the model supports tool calling, using explicit catalog metadata when present
   /// and otherwise the loaded model's rendered-template probe.
@@ -86,6 +92,7 @@ struct ToolCallContext {
   bool native_qwen_xml_tool_calls = false;
   bool native_tagged_json_tool_calls = false;
   std::shared_ptr<const ToolCallPlan> tool_plan;
+  ToolPromptProjection prompt_projection = ToolPromptProjection::kDefault;
   std::optional<std::string> tool_body_grammar;
   std::string automatic_retry_instruction;
   bool fenced_tool_call_output = false;
@@ -162,6 +169,20 @@ struct ToolCallContext {
            !HasAnyExplicitGuidance() && !ActiveRawEnvelope();
   }
 
+  bool ProjectsToolHistory() const {
+    return prompt_projection != ToolPromptProjection::kDefault || tool_plan;
+  }
+
+  bool ProjectsNativeToolHistory() const {
+    return prompt_projection == ToolPromptProjection::kNative ||
+           (prompt_projection == ToolPromptProjection::kDefault &&
+            (native_qwen_xml_tool_calls || native_tagged_json_tool_calls));
+  }
+
+  bool ProjectsAssistantTextFraming() const {
+    return prompt_projection == ToolPromptProjection::kCanonical || UsesAssistantTextFraming();
+  }
+
   /// Whether any tools were provided in the request.
   bool HasTools() const { return !tools_json.empty(); }
 
@@ -175,6 +196,7 @@ struct ToolCallContext {
            custom_lark_grammars == other.custom_lark_grammars && raw_envelope == other.raw_envelope &&
            guidance_disabled == other.guidance_disabled &&
            backend_supports_guidance == other.backend_supports_guidance &&
+           prompt_projection == other.prompt_projection &&
            qualified_native_tool_calls == other.qualified_native_tool_calls &&
            native_qwen_xml_tool_calls == other.native_qwen_xml_tool_calls &&
            native_tagged_json_tool_calls == other.native_tagged_json_tool_calls &&

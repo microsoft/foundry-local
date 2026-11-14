@@ -593,12 +593,18 @@ TEST(ResponseObjectTest, WithError) {
   r.status = ResponseStatus::kFailed;
   r.error = ResponseError{"server_error", "Crash"};
   r.failed_at = 1700000005;
+  r.usage.input_tokens = 5;
+  r.usage.output_tokens = 2;
+  r.usage.total_tokens = 7;
 
   json j = r;
   EXPECT_EQ(j["status"], "failed");
   EXPECT_EQ(j["error"]["code"], "server_error");
   EXPECT_EQ(j["error"]["message"], "Crash");
   EXPECT_EQ(j["failed_at"], 1700000005);
+  EXPECT_EQ(j["usage"]["input_tokens"], 5);
+  EXPECT_EQ(j["usage"]["output_tokens"], 2);
+  EXPECT_EQ(j["usage"]["total_tokens"], 7);
 }
 
 // ========================================================================

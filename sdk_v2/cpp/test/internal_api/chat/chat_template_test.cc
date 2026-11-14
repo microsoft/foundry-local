@@ -137,13 +137,41 @@ TEST(CanonicalToolPromptTest, AutomaticTurnsPrioritizeAnswerFramingWithoutChangi
   const auto projected = nlohmann::json::parse(BuildCanonicalToolMessagesJson(messages, context));
   ASSERT_EQ(projected.size(), 4u);
   const auto instructions = projected.front().at("content").get<std::string>();
-  EXPECT_TRUE(instructions.starts_with("Do not forget the required MESSAGE framing after reasoning."));
+  EXPECT_TRUE(instructions.starts_with("When tools are disabled for the current turn"));
+  EXPECT_NE(instructions.find("When tools are enabled, all natural-language answers must begin with MESSAGE"),
+            std::string::npos);
   EXPECT_NE(instructions.find("A tool call is not a substitute for an answer."), std::string::npos);
   EXPECT_NE(instructions.find(context.tools_json), std::string::npos);
   EXPECT_EQ(projected[2].at("content"),
             R"(<tool_call>[{"name":"lookup","parameters":{"city":"Paris"}}]</tool_call>)");
   EXPECT_EQ(projected[3].at("tool_call_id"), "call_lookup");
   EXPECT_EQ(projected[3].at("content"), R"({"temperature_c":18.5})");
+}
+
+TEST(CanonicalToolPromptTest, AutomaticAndDisabledTurnsShareConditionalSystemRules) {
+  ToolCallContext automatic;
+  automatic.tools_json = R"([{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}])";
+  automatic.tool_plan = ToolCallPlan::Create(automatic.tools_json);
+  automatic.tool_output = true;
+  automatic.prompt_projection = ToolPromptProjection::kCanonical;
+  automatic.tool_call_start = "<tool_call>";
+  automatic.tool_call_end = "</tool_call>";
+  const std::vector<TranscriptMessage> messages = {{FOUNDRY_LOCAL_ROLE_USER, "Explain the result."}};
+  const auto enabled = nlohmann::json::parse(BuildCanonicalToolMessagesJson(messages, automatic));
+  auto disabled = automatic;
+  disabled.tool_output = false;
+  disabled.tool_plan.reset();
+  const auto none = nlohmann::json::parse(BuildCanonicalToolMessagesJson(messages, disabled));
+  EXPECT_EQ(enabled.front(), none.front());
+  EXPECT_EQ(enabled.at(1), none.at(1));
+  EXPECT_NE(none.front().at("content").get<std::string>().find(
+                "When tools are disabled for the current turn, return ordinary text without MESSAGE protocol framing"),
+            std::string::npos);
+  EXPECT_EQ(none.back().at("role"), "user");
+  EXPECT_NE(none.back().at("content").get<std::string>().find("For this turn, do not add MESSAGE protocol framing"),
+            std::string::npos);
+  EXPECT_FALSE(disabled.UsesAssistantTextFraming());
+  EXPECT_FALSE(disabled.tool_plan);
 }
 
 TEST(CanonicalToolPromptTest, AnswerFramingReminderDoesNotOverrideOtherOutputModes) {

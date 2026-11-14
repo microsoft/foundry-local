@@ -390,7 +390,7 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::handle(
       }
 
       ctx_.logger.Log(LogLevel::Warning, fmt::format("Response {} rejected: {}", turn.response_id, ex.what()));
-      return ErrorResponse(status, "Invalid request", ex.what());
+      return ErrorResponse(status, "Invalid request", ex);
     }
 
     ctx_.logger.Log(LogLevel::Error, fmt::format("Response {} failed: {}", turn.response_id, ex.what()));
@@ -398,6 +398,7 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::handle(
     auto failed = ResponseConverter::BuildFailedResponseObject(turn.response_id, turn.created_at, model_name, params,
                                                                "server_error", ex.what());
     nlohmann::json failed_json = failed;
+    AddResponsesFailureDetails(failed_json, ex);
     return JsonResponse(status, failed_json);
   } catch (const std::exception& ex) {
     // Not an fl::Exception, so it carries no error code to classify: nothing below reports a client mistake this
@@ -411,6 +412,7 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::handle(
     auto failed = ResponseConverter::BuildFailedResponseObject(turn.response_id, turn.created_at, model_name, params,
                                                                "server_error", ex.what());
     nlohmann::json failed_json = failed;
+    AddResponsesFailureDetails(failed_json, ex);
     return JsonResponse(Status::CODE_500, failed_json);
   }
 }
@@ -815,7 +817,9 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::HandleSt
       failed.type = StreamEventType::kResponseFailed;
       failed.sequence_number = seq++;
       failed.response = error_response;
-      stream->Push("event: response.failed\ndata: " + nlohmann::json(failed).dump() + "\n\n");
+      nlohmann::json failed_json = failed;
+      AddResponsesFailureDetails(failed_json["response"], ex);
+      stream->Push("event: response.failed\ndata: " + failed_json.dump() + "\n\n");
     }
 
     // Terminal event per spec
