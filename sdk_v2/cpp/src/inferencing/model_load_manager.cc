@@ -595,8 +595,8 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
         FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
                  "no execution target has sufficient total GPU memory for model: ", id_str);
       }
-      if (result.state == CompatibilityState::kFits && !result.eligible_targets.empty()) {
-        const auto& selected_target = result.eligible_targets.front();
+      if (result.preferred_target) {
+        const auto& selected_target = *result.preferred_target;
         required_ep = EPUtils::NormalizeRegistrationName(selected_target.provider);
         if (generic_gpu) {
           resolved_ep = EPUtils::StringtoEP(required_ep);

@@ -50,18 +50,6 @@ class RemoteModelCatalog::Devices final : public IEpDetector {
     return hosted_ ? *hosted_ : local_.GetAvailableDevicesToEPs();
   }
 
-  std::map<std::string, std::vector<DeviceCapacity>> GetDeviceCapacities() const override {
-    std::lock_guard lock(mutex_);
-    if (!hosted_) return local_.GetDeviceCapacities();
-
-    std::map<std::string, std::vector<DeviceCapacity>> capacities;
-    for (const auto& target : execution_targets_) {
-      capacities[target.provider].push_back(target.capacity);
-    }
-
-    return capacities;
-  }
-
   std::vector<ExecutionTarget> GetExecutionTargets() const override {
     std::lock_guard lock(mutex_);
     if (!hosted_) return local_.GetExecutionTargets();

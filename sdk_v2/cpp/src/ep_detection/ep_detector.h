@@ -36,8 +36,6 @@ class IEpDetector {
   /// Example: { "CPU" → ["CPUExecutionProvider"], "GPU" → ["CudaExecutionProvider"] }
   virtual std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const = 0;
 
-  virtual std::map<std::string, std::vector<DeviceCapacity>> GetDeviceCapacities() const { return {}; }
-
   virtual std::vector<ExecutionTarget> GetExecutionTargets() const;
 
   /// Returns metadata for all discoverable EPs (those with bootstrappers).
@@ -91,7 +89,6 @@ class EpDetector : public IEpDetector {
   EpDetector& operator=(const EpDetector&) = delete;
 
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override;
-  std::map<std::string, std::vector<DeviceCapacity>> GetDeviceCapacities() const override;
   std::vector<ExecutionTarget> GetExecutionTargets() const override;
   const std::vector<EpInfo>& GetDiscoverableEps() const override;
   std::span<const flEpInfo> GetDiscoverableEpsCApi() const override;

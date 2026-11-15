@@ -262,7 +262,11 @@ class HostedModel final : public ModelBackend {
           break;
         }
       }
-      if (!selected) FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model has no selected variant");
+
+      if (!selected) {
+        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model has no selected variant");
+      }
+
       const auto snapshot = state_.metadata->CaptureModel(*selected);
       RequirePath(snapshot->GetPath(), expected_path);
       payload = {{"model", EncodeModelSelection(catalog_, *snapshot)}};

@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 #pragma once
+
 #include "inferencing/execution_provider.h"
 #include "inferencing/generative/genai_config.h"
 #include "inferencing/generative/preprocessor.h"

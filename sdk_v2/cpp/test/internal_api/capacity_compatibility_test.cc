@@ -42,22 +42,25 @@ TEST(CapacityCompatibilityTest, ConfiguredTargetsDoNotInventDeviceSelection) {
 }
 
 TEST(CapacityCompatibilityTest, TotalVramBoundaryAndUnknowns) {
-  const std::array<DeviceCapacity, 1> small{{{8}}}, exact{{{16}}}, unknown{{{std::nullopt}}}, zero{{{0}}};
-  EXPECT_FALSE(MeetsCapacityRequirements(true, {16}, small));
-  EXPECT_TRUE(MeetsCapacityRequirements(true, {16}, exact));
-  EXPECT_TRUE(MeetsCapacityRequirements(true, {16}, unknown));
-  EXPECT_TRUE(MeetsCapacityRequirements(true, {}, zero));
-  EXPECT_FALSE(MeetsCapacityRequirements(true, {16}, zero));
-  EXPECT_TRUE(MeetsCapacityRequirements(true, {0}, zero));
-  EXPECT_TRUE(MeetsCapacityRequirements(true, {16}, {}));
-  EXPECT_TRUE(MeetsCapacityRequirements(false, {16}, small));
+  const std::array<ExecutionTarget, 1> small{{{"cuda", 0, "GPU", {8}}}},
+      exact{{{"cuda", 0, "GPU", {16}}}}, unknown{{{"cuda", 0, "GPU", {}}}}, zero{{{"cuda", 0, "GPU", {0}}}};
+  EXPECT_EQ(EvaluateCapacity(true, {16}, small).state, CompatibilityState::kDoesNotFit);
+  EXPECT_EQ(EvaluateCapacity(true, {16}, exact).state, CompatibilityState::kFits);
+  EXPECT_EQ(EvaluateCapacity(true, {16}, unknown).state, CompatibilityState::kUnknown);
+  EXPECT_EQ(EvaluateCapacity(true, {}, zero).state, CompatibilityState::kUnknown);
+  EXPECT_EQ(EvaluateCapacity(true, {16}, zero).state, CompatibilityState::kDoesNotFit);
+  EXPECT_EQ(EvaluateCapacity(true, {0}, zero).state, CompatibilityState::kFits);
+  EXPECT_EQ(EvaluateCapacity(true, {16}, {}).state, CompatibilityState::kUnknown);
+  EXPECT_EQ(EvaluateCapacity(false, {16}, small).state, CompatibilityState::kUnknown);
 }
 
 TEST(CapacityCompatibilityTest, RequiresOneFittingDeviceNotAggregatedMemory) {
-  const std::array<DeviceCapacity, 2> small{{{8}, {8}}}, fitting{{{8}, {16}}}, unknown{{{8}, {std::nullopt}}};
-  EXPECT_FALSE(MeetsCapacityRequirements(true, {16}, small));
-  EXPECT_TRUE(MeetsCapacityRequirements(true, {16}, fitting));
-  EXPECT_TRUE(MeetsCapacityRequirements(true, {16}, unknown));
+  std::array<ExecutionTarget, 2> targets{{{"cuda", 0, "GPU", {8}}, {"cuda", 1, "GPU", {8}}}};
+  EXPECT_EQ(EvaluateCapacity(true, {16}, targets).state, CompatibilityState::kDoesNotFit);
+  targets[1].capacity.total_vram_bytes = 16;
+  EXPECT_EQ(EvaluateCapacity(true, {16}, targets).state, CompatibilityState::kFits);
+  targets[1].capacity.total_vram_bytes.reset();
+  EXPECT_EQ(EvaluateCapacity(true, {16}, targets).state, CompatibilityState::kUnknown);
 }
 
 TEST(CapacityCompatibilityTest, DistinguishesUnknownAndRetainsFittingDeviceIdentity) {
@@ -68,12 +71,11 @@ TEST(CapacityCompatibilityTest, DistinguishesUnknownAndRetainsFittingDeviceIdent
   }};
   const auto result = EvaluateCapacity(true, {16}, targets);
   EXPECT_EQ(result.state, CompatibilityState::kFits);
-  EXPECT_EQ(result.reason, CompatibilityReason::kSufficientCapacity);
-  ASSERT_EQ(result.eligible_targets.size(), 2u);
-  EXPECT_EQ(result.eligible_targets.front().device_id, 1u);
+  ASSERT_TRUE(result.preferred_target);
+  EXPECT_EQ(result.preferred_target->device_id, 1u);
   EXPECT_EQ(EvaluateCapacity(true, {32}, targets).state, CompatibilityState::kUnknown);
   EXPECT_EQ(EvaluateCapacity(true, {32}, std::span(targets).first(2)).state, CompatibilityState::kDoesNotFit);
-  EXPECT_EQ(EvaluateCapacity(true, {}, targets).reason, CompatibilityReason::kMissingRequirement);
+  EXPECT_EQ(EvaluateCapacity(true, {}, targets).state, CompatibilityState::kUnknown);
 }
 
 TEST(CapacityCompatibilityTest, GenericGpuEvaluatesProvidersTogetherAndPrefersKnownFit) {
@@ -83,8 +85,8 @@ TEST(CapacityCompatibilityTest, GenericGpuEvaluatesProvidersTogetherAndPrefersKn
   }};
   const auto result = EvaluateProviderCapacity(true, {16}, targets, {}, true);
   ASSERT_EQ(result.state, CompatibilityState::kFits);
-  ASSERT_EQ(result.eligible_targets.size(), 1u);
-  EXPECT_EQ(result.eligible_targets.front().provider, "WebGpuExecutionProvider");
+  ASSERT_TRUE(result.preferred_target);
+  EXPECT_EQ(result.preferred_target->provider, "WebGpuExecutionProvider");
   EXPECT_EQ(EvaluateProviderCapacity(true, {16}, targets, "cuda").state, CompatibilityState::kDoesNotFit);
 }
 

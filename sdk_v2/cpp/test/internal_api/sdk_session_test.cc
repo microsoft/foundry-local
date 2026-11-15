@@ -87,9 +87,11 @@ class ProviderBackend final : public api::ManagerBackend {
   void StopWebService() override {}
   std::span<const flEpInfo> GetDiscoverableEps() const override { return eps_; }
   api::DeviceProviders GetRuntimeDevices() const override {
+    if (gpu_provider.empty()) return {{"CPU", {"CPUExecutionProvider"}}};
     return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", {gpu_provider}}};
   }
   api::RuntimeDeviceSnapshot GetRuntimeDeviceSnapshot() const override {
+    if (gpu_provider.empty()) return {GetRuntimeDevices(), {}};
     return {GetRuntimeDevices(), {{gpu_provider, 7, "GPU", {total_vram_bytes}}}};
   }
   void SetCatalogRuntimeDevices(api::DeviceProviders devices, std::vector<ExecutionTarget> targets) override {
@@ -968,6 +970,8 @@ TEST_F(SdkSessionTest, HostedColdCatalogRechecksHostBeforeCapturingLoadSelection
   options.Add("name", "cold-registry");
   auto& source = manager_->GetCatalog(CatalogType::kAzureRegistry, options);
   auto metadata = std::make_shared<ProviderBackend>(manager_, &source);
+  metadata->gpu_provider.clear();
+  manager_dispatcher_ = std::make_unique<ManagerDispatcher>(metadata, *lifetime_);
   model_dispatcher_ = std::make_unique<ModelDispatcher>(metadata);
   auto context = ClientContext();
   bool available = false;
@@ -1034,6 +1038,8 @@ TEST_F(SdkSessionTest, HostedColdDownloadRechecksHostBeforeSelectingCachedVarian
   options.Add("name", "cold-download-registry");
   auto& source = manager_->GetCatalog(CatalogType::kAzureRegistry, options);
   auto metadata = std::make_shared<ProviderBackend>(manager_, &source);
+  metadata->gpu_provider.clear();
+  manager_dispatcher_ = std::make_unique<ManagerDispatcher>(metadata, *lifetime_);
   auto context = ClientContext();
   bool available = false;
   int acquired = 0;

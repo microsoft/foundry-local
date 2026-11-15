@@ -149,9 +149,20 @@ class CountingCatalogEpDetector final : public IEpDetector {
 
   mutable int calls = 0;
   mutable int capacity_calls = 0;
-  std::map<std::string, std::vector<DeviceCapacity>> GetDeviceCapacities() const override {
+  std::vector<ExecutionTarget> GetExecutionTargets() const override {
     ++capacity_calls;
-    return capacities;
+    auto targets = IEpDetector::GetExecutionTargets();
+    for (const auto& [provider, values] : capacities) {
+      const auto found = std::find_if(targets.begin(), targets.end(), [&](const auto& target) {
+        return target.provider == provider;
+      });
+      const auto type = found == targets.end() ? std::string{} : found->device_type;
+      std::erase_if(targets, [&](const auto& target) { return target.provider == provider; });
+      for (size_t index = 0; index < values.size(); ++index) {
+        targets.push_back({provider, static_cast<uint32_t>(index), type, values[index]});
+      }
+    }
+    return targets;
   }
   std::map<std::string, std::vector<DeviceCapacity>> capacities;
   std::map<std::string, std::vector<std::string>> devices{{"CPU", {"CPUExecutionProvider"}}};
@@ -310,10 +321,11 @@ TEST(AzureModelCatalogCapacityEndToEndTest, RealCudaCapacityFiltersParsedCatalog
 
   fl::test::FakeServiceBindings services;
   EpDetector detector(*api, *env, {}, services.logger, services.telemetry);
-  const auto capacities = detector.GetDeviceCapacities();
-  const auto cuda = capacities.find("CUDAExecutionProvider");
-  ASSERT_NE(cuda, capacities.end()) << "Configured CUDA provider must expose at least one visible GPU";
-  ASSERT_FALSE(cuda->second.empty());
+  auto cuda = detector.GetExecutionTargets();
+  std::erase_if(cuda, [](const auto& target) {
+    return target.provider != "CUDAExecutionProvider" || target.device_type != "GPU";
+  });
+  ASSERT_FALSE(cuda.empty()) << "Configured CUDA provider must expose at least one visible GPU";
   const OrtEpDevice* const* ort_devices = nullptr;
   size_t device_count = 0;
   ASSERT_TRUE(check_status(api->GetEpDevices(env, &ort_devices, &device_count)));
@@ -328,13 +340,13 @@ TEST(AzureModelCatalogCapacityEndToEndTest, RealCudaCapacityFiltersParsedCatalog
     }
     uint64_t total = 0;
     ASSERT_TRUE(check_status(api->EpDevice_GetMemoryCapacity(device, OrtDeviceMemoryType_DEFAULT, &total, nullptr)));
-    ASSERT_LT(cuda_index, cuda->second.size());
-    const auto& capacity = cuda->second[cuda_index++];
+    ASSERT_LT(cuda_index, cuda.size());
+    const auto& capacity = cuda[cuda_index++].capacity;
     ASSERT_TRUE(capacity.total_vram_bytes.has_value()) << "Configured CUDA provider must support total capacity";
     EXPECT_EQ(*capacity.total_vram_bytes, total);
     largest_total = std::max(largest_total, total);
   }
-  ASSERT_EQ(cuda_index, cuda->second.size());
+  ASSERT_EQ(cuda_index, cuda.size());
   ASSERT_GT(largest_total, 0u);
   ASSERT_LT(largest_total, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
   const auto oversized = static_cast<int64_t>(largest_total + 1);

@@ -230,13 +230,6 @@ TEST_F(EpDetectorTest, ExecutionTargetsEnumerateAllDevicesWithHardwareIdentityAn
   EXPECT_FALSE(targets[3].capacity.total_vram_bytes.has_value());
   EXPECT_EQ(capacity_queries, 4u);
   EXPECT_EQ(targets[0].capacity.total_vram_bytes, 16u);
-
-  const auto capacities = detector.GetDeviceCapacities();
-  ASSERT_EQ(capacities.size(), 1u);
-  const auto& cuda = capacities.at("CUDAExecutionProvider");
-  ASSERT_EQ(cuda.size(), 2u);
-  EXPECT_EQ(cuda[0], targets[0].capacity);
-  EXPECT_EQ(cuda[1], targets[1].capacity);
 }
 
 TEST_F(EpDetectorTest, ExecutionTargetsReturnEmptyOnEnumerationFailure) {
@@ -246,30 +239,6 @@ TEST_F(EpDetectorTest, ExecutionTargetsReturnEmptyOnEnumerationFailure) {
   };
   EpDetector detector(api, *ort_env_, {}, logger_, fl::test::TestTelemetrySink());
   EXPECT_TRUE(detector.GetExecutionTargets().empty());
-  EXPECT_TRUE(detector.GetDeviceCapacities().empty());
-}
-
-TEST(EpDetectorLegacyAdapterTest, ExecutionTargetsAdaptCapacitiesWithIndexedIdsAndProviderTypes) {
-  class LegacyDetector : public IEpDetector {
-   public:
-    std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-      return {{"CPU", {"CPUExecutionProvider"}},
-              {"GPU", {"CUDAExecutionProvider", "DmlExecutionProvider"}},
-              {"NPU", {"QNNExecutionProvider"}}};
-    }
-    std::map<std::string, std::vector<DeviceCapacity>> GetDeviceCapacities() const override {
-      return {{"CUDAExecutionProvider", {{16}, {}}}, {"QNNExecutionProvider", {}}};
-    }
-  } detector;
-
-  const std::vector<ExecutionTarget> expected = {
-      {"CUDAExecutionProvider", 0, "GPU", {16}},
-      {"CUDAExecutionProvider", 1, "GPU", {}},
-      {"CPUExecutionProvider", 0, "CPU", {}},
-      {"DmlExecutionProvider", 0, "GPU", {}},
-      {"QNNExecutionProvider", 0, "NPU", {}},
-  };
-  EXPECT_EQ(detector.GetExecutionTargets(), expected);
 }
 
 TEST(EpDetectorLegacyAdapterTest, ExecutionTargetsAdaptProvidersWithoutCapacitySupport) {

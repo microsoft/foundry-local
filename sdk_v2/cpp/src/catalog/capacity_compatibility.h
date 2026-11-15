@@ -19,13 +19,13 @@ struct ModelCapacityRequirements {
   std::optional<uint64_t> minimum_vram_bytes;
 };
 
-enum class CompatibilityState { kFits, kDoesNotFit, kUnknown };
-enum class CompatibilityReason { kSufficientCapacity, kInsufficientCapacity, kMissingRequirement, kUnknownCapacity };
+enum class CompatibilityState { kFits,
+                                kDoesNotFit,
+                                kUnknown };
 
 struct CompatibilityResult {
   CompatibilityState state;
-  CompatibilityReason reason;
-  std::vector<ExecutionTarget> eligible_targets;
+  std::optional<ExecutionTarget> preferred_target;
 };
 
 // Capacity-based device movement is disabled: GenAI has a process-wide CUDA stream and independent component sessions.
@@ -83,33 +83,22 @@ inline bool HasNonTextModalities(const ModelInfo& info) {
 
 inline CompatibilityResult EvaluateCapacity(bool is_gpu, const ModelCapacityRequirements& requirements,
                                             std::span<const ExecutionTarget> targets) {
-  CompatibilityResult result{CompatibilityState::kUnknown, CompatibilityReason::kUnknownCapacity, {}};
+  CompatibilityResult result{CompatibilityState::kUnknown, {}};
   if (!is_gpu || !requirements.minimum_vram_bytes) {
-    result.reason = CompatibilityReason::kMissingRequirement;
-    result.eligible_targets.assign(targets.begin(), targets.end());
     return result;
   }
   bool unknown = targets.empty();
-  bool fits = false;
   for (const auto& target : targets) {
     if (target.device_type != "GPU" || !target.capacity.total_vram_bytes) {
       unknown = true;
-      result.eligible_targets.push_back(target);
-    } else if (*target.capacity.total_vram_bytes >= *requirements.minimum_vram_bytes) {
-      fits = true;
-      result.eligible_targets.push_back(target);
+    } else if (*target.capacity.total_vram_bytes >= *requirements.minimum_vram_bytes && !result.preferred_target) {
+      result.preferred_target = target;
     }
   }
-  if (fits) {
+  if (result.preferred_target) {
     result.state = CompatibilityState::kFits;
-    result.reason = CompatibilityReason::kSufficientCapacity;
-    std::stable_partition(result.eligible_targets.begin(), result.eligible_targets.end(), [&](const auto& target) {
-      return target.device_type == "GPU" && target.capacity.total_vram_bytes &&
-             *target.capacity.total_vram_bytes >= *requirements.minimum_vram_bytes;
-    });
   } else if (!unknown) {
     result.state = CompatibilityState::kDoesNotFit;
-    result.reason = CompatibilityReason::kInsufficientCapacity;
   }
   return result;
 }
@@ -139,15 +128,6 @@ inline CompatibilityResult EvaluateProviderCapacity(bool is_gpu, const ModelCapa
     append_provider(required_provider);
   }
   return EvaluateCapacity(is_gpu, requirements, candidates);
-}
-
-inline bool MeetsCapacityRequirements(bool is_gpu, const ModelCapacityRequirements& requirements,
-                                      std::span<const DeviceCapacity> devices) {
-  std::vector<ExecutionTarget> targets;
-  for (const auto& device : devices) {
-    targets.push_back({{}, 0, "GPU", device});
-  }
-  return EvaluateCapacity(is_gpu, requirements, targets).state != CompatibilityState::kDoesNotFit;
 }
 
 }  // namespace fl
