@@ -26,23 +26,21 @@ constexpr uint64_t kArchiveMaxBytes = 64ULL * 1024 * 1024;
 std::optional<fl::EpBundleManifest> BuildWebGpuManifest() {
 #if defined(_WIN32) && defined(_M_ARM64)
   fl::EpBundleManifest manifest;
-  manifest.bundle_id = "webgpu-ep-0.6.0-win-arm64";
+  manifest.bundle_id = "webgpu-ep-0.2.1-win-arm64";
   manifest.provider_relative_path = "onnxruntime_providers_webgpu.dll";
   manifest.artifacts = {{
       .id = "webgpu-ep",
-      .url = "https://foundrypackages-ffhrdhbxb7gpdreh.b02.azurefd.net/webgpu_ep_0.6.0_win-arm64.zip",
+      .url = "https://foundrypackages-ffhrdhbxb7gpdreh.b02.azurefd.net/webgpu_ep_0.2.1_win-arm64.zip",
       .is_archive = true,
-      .archive_sha256 = "50c2e995eb2ef632d1b95877f667bdbbb2f78b79c0cb3bbfa22079fa66d92d3c",
+      .archive_sha256 = "3674C8BD50F19AB84D3F738AC426DB37EB119BC1B790525B5A4F4139C253AF08",
       .extracted_files =
           {
-              {.relative_path = "D3D12/D3D12Core.dll",
-               .sha256 = "22b9a7bcc14c73c159b5bca6dccea8621e671c0a2563a4a6984511c34c7c0662"},
-              {.relative_path = "D3D12/d3d12SDKLayers.dll",
-               .sha256 = "7a70eae8658cdb42eb0f2e868516a0587c01826797741f55da00ec32edeb8e12"},
               {.relative_path = "dxcompiler.dll",
-               .sha256 = "06d7e616e7825083f2bb80a3e1d48ad83a43ce981502543b7904e176a81ba3b8"},
+               .sha256 = "3895C1F437E8E91A771F562AD2E5EA9EF918365EA1D7D4216AF4C58BA87E9D7B"},
+              {.relative_path = "dxil.dll",
+               .sha256 = "9377B286B378AF2ACD7DA7686F25FB60C7D22DEC4BA384BAB0523494DE3E75D0"},
               {.relative_path = "onnxruntime_providers_webgpu.dll",
-               .sha256 = "2f62bddd2a902d76107f8b10015bab9c6e7dfbc296f1eb673006b6486b2f664b"},
+               .sha256 = "63CFEF0E7FB8FDC2238F69CD8E804F50FDA393B2B60C448DAEC73E031DE75058"},
           },
       .ignored_archive_paths = {"version.json"},
       .archive_max_bytes = kArchiveMaxBytes,
@@ -53,23 +51,21 @@ std::optional<fl::EpBundleManifest> BuildWebGpuManifest() {
   return manifest;
 #elif defined(_WIN32) && defined(_M_X64)
   fl::EpBundleManifest manifest;
-  manifest.bundle_id = "webgpu-ep-0.6.0-win-x64";
+  manifest.bundle_id = "webgpu-ep-0.2.1-win-x64";
   manifest.provider_relative_path = "onnxruntime_providers_webgpu.dll";
   manifest.artifacts = {{
       .id = "webgpu-ep",
-      .url = "https://foundrypackages-ffhrdhbxb7gpdreh.b02.azurefd.net/webgpu_ep_0.6.0_win-x64.zip",
+      .url = "https://foundrypackages-ffhrdhbxb7gpdreh.b02.azurefd.net/webgpu_ep_0.2.1_win-x64.zip",
       .is_archive = true,
-      .archive_sha256 = "42824c6177439c515ebc533784b2416b7f7473eb5da507df815044c62f499699",
+      .archive_sha256 = "91A05B2C9EAF326011FE74604BBDF06E08C5B95A1F40425F4426EF0E90A9984D",
       .extracted_files =
           {
-              {.relative_path = "D3D12/D3D12Core.dll",
-               .sha256 = "85d7f21ffa11fd96d0657ec30c75c805bcd0d2458f602a27b7f111789e64e116"},
-              {.relative_path = "D3D12/d3d12SDKLayers.dll",
-               .sha256 = "77e982bc1148d48d1d47301c7bc8bc2c62dea987bf23f5b4c16b7786ac2d4f01"},
               {.relative_path = "dxcompiler.dll",
-               .sha256 = "0e7b89bb8642589b64dfec46c99f147ce391379ec21120f8d488d9bb2a6ff620"},
+               .sha256 = "174DBC3DF8F7AF5C32C0E39F43C0D5BC576395EDC3CCDD64119A1B63C081ED55"},
+              {.relative_path = "dxil.dll",
+               .sha256 = "080C02F62E90D0AB7ACC463BBC10280C37397DC6D036224D7C10F2ED9C20E13D"},
               {.relative_path = "onnxruntime_providers_webgpu.dll",
-               .sha256 = "cbb86ec91872880a323179814a0e31f88ceaa1750574cec57a15ece1a1e29fee"},
+               .sha256 = "BE2EBCC0A96D1558D9123C04E75C2851260FE45C9DBC8959CB2CD8D11B83ABBE"},
           },
       .ignored_archive_paths = {"version.json"},
       .archive_max_bytes = kArchiveMaxBytes,
@@ -80,17 +76,17 @@ std::optional<fl::EpBundleManifest> BuildWebGpuManifest() {
   return manifest;
 #elif defined(__APPLE__) && defined(__aarch64__)
   fl::EpBundleManifest manifest;
-  manifest.bundle_id = "webgpu-ep-0.6.0-macos-arm64";
+  manifest.bundle_id = "webgpu-ep-0.2.1-macos-arm64";
   manifest.provider_relative_path = "libonnxruntime_providers_webgpu.dylib";
   manifest.artifacts = {{
       .id = "webgpu-ep",
-      .url = "https://foundrypackages-ffhrdhbxb7gpdreh.b02.azurefd.net/webgpu_ep_0.6.0_macos-arm64.zip",
+      .url = "https://foundrypackages-ffhrdhbxb7gpdreh.b02.azurefd.net/webgpu_ep_0.2.1_macos-arm64.zip",
       .is_archive = true,
-      .archive_sha256 = "a1f15414fc5c2ea1f5d446df64118e4a507d0c8da3b6a4b999d208512ed85a14",
+      .archive_sha256 = "5F0F8378172F53EFA281328F33D1EBC793E44197FFB4CC605D02C593B891C0EA",
       .extracted_files =
           {
               {.relative_path = "libonnxruntime_providers_webgpu.dylib",
-               .sha256 = "1824eff20892a46458fe276b412c2cbcb2f704a8d056084e89d7a45374c72fb8"},
+               .sha256 = "8FAC874A60F32F0127C74CB7DEF915807FCC8A6C30B77629E45F8CEE60272EAE"},
           },
       .ignored_archive_paths = {"version.json"},
       .archive_max_bytes = kArchiveMaxBytes,

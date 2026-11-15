@@ -33,7 +33,7 @@ namespace {
 
 // Production WebGPU EP package URL used for exercising large binary downloads.
 constexpr const char* kWebGpuZipUrl =
-    "https://foundrypackages-ffhrdhbxb7gpdreh.b02.azurefd.net/webgpu_ep_0.6.0_win-x64.zip";
+    "https://foundrypackages-ffhrdhbxb7gpdreh.b02.azurefd.net/webgpu_ep_0.1.0_win-x64.zip";
 
 constexpr const char* kUserAgent = "FoundryLocal";
 
@@ -109,7 +109,7 @@ TEST(DISABLED_HttpDownload, ReturnsFalseAndWritesNoFileOnUnresolvableHost) {
   RecordingLogger logger;
   auto dest = TempPath::CreateTempFile("fl_webgpu_zip_unresolvable_");
 
-  bool ok = HttpDownloadFile("https://foundry-local-test.invalid/webgpu_ep_0.6.0_win-x64.zip", dest.path(), kUserAgent,
+  bool ok = HttpDownloadFile("https://foundry-local-test.invalid/webgpu_ep_0.1.0_win-x64.zip", dest.path(), kUserAgent,
                              /*cancel_flag=*/nullptr, /*progress_cb=*/{}, logger);
 
   EXPECT_FALSE(ok);
