@@ -152,27 +152,6 @@ Register a compatible CUDA provider before refreshing the catalog.
 Hosted catalogs use the execution host's provider/device/capacity snapshot, never the client's local GPU.
 Older hosts that report only provider names retain unknown-capacity behavior.
 
-### Real-GPU catalog end-to-end test
-
-`AzureModelCatalogCapacityEndToEndTest.RealCudaCapacityFiltersParsedCatalogAndOfflineSnapshot` uses the real
-ORT environment, registered CUDA provider, EP detector, Azure catalog parser, selection logic, and disk snapshot.
-Only the catalog HTTP response is replaced with controlled metadata; no model downloads or inference are required.
-Requirements are derived from the detected devices, covering exact total-capacity fit, oversized GPU rejection,
-CPU fallback, aliases with no fitting variants, missing requirements, explicit zero, and offline snapshot reuse.
-
-Build with the capacity-enabled ORT described above and run from the repository root on Linux:
-
-```bash
-FOUNDRY_LOCAL_TEST_CUDA_EP_LIBRARY=/absolute/path/to/libonnxruntime_providers_cuda.so \
-  sdk_v2/cpp/build/Linux/Release/bin/foundry_local_tests \
-  --gtest_filter='AzureModelCatalogCapacityEndToEndTest.*'
-```
-
-The provider must match the ORT runtime used to build the tests. Configure CUDA and cuDNN library search paths
-as for normal CUDA usage. The capacity API is required to build; the test skips when the provider path is unset.
-Once the provider path is set, registration failures, missing visible GPUs, and failed capacity queries fail
-the test. Set `CUDA_VISIBLE_DEVICES=7,2` (or another valid subset) to verify reordered device visibility.
-
 ## Clearing a Model Cache
 
 Use `Model::RemoveFromCache()` to clear a completed, interrupted, or corrupted download.
