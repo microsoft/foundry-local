@@ -2038,7 +2038,9 @@ TEST_F(QwenNativeProductionIntegrationTest, ReasoningOnlyOutputLimitRejectsRequi
               auto generator = std::make_unique<FixedOutputGenerator>(
                   "ponder", BackendTerminationCause::kOutputTokenLimit, true, nullptr, 4, 1);
               generator->EnableAuthoritativeControls(
-                  instance.GetGenAIConfig().GetChatBackendKind() == ChatBackendKind::kEngine ? 0 : kClassicControlOffset);
+                  instance.GetGenAIConfig().GetChatBackendKind() == ChatBackendKind::kEngine
+                      ? 0
+                      : kClassicControlOffset);
               return generator;
             });
         KeyValuePairs options;
@@ -2114,7 +2116,8 @@ TEST_F(QwenNativeProductionIntegrationTest, RepairContextOverflowIsInternalUnles
     } catch (const Exception& ex) {
       EXPECT_EQ(ex.code(), cancel ? FOUNDRY_LOCAL_ERROR_OPERATION_CANCELLED : FOUNDRY_LOCAL_ERROR_INTERNAL);
       if (!cancel) {
-        EXPECT_NE(std::string(ex.what()).find("Private tool-call recovery exceeded context capacity"), std::string::npos);
+        EXPECT_NE(std::string(ex.what()).find("Private tool-call recovery exceeded context capacity"),
+                  std::string::npos);
       }
     }
     EXPECT_EQ(attempts, 2);
@@ -2199,7 +2202,11 @@ TEST_F(QwenNativeProductionIntegrationTest, NativeAutomaticAndDisabledToolsShare
   const std::string literal = "literal <think></think><tool_call></tool_call>\n\"quoted\"\\path";
   const std::string final_user = literal + "\nFINAL_SHARED_SENTINEL";
   const nlohmann::json schema{
-      {"type", "object"}, {"properties", {{"city", {{"type", "string"}}}}}, {"required", {"city"}}, {"additionalProperties", false}};
+      {"type", "object"},
+      {"properties", {{"city", {{"type", "string"}}}}},
+      {"required", {"city"}},
+      {"additionalProperties", false},
+  };
   const auto tools = nlohmann::json::array(
       {{{"type", "function"}, {"function", {{"name", "lookup"}, {"description", literal}, {"parameters", schema}}}}});
   for (auto* model : qualified_models_) {
@@ -2232,7 +2239,29 @@ TEST_F(QwenNativeProductionIntegrationTest, NativeAutomaticAndDisabledToolsShare
         Request request;
         if (json_api) {
           const nlohmann::json body{
-              {"model", model->ModelId()}, {"tools", tools}, {"tool_choice", choice}, {"messages", {{{"role", "user"}, {"content", literal}}, {{"role", "assistant"}, {"content", literal}, {"reasoning_content", literal}, {"tool_calls", {{{"id", "call_1"}, {"type", "function"}, {"function", {{"name", "lookup"}, {"arguments", R"({"city":"Paris"})"}}}}}}}, {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", literal}}, {{"role", "user"}, {"content", final_user}}}}};
+              {"model", model->ModelId()},
+              {"tools", tools},
+              {"tool_choice", choice},
+              {"messages",
+               {
+                   {{"role", "user"}, {"content", literal}},
+                   {
+                       {"role", "assistant"},
+                       {"content", literal},
+                       {"reasoning_content", literal},
+                       {"tool_calls",
+                        {
+                            {
+                                {"id", "call_1"},
+                                {"type", "function"},
+                                {"function", {{"name", "lookup"}, {"arguments", R"({"city":"Paris"})"}}},
+                            },
+                        }},
+                   },
+                   {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", literal}},
+                   {{"role", "user"}, {"content", final_user}},
+               }},
+          };
           request.AddOwnedItem(std::make_unique<TextItem>(body.dump(), FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON));
         } else {
           request.options.Add(FOUNDRY_LOCAL_PARAM_TOOL_CHOICE, choice);
