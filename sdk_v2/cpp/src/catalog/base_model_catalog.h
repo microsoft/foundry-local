@@ -109,6 +109,9 @@ class BaseModelCatalog : public ICatalog {
   using VariantEligibility = std::function<bool(const Model&)>;
   virtual VariantEligibility MakeVariantEligibility() const { return {}; }
   virtual VariantEligibility MakeVariantVisibility() const { return {}; }
+  virtual std::pair<VariantEligibility, VariantEligibility> MakeVariantPredicates() const {
+    return {MakeVariantEligibility(), MakeVariantVisibility()};
+  }
 
   virtual bool ShouldRethrowFetchErrors() const { return false; }
 

@@ -104,7 +104,7 @@ class ModelBackend : public BackendObject {
   virtual void Load(std::optional<std::string_view> expected_path = std::nullopt) = 0;
   virtual void Unload() = 0;
   virtual void RemoveFromCache(std::optional<std::string_view> expected_path = std::nullopt) = 0;
-  virtual std::vector<ModelBackend*> Variants() const = 0;
+  virtual std::vector<ModelBackend*> Variants(bool include_hidden = false) const = 0;
   virtual void SelectVariant(const ModelBackend& variant) = 0;
   virtual std::unique_ptr<SessionBackend> CreateSession() const = 0;
 };

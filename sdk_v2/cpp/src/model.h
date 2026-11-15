@@ -105,6 +105,9 @@ class Model {
   bool HasEligibleDefaultVariant() const;
   void SetDefaultVariantRefresh(std::function<void()> refresh);
   void UpdateVariantVisibility(const std::function<bool(const Model&)>& is_visible);
+  std::optional<uint64_t> MinimumVramBytes() const;
+  void UpdateCapacityRequirement(const ModelInfo& info);
+  ModelInfo CapacityInfoSnapshot() const;
   /// Hosted loads pin the selected artifact without loading weights into the metadata manager.
   /// Matching ID/path handles share the pin so any of them can release it.
   bool PreserveLoadedSelection(bool preserve);
@@ -228,6 +231,8 @@ class Model {
   // having to walk every Model and reset a local flag).
   // Mutable paths and immutable borrowed-path publications are accessed under state_mutex_.
   std::unique_ptr<const ModelInfo> info_;
+  // -2 keeps original immutable metadata; -1 denotes a refreshed missing/invalid requirement.
+  std::atomic<int64_t> refreshed_minimum_vram_bytes_{-2};
   std::atomic<bool> cached_{false};
   // Logical tombstone state. Retired models remain allocated so outstanding catalog-owned handles stay address-valid,
   // but operations that would use the registration reject them.

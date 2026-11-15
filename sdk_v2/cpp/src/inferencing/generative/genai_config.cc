@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 #include "inferencing/generative/genai_config.h"
 #include "exception.h"
+#include "inferencing/execution_provider.h"
+#include "utils.h"
 
 #include <fstream>
 #include <limits>
@@ -78,6 +80,25 @@ std::string_view GenAIConfig::DefaultProviderView() const {
   }
 
   return first.begin()->first;
+}
+
+GenAIConfig::DeviceSelection GenAIConfig::ProviderDeviceSelection(std::string_view provider) const {
+  DeviceSelection selection;
+  if (!model || !model->decoder || !model->decoder->session_options) return selection;
+  const auto normalized = ToLower(EPUtils::NormalizeRegistrationName(std::string(provider)));
+  for (const auto& entry : model->decoder->session_options->provider_options) {
+    for (const auto& [name, value] : entry) {
+      if (ToLower(EPUtils::NormalizeRegistrationName(name)) != normalized) continue;
+      const auto options = nlohmann::json::parse(value, nullptr, false);
+      if (!options.is_object()) continue;
+      if (options.contains("device_filtering_options")) selection.has_hardware_filter = true;
+      if (options.contains("device_id") && options["device_id"].is_string()) {
+        selection.device_id = options["device_id"].get<std::string>();
+      }
+    }
+  }
+
+  return selection;
 }
 
 ChatBackendKind GenAIConfig::GetChatBackendKind() const {

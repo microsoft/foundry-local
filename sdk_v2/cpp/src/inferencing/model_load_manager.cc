@@ -549,7 +549,8 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "unknown execution provider override");
   }
 
-  if (resolved_ep == ExecutionProvider::kDefault) {
+  if (resolved_ep == ExecutionProvider::kDefault &&
+      !genai_config.ProviderDeviceSelection(genai_config.DefaultProvider()).IsConstrained()) {
     // OGA overrides only the decoder provider, so avoid promoting multimodal models to CUDA while component sessions
     // remain configured for another device. Text-only models retain the CUDA preference.
     if (id_str.find("generic-gpu") != std::string::npos) {
@@ -574,7 +575,6 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
                                           : EPUtils::RequiredEpForConfigProvider(config_provider);
   }
 
-  std::optional<ExecutionTarget> selected_target;
   if (model_info && model_info->device_type == DeviceType::kGPU && resolved_ep != ExecutionProvider::kCPU) {
     ModelCapacityRequirements requirements;
     if (const auto* bytes = model_info->GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
@@ -582,23 +582,28 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
       requirements.minimum_vram_bytes = static_cast<uint64_t>(*bytes);
     }
     if (requirements.minimum_vram_bytes) {
-      const auto targets = ep_detector_.GetExecutionTargets();
+      // Decoder EP overrides clear provider options; only unchanged routes retain the artifact's device constraints.
+      const auto targets =
+          ConfiguredCapacityTargets(ep_detector_.GetExecutionTargets(),
+                                    resolved_ep == ExecutionProvider::kDefault ? &genai_config : nullptr,
+                                    requirements.minimum_vram_bytes);
       const bool generic_gpu = ep_override == ExecutionProvider::kDefault &&
-                               id_str.find("generic-gpu") != std::string::npos;
+                               id_str.find("generic-gpu") != std::string::npos &&
+                               !genai_config.ProviderDeviceSelection(genai_config.DefaultProvider()).IsConstrained();
       const auto result = EvaluateProviderCapacity(true, requirements, targets, required_ep, generic_gpu, is_multimodal);
       if (result.state == CompatibilityState::kDoesNotFit) {
         FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
                  "no execution target has sufficient total GPU memory for model: ", id_str);
       }
-      if (!result.eligible_targets.empty()) {
-        selected_target = result.eligible_targets.front();
-        required_ep = EPUtils::NormalizeRegistrationName(selected_target->provider);
+      if (result.state == CompatibilityState::kFits && !result.eligible_targets.empty()) {
+        const auto& selected_target = result.eligible_targets.front();
+        required_ep = EPUtils::NormalizeRegistrationName(selected_target.provider);
         if (generic_gpu) {
           resolved_ep = EPUtils::StringtoEP(required_ep);
         }
         logger_.Log(LogLevel::Information,
-                    fmt::format("model {} selected target {} hardware_id={} options={}", id_str, required_ep,
-                                selected_target->device_id, nlohmann::json(selected_target->options).dump()));
+                    fmt::format("model {} capacity-compatible provider {} hardware_id={}", id_str, required_ep,
+                                selected_target.device_id));
       }
     }
   }
@@ -611,8 +616,7 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
                                                                            path_str,
                                                                            std::move(genai_config),
                                                                            resolved_ep,
-                                                                           logger_,
-                                                                           selected_target));
+                                                                           logger_));
 
   auto* raw_ptr = loaded.get();
   loaded_runtimes_[runtime_key] =

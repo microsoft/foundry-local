@@ -60,8 +60,7 @@ void BaseModelCatalog::SelectDefaultVariant(Model& model, const VariantEligibili
 }
 
 void BaseModelCatalog::PopulateModels(std::vector<Model> variants) const {
-  const auto is_eligible = MakeVariantEligibility();
-  const auto is_visible = MakeVariantVisibility();
+  const auto [is_eligible, is_visible] = MakeVariantPredicates();
 
   // Group variants by alias into Model containers.
   // Matches C# Catalog.UpdateModels() pattern:
@@ -134,6 +133,7 @@ void BaseModelCatalog::PopulateModels(std::vector<Model> variants) const {
           if (known == existing_variants.end()) {
             existing->second->AddVariant(std::move(*variant));
           } else {
+            known->second->UpdateCapacityRequirement(variant->Info());
             known->second->UpdateCachedState(variant->LocalPathSnapshot());
             existing_variants.erase(known);
           }
@@ -200,8 +200,7 @@ void BaseModelCatalog::IntegrateVariants(std::vector<Model> variants) const {
     return;
   }
 
-  const auto is_eligible = MakeVariantEligibility();
-  const auto is_visible = MakeVariantVisibility();
+  const auto [is_eligible, is_visible] = MakeVariantPredicates();
 
   // Build a lookup of existing aliases -> containers so we can merge new
   // variants in O(1) per incoming variant.
@@ -375,7 +374,6 @@ void BaseModelCatalog::EnsurePopulated(bool allow_refresh) const {
 
 std::vector<Model*> BaseModelCatalog::ListModels() const {
   EnsurePopulated(/*allow_refresh=*/true);
-  const auto is_visible = MakeVariantVisibility();
 
   // PopulateModels appends to models_ under mutex_; iterate under the same lock so a
   // concurrent EnsurePopulated cannot reallocate the vector mid-iteration.
@@ -385,8 +383,7 @@ std::vector<Model*> BaseModelCatalog::ListModels() const {
   for (auto& stored : models_) {
     if (stored.active) {
       const auto variants = stored.model->Variants();
-      if (is_visible && !std::any_of(variants.begin(), variants.end(),
-                                     [&](const Model* variant) { return is_visible(*variant); })) {
+      if (variants.empty()) {
         continue;
       }
       result.push_back(stored.model.get());
@@ -400,7 +397,8 @@ std::optional<ModelInfo> BaseModelCatalog::FindIndexedModelInfo(const std::strin
   const auto index = GetIndex();
   if (!index) return std::nullopt;
   const auto found = index->id_index.find(model_id);
-  return found == index->id_index.end() ? std::nullopt : std::optional<ModelInfo>(found->second->Info());
+  return found == index->id_index.end() ? std::nullopt
+                                        : std::optional<ModelInfo>(found->second->CapacityInfoSnapshot());
 }
 
 Model* BaseModelCatalog::GetModel(const std::string& alias) const {

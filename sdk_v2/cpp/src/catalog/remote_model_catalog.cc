@@ -90,6 +90,11 @@ class RemoteModelCatalog::Devices final : public IEpDetector {
     return true;
   }
 
+  bool IsUnknownHost() const {
+    std::lock_guard lock(mutex_);
+    return hosted_ && hosted_->empty() && execution_targets_.empty();
+  }
+
  private:
   const IEpDetector& local_;
   mutable std::mutex mutex_;
@@ -122,9 +127,12 @@ bool RemoteModelCatalog::IsModelCompatible(const ModelInfo& info) const {
 std::vector<Model> RemoteModelCatalog::CreateModels(const std::vector<ModelInfo>& infos, Query query) const {
   std::vector<Model> models;
   models.reserve(infos.size());
-  const auto eligible = GetType() == CatalogType::kAzureRegistry &&
-      (query == Query::Listing || query == Query::History)
-      ? MakeCompatibilityPredicate(false, query != Query::Listing) : VariantEligibility{};
+  VariantEligibility eligible;
+  if (GetType() == CatalogType::kAzureRegistry && (query == Query::Listing || query == Query::History)) {
+    eligible = [predicate = MakeCompatibilityPredicate(query != Query::Listing)](const Model& model) mutable {
+      return predicate(model, false);
+    };
+  }
   const auto visible = query == Query::History ? MakeVariantVisibility() : VariantEligibility{};
   for (const auto& info : infos) {
     if (!IsModelCompatible(info)) continue;
@@ -172,49 +180,59 @@ std::vector<Model> RemoteModelCatalog::FetchModelVersions(const std::string& ali
 }
 
 BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeVariantEligibility() const {
-  return MakeCompatibilityPredicate(false);
+  return MakeVariantPredicates().first;
 }
 
 BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeVariantVisibility() const {
-  return [this, compatible = VariantEligibility{}](const Model& variant) mutable {
-    if (variant.Info().device_type != DeviceType::kGPU ||
-        !variant.Info().GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT)) {
-      return true;
-    }
-    if (!compatible) compatible = MakeCompatibilityPredicate(true);
-    return compatible(variant);
-  };
+  return MakeVariantPredicates().second;
 }
 
-BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeCompatibilityPredicate(bool capacity_only,
-                                                                                   bool check_capacity) const {
+std::pair<BaseModelCatalog::VariantEligibility, BaseModelCatalog::VariantEligibility>
+RemoteModelCatalog::MakeVariantPredicates() const {
+  const auto predicate = std::make_shared<CompatibilityPredicate>(MakeCompatibilityPredicate());
+  VariantEligibility eligible = [predicate](const Model& variant) { return (*predicate)(variant, false); };
+  VariantEligibility visible = [predicate](const Model& variant) {
+    if (variant.Info().device_type != DeviceType::kGPU ||
+        !variant.MinimumVramBytes()) {
+      return true;
+    }
+    return (*predicate)(variant, true);
+  };
+  return {std::move(eligible), std::move(visible)};
+}
+
+RemoteModelCatalog::CompatibilityPredicate RemoteModelCatalog::MakeCompatibilityPredicate(bool check_capacity) const {
   auto targets = devices_->GetExecutionTargets();
-  auto devices = !capacity_only && GetType() == CatalogType::kAzureRegistry
-      ? devices_->GetAvailableDevicesToEPs() : std::map<std::string, std::vector<std::string>>{};
+  auto devices = GetType() == CatalogType::kAzureRegistry
+                     ? devices_->GetAvailableDevicesToEPs()
+                     : std::map<std::string, std::vector<std::string>>{};
   std::unordered_set<std::string> providers;
   for (const auto& target : targets) {
     providers.insert(ToLower(EPUtils::NormalizeRegistrationName(target.provider)));
   }
 
-  return [this, capacity_only, check_capacity, devices = std::move(devices), targets = std::move(targets),
+  return [this, check_capacity, devices = std::move(devices), targets = std::move(targets),
           providers = std::move(providers),
-          configured_models = std::unordered_map<std::string, std::optional<GenAIConfig>>{}](
-             const Model& variant) mutable {
+          unknown_host = devices_->IsUnknownHost(),
+          evaluator_mutex = std::make_shared<std::mutex>(),
+          configured_models = std::make_shared<std::unordered_map<std::string, std::optional<GenAIConfig>>>()](
+             const Model& variant, bool capacity_only) mutable {
+    std::lock_guard lock(*evaluator_mutex);
     const auto& info = variant.Info();
     if (!capacity_only && !IsModelCompatible(info)) return false;
+    if (unknown_host) return true;
     ModelCapacityRequirements requirements;
-    if (const auto* bytes = info.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT); bytes && *bytes >= 0) {
-      requirements.minimum_vram_bytes = static_cast<uint64_t>(*bytes);
-    }
+    requirements.minimum_vram_bytes = variant.MinimumVramBytes();
     if (capacity_only && (info.device_type != DeviceType::kGPU || !requirements.minimum_vram_bytes)) return true;
 
-    const bool generic_gpu = info.model_id.find("generic-gpu") != std::string::npos;
+    bool generic_gpu = info.model_id.find("generic-gpu") != std::string::npos;
     bool is_multimodal = HasNonTextModalities(info);
     auto provider = info.execution_provider;
-    if (generic_gpu || provider.empty()) {
+    const GenAIConfig* configured_model = nullptr;
+    if (info.device_type == DeviceType::kGPU || provider.empty()) {
       const auto path = variant.LocalPathSnapshot();
       if (!path.empty()) {
-        auto [entry, inserted] = configured_models.try_emplace(path);
+        auto [entry, inserted] = configured_models->try_emplace(path);
         if (inserted) {
           try {
             entry->second = GenAIConfig::LoadFromFile((std::filesystem::path(path) / "genai_config.json").string());
@@ -224,10 +242,15 @@ BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeCompatibilityPredic
           }
         }
         if (entry->second) {
+          configured_model = &*entry->second;
           is_multimodal = entry->second->model && entry->second->model->IsMultiModal();
-          if (provider.empty() || (generic_gpu && is_multimodal)) {
+          const auto configured_provider = entry->second->DefaultProvider();
+          const bool constrained = entry->second->ProviderDeviceSelection(configured_provider).IsConstrained();
+          if (provider.empty() ||
+              (!configured_provider.empty() && (!generic_gpu || is_multimodal || constrained))) {
             provider = entry->second->DefaultProvider();
           }
+          if (constrained) generic_gpu = false;
         } else if (provider.empty() && !generic_gpu) {
           return capacity_only;
         }
@@ -237,7 +260,9 @@ BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeCompatibilityPredic
     provider = ToLower(EPUtils::NormalizeRegistrationName(provider));
 
     const auto meets_capacity = [&](const std::string& provider, bool generic_gpu = false) {
-      return !check_capacity || EvaluateProviderCapacity(info.device_type == DeviceType::kGPU, requirements, targets,
+      return !check_capacity || EvaluateProviderCapacity(info.device_type == DeviceType::kGPU, requirements,
+                                                         ConfiguredCapacityTargets(targets, generic_gpu ? nullptr : configured_model,
+                                                                                   requirements.minimum_vram_bytes),
                                                          provider, generic_gpu, is_multimodal)
                                         .state != CompatibilityState::kDoesNotFit;
     };

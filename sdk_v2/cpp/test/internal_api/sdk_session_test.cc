@@ -62,33 +62,39 @@ void CollectLocal(flStreamingCallbackData data, std::string& text) {
 
 class ProviderBackend final : public api::ManagerBackend {
  public:
-  explicit ProviderBackend(std::shared_ptr<api::ManagerBackend> metadata = {})
-      : ManagerBackend(api::BackendKind::Embedded), metadata_(std::move(metadata)) {}
+  explicit ProviderBackend(std::shared_ptr<api::ManagerBackend> metadata = {}, api::CatalogBackend* public_catalog = nullptr)
+      : ManagerBackend(api::BackendKind::Embedded), metadata_(std::move(metadata)), public_catalog_(public_catalog) {}
 
   api::CatalogBackend& GetCatalog(CatalogType type) override {
+    if (type == CatalogType::kPublic && public_catalog_) return *public_catalog_;
     if (metadata_) {
       return metadata_->GetCatalog(type);
     }
     FL_THROW(FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED, "provider fixture has no catalog");
   }
   std::unique_ptr<api::ModelBackend> CaptureModel(
-      const api::ModelBackend&, std::unique_ptr<LoadedSelectionReservation>*) override {
+      const api::ModelBackend& model, std::unique_ptr<LoadedSelectionReservation>* reservation) override {
+    if (metadata_) return metadata_->CaptureModel(model, reservation);
     FL_THROW(FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED, "provider fixture has no model");
   }
   bool IsModelArtifactLoaded(const std::string&, const std::string&) const override { return false; }
-  void ReconcileLoadedSelections(const std::function<bool(const std::string&, const std::string&)>&) override {}
+  void ReconcileLoadedSelections(const std::function<bool(const std::string&, const std::string&)>& predicate) override {
+    if (metadata_) metadata_->ReconcileLoadedSelections(predicate);
+  }
   void UnloadModelArtifact(const std::string&, const std::string&) override {}
   void StartWebService() override {}
   const std::vector<std::string>& GetWebServiceUrls() const override { return urls_; }
   void StopWebService() override {}
   std::span<const flEpInfo> GetDiscoverableEps() const override { return eps_; }
   api::DeviceProviders GetRuntimeDevices() const override {
-    return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"wire-ep"}}};
+    return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", {gpu_provider}}};
   }
   api::RuntimeDeviceSnapshot GetRuntimeDeviceSnapshot() const override {
-    return {GetRuntimeDevices(), {{"wire-ep", 7, "GPU", {total_vram_bytes}}}};
+    return {GetRuntimeDevices(), {{gpu_provider, 7, "GPU", {total_vram_bytes}}}};
   }
-  void SetCatalogRuntimeDevices(api::DeviceProviders, std::vector<ExecutionTarget>) override {}
+  void SetCatalogRuntimeDevices(api::DeviceProviders devices, std::vector<ExecutionTarget> targets) override {
+    if (metadata_) metadata_->SetCatalogRuntimeDevices(std::move(devices), std::move(targets));
+  }
   EpDownloadResult DownloadAndRegisterEps(const std::vector<std::string>* names,
                                           const api::EpProgressCallback& progress) override {
     if (!names || *names != std::vector<std::string>{"wire-ep"}) {
@@ -110,9 +116,11 @@ class ProviderBackend final : public api::ManagerBackend {
 
   std::atomic<bool> reporting_download{false};
   uint64_t total_vram_bytes = 8;
+  std::string gpu_provider = "wire-ep";
 
  private:
   std::shared_ptr<api::ManagerBackend> metadata_;
+  api::CatalogBackend* public_catalog_;
   std::vector<std::string> urls_;
   std::vector<flEpInfo> eps_{{FOUNDRY_LOCAL_DATA_VERSION, "wire-ep", false}};
 };
@@ -352,7 +360,7 @@ class SdkSessionTest : public testing::Test {
     return std::make_shared<api::HostedContext>(client_, "session-test-host", 1);
   }
 
-  void WriteTestCatalogSnapshot(const std::string& registry) {
+  void WriteTestCatalogSnapshot(const std::string& registry, std::optional<int64_t> minimum_vram_bytes = std::nullopt) {
     const auto cache = root_ / "models" / (registry + "-" + Sha256String("azureml://registries/" + registry));
     struct Variant {
       const char* name;
@@ -370,6 +378,9 @@ class SdkSessionTest : public testing::Test {
       info.alias = "shared";
       info.device_type = variant.device;
       info.execution_provider = variant.provider;
+      if (variant.device == DeviceType::kGPU && minimum_vram_bytes) {
+        info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = *minimum_vram_bytes;
+      }
       info.string_properties[AzureRegistryCatalog::kRegistryProperty] = registry;
       models.push_back(std::move(info));
       const auto path = cache / (std::string(variant.name) + "-1");
@@ -949,6 +960,98 @@ TEST_F(SdkSessionTest, HostedRuntimeSnapshotWithoutHostNeverUsesClientHardware) 
   const auto snapshot = hosted->GetRuntimeDeviceSnapshot();
   EXPECT_TRUE(snapshot.devices.empty());
   EXPECT_TRUE(snapshot.execution_targets.empty());
+}
+
+TEST_F(SdkSessionTest, HostedColdCatalogRechecksHostBeforeCapturingLoadSelection) {
+  WriteTestCatalogSnapshot("cold-registry");
+  KeyValuePairs options;
+  options.Add("name", "cold-registry");
+  auto& source = manager_->GetCatalog(CatalogType::kAzureRegistry, options);
+  auto metadata = std::make_shared<ProviderBackend>(manager_, &source);
+  model_dispatcher_ = std::make_unique<ModelDispatcher>(metadata);
+  auto context = ClientContext();
+  bool available = false;
+  int acquired = 0;
+  auto hosted = api::CreateHostedBackend(metadata, [&](bool acquire) {
+    if (acquire) {
+      ++acquired;
+      available = true;
+    }
+
+    return available ? context : std::shared_ptr<api::HostedContext>{};
+  });
+  auto& catalog = hosted->GetCatalog(CatalogType::kPublic);
+  auto* alias = catalog.GetModel("shared");
+  ASSERT_NE(alias, nullptr);
+  EXPECT_EQ(acquired, 0);
+  EXPECT_EQ(alias->Variants().size(), 3u);
+  // The fixture deliberately lacks real model weights; only routing is exercised.
+  EXPECT_THROW(alias->Load(), std::exception);
+  EXPECT_GT(acquired, 0);
+  EXPECT_EQ(alias->Info().model_id, "shared-generic-cpu:1");
+}
+
+TEST_F(SdkSessionTest, HostedCacheRemovalResolvesAnExplicitlySelectedHiddenLeaf) {
+  WriteTestCatalogSnapshot("hidden-registry", 16);
+  const api::DeviceProviders all_devices{{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"WebGpuExecutionProvider"}}};
+  manager_->SetCatalogRuntimeDevices(all_devices, {{"WebGpuExecutionProvider", 7, "GPU", {24}}});
+  KeyValuePairs options;
+  options.Add("name", "hidden-registry");
+  auto& source = manager_->GetCatalog(CatalogType::kAzureRegistry, options);
+  auto* source_alias = source.GetModel("shared");
+  ASSERT_NE(source_alias, nullptr);
+  api::ModelBackend* gpu = nullptr;
+  for (auto* variant : source_alias->Variants()) {
+    if (variant->Info().model_id == "shared-generic-gpu:1") gpu = variant;
+  }
+  ASSERT_NE(gpu, nullptr);
+  source_alias->SelectVariant(*gpu);
+  ASSERT_TRUE(gpu->IsCached());
+  auto metadata = std::make_shared<ProviderBackend>(manager_, &source);
+  model_dispatcher_ = std::make_unique<ModelDispatcher>(metadata);
+  auto provider = std::make_shared<ProviderBackend>();
+  provider->gpu_provider = "WebGpuExecutionProvider";
+  manager_dispatcher_ = std::make_unique<ManagerDispatcher>(provider, *lifetime_);
+  auto context = ClientContext();
+  auto hosted = api::CreateHostedBackend(metadata, [&](bool) { return context; });
+  auto& catalog = hosted->GetCatalog(CatalogType::kPublic);
+  auto* alias = catalog.GetModel("shared");
+  ASSERT_NE(alias, nullptr);
+  const auto visible = alias->Variants();
+  for (auto* variant : visible) {
+    EXPECT_NE(variant->Info().model_id, "shared-generic-gpu:1");
+  }
+  ASSERT_LT(visible.size(), alias->Variants(/*include_hidden=*/true).size());
+  EXPECT_EQ(alias->Info().model_id, "shared-generic-gpu:1");
+  EXPECT_NO_THROW(alias->RemoveFromCache());
+  EXPECT_FALSE(gpu->IsCached());
+  EXPECT_FALSE(std::filesystem::exists(gpu->GetPath()));
+}
+
+TEST_F(SdkSessionTest, HostedColdDownloadRechecksHostBeforeSelectingCachedVariant) {
+  WriteTestCatalogSnapshot("cold-download-registry");
+  KeyValuePairs options;
+  options.Add("name", "cold-download-registry");
+  auto& source = manager_->GetCatalog(CatalogType::kAzureRegistry, options);
+  auto metadata = std::make_shared<ProviderBackend>(manager_, &source);
+  auto context = ClientContext();
+  bool available = false;
+  int acquired = 0;
+  auto hosted = api::CreateHostedBackend(metadata, [&](bool acquire) {
+    if (acquire) {
+      ++acquired;
+      available = true;
+    }
+    return available ? context : std::shared_ptr<api::HostedContext>{};
+  });
+  auto& catalog = hosted->GetCatalog(CatalogType::kPublic);
+  auto* alias = catalog.GetModel("shared");
+  ASSERT_NE(alias, nullptr);
+  ASSERT_NE(alias->Info().model_id, "shared-generic-cpu:1");
+  EXPECT_EQ(acquired, 0);
+  EXPECT_NO_THROW(alias->Download({}));
+  EXPECT_GT(acquired, 0);
+  EXPECT_EQ(alias->Info().model_id, "shared-generic-cpu:1");
 }
 
 TEST_F(SdkSessionTest, CatalogRuntimeDevicesInvalidateExistingTestRegistriesAndApplyToNewOnes) {

@@ -2,9 +2,11 @@
 
 #include "ep_detection/execution_target.h"
 #include "inferencing/execution_provider.h"
+#include "inferencing/generative/genai_config.h"
 #include "model_info.h"
 #include "utils.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -25,6 +27,42 @@ struct CompatibilityResult {
   CompatibilityReason reason;
   std::vector<ExecutionTarget> eligible_targets;
 };
+
+// Capacity-based device movement is disabled: GenAI has a process-wide CUDA stream and independent component sessions.
+inline std::vector<ExecutionTarget> ConfiguredCapacityTargets(std::span<const ExecutionTarget> targets,
+                                                              const GenAIConfig* config = nullptr,
+                                                              std::optional<uint64_t> minimum_vram_bytes = std::nullopt) {
+  std::vector<ExecutionTarget> result;
+  for (const auto& target : targets) {
+    const auto provider = ToLower(EPUtils::NormalizeRegistrationName(target.provider));
+    const auto selection = config ? config->ProviderDeviceSelection(provider) : GenAIConfig::DeviceSelection{};
+    const auto count = std::count_if(targets.begin(), targets.end(), [&](const auto& other) {
+      return ToLower(EPUtils::NormalizeRegistrationName(other.provider)) == provider;
+    });
+    auto copy = target;
+    if (selection.has_hardware_filter) {
+      // Vendor/type filters are not fully represented by this snapshot. Leave the artifact's route untouched.
+      copy.capacity.total_vram_bytes.reset();
+    } else {
+      const auto& requested = selection.device_id;
+      const auto ordinal = target.options.find("device_id");
+      if (requested && ordinal != target.options.end()) {
+        if (ordinal->second != *requested) continue;
+      } else if (requested || count > 1) {
+        // An ambiguous default can still be rejected if every possible device has known, insufficient capacity.
+        const bool may_fit = !minimum_vram_bytes || std::any_of(targets.begin(), targets.end(), [&](const auto& other) {
+          return ToLower(EPUtils::NormalizeRegistrationName(other.provider)) == provider &&
+                 (!other.capacity.total_vram_bytes || *other.capacity.total_vram_bytes >= *minimum_vram_bytes);
+        });
+        if (requested || may_fit) copy.capacity.total_vram_bytes.reset();
+      }
+    }
+
+    result.push_back(std::move(copy));
+  }
+
+  return result;
+}
 
 inline bool HasNonTextModalities(const ModelInfo& info) {
   for (const auto* key : {FOUNDRY_LOCAL_MODEL_PROP_INPUT_MODALITIES_STR, FOUNDRY_LOCAL_MODEL_PROP_OUTPUT_MODALITIES_STR}) {

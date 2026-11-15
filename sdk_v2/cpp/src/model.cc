@@ -162,6 +162,7 @@ Model::Model(ContainerTag, Model first_variant) {
 
 Model::Model(Model&& other) noexcept
     : info_(std::move(other.info_)),
+      refreshed_minimum_vram_bytes_(other.refreshed_minimum_vram_bytes_.load()),
       cached_(other.cached_.load()),
       active_(other.active_.load()),
       local_path_(std::move(other.local_path_)),
@@ -187,6 +188,7 @@ Model::Model(Model&& other) noexcept
 Model& Model::operator=(Model&& other) noexcept {
   if (this != &other) {
     info_ = std::move(other.info_);
+    refreshed_minimum_vram_bytes_.store(other.refreshed_minimum_vram_bytes_.load());
     cached_.store(other.cached_.load());
     active_.store(other.active_.load());
     local_path_ = std::move(other.local_path_);
@@ -328,7 +330,7 @@ bool Model::TryDeactivateForRefresh() {
   if (!lifecycle_lock.owns_lock()) {
     return false;
   }
-  for (const auto* variant : Variants()) {
+  for (const auto* variant : Variants(/*include_hidden=*/true)) {
     if (variant->HasPreservedLoadedSelection() || variant->IsLoaded() || variant->active_downloads_.load() != 0) {
       return false;
     }
@@ -526,6 +528,32 @@ void Model::UpdateVariantVisibility(const std::function<bool(const Model&)>& is_
   }
 }
 
+std::optional<uint64_t> Model::MinimumVramBytes() const {
+  if (auto* selected = selected_variant_.load(std::memory_order_acquire)) return selected->MinimumVramBytes();
+  auto bytes = refreshed_minimum_vram_bytes_.load();
+  if (bytes == -2) {
+    const auto* original = Info().GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+    bytes = original ? *original : -1;
+  }
+
+  return bytes >= 0 ? std::optional<uint64_t>(static_cast<uint64_t>(bytes)) : std::nullopt;
+}
+
+void Model::UpdateCapacityRequirement(const ModelInfo& info) {
+  const auto* bytes = info.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  refreshed_minimum_vram_bytes_.store(bytes && *bytes >= 0 ? *bytes : -1);
+}
+
+ModelInfo Model::CapacityInfoSnapshot() const {
+  auto info = Info();
+  info.int_properties.erase(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  if (const auto bytes = MinimumVramBytes()) {
+    info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = static_cast<int64_t>(*bytes);
+  }
+
+  return info;
+}
+
 std::vector<Model*> Model::Variants(bool include_hidden) const {
   std::lock_guard<std::mutex> lock(state_mutex_);
 
@@ -714,7 +742,7 @@ Model Model::CaptureExecutionModel(std::unique_ptr<LoadedSelectionReservation>* 
   }
 
   std::lock_guard state_lock(state_mutex_);
-  Model snapshot(*info_, local_path_, *download_manager_, *model_load_manager_, external_registration_);
+  Model snapshot(CapacityInfoSnapshot(), local_path_, *download_manager_, *model_load_manager_, external_registration_);
   snapshot.cached_.store(cached_.load(std::memory_order_acquire), std::memory_order_release);
   if (reservation) {
     *reservation = model_load_manager_->ReserveLoadedSelection(info_->model_id, local_path_);
@@ -811,7 +839,7 @@ void Model::Load(ExecutionProvider ep, std::optional<std::string_view> expected_
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model is no longer registered");
   }
 
-  const auto& info = Info();
+  const auto info = CapacityInfoSnapshot();
   if (external_registration_ && ep == ExecutionProvider::kDefault && !info.execution_provider.empty()) {
     ep = EPUtils::StringtoEP(info.execution_provider);
     if (ep == ExecutionProvider::kUnknown) {
@@ -894,7 +922,7 @@ void Model::RemoveFromCache(std::optional<std::string_view> expected_path) {
 void Model::Deactivate() {
   active_.store(false);
   if (IsContainer()) {
-    for (auto* variant : Variants()) {
+    for (auto* variant : Variants(/*include_hidden=*/true)) {
       variant->Deactivate();
     }
   }

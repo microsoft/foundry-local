@@ -123,7 +123,7 @@ class RecordingModel final : public fl::api::ModelBackend {
 
   void Unload() override { ++calls_.unloads; }
   void RemoveFromCache(std::optional<std::string_view> = std::nullopt) override {}
-  std::vector<fl::api::ModelBackend*> Variants() const override { return {const_cast<RecordingModel*>(this)}; }
+  std::vector<fl::api::ModelBackend*> Variants(bool = false) const override { return {const_cast<RecordingModel*>(this)}; }
 
   void SelectVariant(const ModelBackend&) override {}
   std::unique_ptr<fl::api::SessionBackend> CreateSession() const override {

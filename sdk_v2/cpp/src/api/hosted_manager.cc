@@ -83,7 +83,7 @@ class HostedState {
 
   bool IsClosed() const noexcept { return closed_.load(std::memory_order_acquire); }
 
-  void RefreshCatalog(CatalogType catalog) const {
+  void RefreshCatalog(CatalogType catalog, std::shared_ptr<HostedContext> host_context = {}) const {
     RequireOpen();
     metadata->ReconcileLoadedSelections([this](const std::string& id, const std::string& path) {
       const auto context = Connect(false);
@@ -94,11 +94,11 @@ class HostedState {
                  .get<bool>();
     });
     if (catalog == CatalogType::kPublic) {
-      const auto context = Connect(false);
-      // CPU-only discovery keeps lazy catalog access working without assuming the client's GPU matches the host.
-      auto snapshot = context ? DecodeRuntimeDeviceSnapshot(
-                                    context->Call(Operation::RuntimeDevices, {{"include_execution_targets", true}}))
-                              : RuntimeDeviceSnapshot{{{"CPU", {"CPUExecutionProvider"}}}, {}};
+      if (!host_context) host_context = Connect(false);
+      // An absent host is unknown, not CPU-only. Catalog discovery must not use the client's hardware.
+      auto snapshot = host_context ? DecodeRuntimeDeviceSnapshot(
+                                         host_context->Call(Operation::RuntimeDevices, {{"include_execution_targets", true}}))
+                                   : RuntimeDeviceSnapshot{};
       metadata->SetCatalogRuntimeDevices(std::move(snapshot.devices), std::move(snapshot.execution_targets));
     }
   }
@@ -205,7 +205,10 @@ class HostedModel final : public ModelBackend {
   void Download(std::function<int(float)> progress) override {
     state_.RequireOpen();
     const auto owner = state_.metadata;
-    state_.RefreshCatalog(catalog_);
+    const auto context = catalog_ == CatalogType::kPublic
+                             ? state_.Connect(true)
+                             : std::shared_ptr<HostedContext>{};
+    state_.RefreshCatalog(catalog_, context);
     source_.Download(std::move(progress));
   }
 
@@ -217,13 +220,15 @@ class HostedModel final : public ModelBackend {
   bool PreserveLoadedSelection(bool preserve) override { return source_.PreserveLoadedSelection(preserve); }
 
   void Load(std::optional<std::string_view> expected_path) override {
-    state_.RefreshCatalog(catalog_);
+    auto context = catalog_ == CatalogType::kPublic ? state_.Connect(true) : std::shared_ptr<HostedContext>{};
+    state_.RefreshCatalog(catalog_, context);
     std::lock_guard lock(state_.selection_mutex);
     std::unique_ptr<LoadedSelectionReservation> reservation;
     const auto selected = state_.metadata->CaptureModel(source_, &reservation);
     RequirePath(selected->GetPath(), expected_path);
     const auto payload = Json{{"model", EncodeModelSelection(catalog_, *selected)}};
-    state_.Connect(true)->Call(Operation::Load, payload);
+    if (!context) context = state_.Connect(true);
+    context->Call(Operation::Load, payload);
     reservation->Commit();
   }
 
@@ -251,17 +256,13 @@ class HostedModel final : public ModelBackend {
     {
       std::lock_guard lock(state_.selection_mutex);
       const auto& id = source_.Info().model_id;
-      for (auto* variant : source_.Variants()) {
+      for (auto* variant : source_.Variants(/*include_hidden=*/true)) {
         if (variant->Info().model_id == id) {
           selected = variant;
           break;
         }
       }
-
-      if (!selected) {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model has no selected variant");
-      }
-
+      if (!selected) FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model has no selected variant");
       const auto snapshot = state_.metadata->CaptureModel(*selected);
       RequirePath(snapshot->GetPath(), expected_path);
       payload = {{"model", EncodeModelSelection(catalog_, *snapshot)}};
@@ -289,12 +290,12 @@ class HostedModel final : public ModelBackend {
     return descriptors->View();
   }
 
-  std::vector<ModelBackend*> Variants() const override {
+  std::vector<ModelBackend*> Variants(bool include_hidden = false) const override {
     if (owned_) {
       return {const_cast<HostedModel*>(this)};
     }
 
-    return handles_.Get(catalog_, source_.Variants());
+    return handles_.Get(catalog_, source_.Variants(include_hidden));
   }
 
   void SelectVariant(const ModelBackend& variant) override {
@@ -305,7 +306,8 @@ class HostedModel final : public ModelBackend {
   }
 
   std::unique_ptr<SessionBackend> CreateSession() const override {
-    state_.RefreshCatalog(catalog_);
+    auto context = catalog_ == CatalogType::kPublic ? state_.Connect(true) : std::shared_ptr<HostedContext>{};
+    state_.RefreshCatalog(catalog_, context);
     std::unique_ptr<LoadedSelectionReservation> reservation;
     Json payload;
     {
@@ -314,7 +316,7 @@ class HostedModel final : public ModelBackend {
           state_.metadata->CaptureModel(source_, &reservation);
       payload = {{"model", EncodeModelSelection(catalog_, *selected)}};
     }
-    const auto context = state_.Connect(true);
+    if (!context) context = state_.Connect(true);
     const auto identity = DecodeObjectIdentity(
         context->Call(Operation::CreateSession, payload));
     reservation->Commit();

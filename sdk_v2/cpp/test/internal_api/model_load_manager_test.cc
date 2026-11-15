@@ -17,6 +17,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -423,7 +424,7 @@ TEST(ModelLoadManagerTest, CapacityAwareGenericGpuMultimodalLoadPreservesWebGpuR
   }
 }
 
-TEST(ModelLoadManagerTest, CapacityAwareLoadSelectsSecondCudaOrdinalNotHardwareId) {
+TEST(ModelLoadManagerTest, CapacityAwareLoadPreservesConfiguredCudaOrdinalAndRedactsOptions) {
   class TargetDetector final : public fl::IEpDetector {
    public:
     std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
@@ -431,9 +432,14 @@ TEST(ModelLoadManagerTest, CapacityAwareLoadSelectsSecondCudaOrdinalNotHardwareI
     }
     std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
       return {{"CUDAExecutionProvider", 99, "GPU", {8}, {{"device_id", "0"}}},
-              {"CUDAExecutionProvider", 99, "GPU", {24}, {{"device_id", "1"}}}};
+              {"CUDAExecutionProvider", 99, "GPU", {second_capacity}, {{"device_id", "1"}}}};
     }
-    bool PrepareForModelLoad(std::string_view) override { return false; }
+    bool PrepareForModelLoad(std::string_view provider) override {
+      prepared = provider;
+      return false;
+    }
+    std::string prepared;
+    std::optional<uint64_t> second_capacity = 24;
   } detector;
   class RecordingLogger final : public fl::ILogger {
    public:
@@ -446,10 +452,48 @@ TEST(ModelLoadManagerTest, CapacityAwareLoadSelectsSecondCudaOrdinalNotHardwareI
   info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
   TempModelDir directory("capacity-second-gpu", "cuda");
   fl::ModelLoadManager manager(detector, logger);
-  EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info),
-               fl::Exception);
-  EXPECT_NE(logger.messages.find(R"(hardware_id=99 options={"device_id":"1"})"), std::string::npos);
-  EXPECT_EQ(logger.messages.find(R"(options={"device_id":"0"})"), std::string::npos);
+  std::ofstream(std::filesystem::path(directory.path()) / "genai_config.json")
+      << R"({"model":{"type":"phi3","decoder":{"session_options":{"provider_options":[{"cuda":{"device_id":"0"}}]}}}})";
+  // A configured route cannot move from CUDA 0 to CUDA 1 just because it fits.
+  EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info), fl::Exception);
+  EXPECT_TRUE(detector.prepared.empty());
+  for (const auto& options : {R"({"device_id":"1"})", R"({"device_filtering_options":{"hardware_device_id":99}})"}) {
+    std::ofstream(std::filesystem::path(directory.path()) / "genai_config.json")
+        << R"({"model":{"type":"phi3","decoder":{"session_options":{"provider_options":[{"cuda":)" << options << R"(}]}}}})";
+    detector.prepared.clear();
+    EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info), fl::Exception);
+    EXPECT_EQ(detector.prepared, "CUDAExecutionProvider");
+  }
+  EXPECT_NE(logger.messages.find("hardware_id=99"), std::string::npos);
+  std::ofstream(std::filesystem::path(directory.path()) / "genai_config.json")
+      << R"({"model":{"type":"phi3","decoder":{"session_options":{"provider_options":[{"cuda":{"device_id":"1"}}]}}}})";
+  logger.messages.clear();
+  EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kCUDA, &info), fl::Exception);
+  EXPECT_EQ(logger.messages.find("capacity-compatible"), std::string::npos);
+  detector.second_capacity.reset();
+  std::ofstream(std::filesystem::path(directory.path()) / "genai_config.json")
+      << R"({"model":{"type":"phi3v","decoder":{"session_options":{"provider_options":[{"cuda":{"device_id":"1"}}]}},
+             "encoder":{"session_options":{"provider_options":[{"cuda":{"device_id":"1"}}]}}}})";
+  detector.prepared.clear();
+  EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info), fl::Exception);
+  EXPECT_EQ(detector.prepared, "CUDAExecutionProvider");
+  EXPECT_EQ(logger.messages.find("options="), std::string::npos);
+  EXPECT_EQ(logger.messages.find("device_id"), std::string::npos);
+}
+
+TEST(ModelLoadManagerTest, UnknownCapacityDoesNotPromoteConstrainedGenericGpuProvider) {
+  CapacityGpuEpDetector detector;
+  fl::ModelInfo info;
+  info.model_id = "model-generic-gpu:1";
+  info.device_type = fl::DeviceType::kGPU;
+  info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
+  TempModelDir directory("capacity-constrained", "webgpu");
+  std::ofstream(std::filesystem::path(directory.path()) / "genai_config.json")
+      << R"({"model":{"type":"phi3","decoder":{"session_options":{"provider_options":[{"webgpu":{"device_id":"1"}}]}}}})";
+  fl::StderrLogger logger;
+  fl::ModelLoadManager manager(detector, logger);
+  EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info), fl::Exception);
+  EXPECT_EQ(detector.prepared, "WebGpuExecutionProvider");
 }
 
 TEST(ModelLoadManagerTest, GenericGpuMultimodalModelPrefersWebGpuEvenWithCudaAvailable) {

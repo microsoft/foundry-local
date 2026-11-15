@@ -146,6 +146,47 @@ TEST(AzureCatalogClientTest, RequestUsesAssetGalleryContract) {
   EXPECT_EQ(filters[6]["field"], "properties/variantInfo/variantMetadata/executionProvider");
 }
 
+TEST(AzureCatalogClientTest, UnknownHardwareMakesScopedDiscoveryAndHistoryRequests) {
+  class UnknownEpDetector final : public IEpDetector {
+   public:
+    std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override { return {}; }
+  } detector;
+  StderrLogger logger;
+  std::vector<nlohmann::json> requests;
+  auto response = nlohmann::json::parse(MakeSummaryResponse({{"gpu-model", 1}}));
+  auto& metadata = response["summaries"][0]["variantInformation"]["variantMetadata"];
+  metadata["device"] = "gpu";
+  metadata["executionProvider"] = "CUDAExecutionProvider";
+  AzureCatalogClient client("https://catalog.test", "", detector, logger,
+                            [&](const std::string&, const std::string& body) {
+                              requests.push_back(nlohmann::json::parse(body));
+                              return MakeOkResponse(response.dump());
+                            });
+  EXPECT_EQ(client.FetchAllModelInfos().size(), 1u);
+  EXPECT_EQ(client.FetchAllVersionsByAlias("gpu-model").size(), 1u);
+  ASSERT_EQ(requests.size(), 2u);
+  for (size_t i = 0; i < requests.size(); ++i) {
+    bool deployment = false, archived = false, latest = false, alias = false;
+    for (const auto& filter : requests[i]["filters"]) {
+      const auto field = filter["field"].get<std::string>();
+      EXPECT_EQ(field.find("variantMetadata/device"), std::string::npos);
+      EXPECT_EQ(field.find("variantMetadata/executionProvider"), std::string::npos);
+      deployment |= field == "annotations/systemCatalogData/deploymentOptions";
+      archived |= field == "annotations/archived";
+      latest |= field == "labels";
+      alias |= field == "annotations/tags/alias" || field == "properties/alias" || field == "name";
+    }
+    if (i == 0) {
+      EXPECT_TRUE(deployment);
+      EXPECT_TRUE(archived);
+    }
+    EXPECT_EQ(latest, i == 0);
+    if (i == 1) {
+      EXPECT_TRUE(alias);
+    }
+  }
+}
+
 TEST(AzureCatalogClientTest, OverrideReplacesDeploymentOptionFilter) {
   CpuOnlyEpDetector ep;
   StderrLogger logger;

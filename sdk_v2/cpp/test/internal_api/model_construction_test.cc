@@ -148,6 +148,24 @@ TEST(ModelConstructionTest, ExecutionCaptureRejectsRetiredCatalogSelections) {
   EXPECT_THROW(source.CaptureExecutionModel(), Exception);
 }
 
+TEST(ModelConstructionTest, HiddenPinnedLeafPreventsRetirementAndIsDeactivatedOnceReleased) {
+  test::FakeServiceBindings services;
+  auto info = MakeLeaf("hidden-gpu:1").Info();
+  info.device_type = DeviceType::kGPU;
+  auto container = Model::MakeContainer(
+      Model::FromModelInfo(info, "hidden-cache", services.download_manager, services.model_load_manager));
+  auto* leaf = container.SelectedLeaf();
+  ASSERT_NE(leaf, nullptr);
+  container.UpdateVariantVisibility([](const Model&) { return false; });
+  ASSERT_TRUE(container.Variants().empty());
+  leaf->PreserveLoadedSelection(true);
+  EXPECT_FALSE(container.TryDeactivateForRefresh());
+  EXPECT_NO_THROW(leaf->CaptureExecutionModel());
+  EXPECT_TRUE(leaf->PreserveLoadedSelection(false));
+  EXPECT_TRUE(container.TryDeactivateForRefresh());
+  EXPECT_THROW(leaf->CaptureExecutionModel(), Exception);
+}
+
 TEST(ModelConstructionTest, HostedPreservationIsSharedOnlyByMatchingModelIdsAndPaths) {
   test::FakeServiceBindings services;
   auto info = MakeLeaf("shared-model:1").Info();

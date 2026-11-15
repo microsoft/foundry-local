@@ -33,6 +33,7 @@ class RemoteModelCatalog : public BaseModelCatalog {
                                        int max_versions) const final;
   VariantEligibility MakeVariantEligibility() const final;
   VariantEligibility MakeVariantVisibility() const final;
+  std::pair<VariantEligibility, VariantEligibility> MakeVariantPredicates() const final;
 
   virtual std::vector<ModelInfo> FetchModelInfos() const = 0;
   virtual std::optional<std::vector<ModelInfo>> FetchLookupModelInfos() const { return std::nullopt; }
@@ -47,7 +48,8 @@ class RemoteModelCatalog : public BaseModelCatalog {
   const IEpDetector& CatalogDevices() const;
 
  private:
-  VariantEligibility MakeCompatibilityPredicate(bool capacity_only, bool check_capacity = true) const;
+  using CompatibilityPredicate = std::function<bool(const Model&, bool)>;
+  CompatibilityPredicate MakeCompatibilityPredicate(bool check_capacity = true) const;
   class Devices;
   std::unique_ptr<Devices> devices_;
   ModelFactory factory_;

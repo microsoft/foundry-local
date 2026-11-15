@@ -6,6 +6,41 @@
 
 using namespace fl;
 
+TEST(CapacityCompatibilityTest, ConfiguredTargetsDoNotInventDeviceSelection) {
+  const std::array<ExecutionTarget, 2> targets{{
+      {"CUDAExecutionProvider", 99, "GPU", {8}, {{"device_id", "0"}}},
+      {"CUDAExecutionProvider", 99, "GPU", {24}, {{"device_id", "1"}}},
+  }};
+  EXPECT_EQ(EvaluateCapacity(true, {16}, ConfiguredCapacityTargets(targets)).state, CompatibilityState::kUnknown);
+  EXPECT_EQ(EvaluateCapacity(true, {32}, ConfiguredCapacityTargets(targets, nullptr, 32)).state,
+            CompatibilityState::kDoesNotFit);
+  GenAIConfig config;
+  config.model.emplace();
+  config.model->decoder.emplace();
+  config.model->decoder->session_options.emplace();
+  auto& options = config.model->decoder->session_options->provider_options;
+  options.push_back({{"cuda", R"({"device_id":"0"})"}});
+  EXPECT_EQ(EvaluateCapacity(true, {16}, ConfiguredCapacityTargets(targets, &config)).state,
+            CompatibilityState::kDoesNotFit);
+  options.front()["cuda"] = R"({"device_id":"1"})";
+  const auto configured = ConfiguredCapacityTargets(targets, &config);
+  ASSERT_EQ(configured.size(), 1u);
+  EXPECT_EQ(configured.front().options.at("device_id"), "1");
+  EXPECT_EQ(EvaluateCapacity(true, {16}, configured).state, CompatibilityState::kFits);
+  options.front()["cuda"] = R"({"device_filtering_options":{"hardware_device_id":99}})";
+  EXPECT_EQ(EvaluateCapacity(true, {32}, ConfiguredCapacityTargets(targets, &config)).state,
+            CompatibilityState::kUnknown);
+  options.front()["cuda"] = R"({"device_id":"7"})";
+  EXPECT_EQ(EvaluateCapacity(true, {16}, ConfiguredCapacityTargets(targets, &config)).state,
+            CompatibilityState::kUnknown);
+  const std::array<ExecutionTarget, 2> unidentified{{
+      {"WebGpuExecutionProvider", 99, "GPU", {8}},
+      {"WebGpuExecutionProvider", 99, "GPU", {24}},
+  }};
+  EXPECT_EQ(EvaluateCapacity(true, {32}, ConfiguredCapacityTargets(unidentified)).state,
+            CompatibilityState::kUnknown);
+}
+
 TEST(CapacityCompatibilityTest, TotalVramBoundaryAndUnknowns) {
   const std::array<DeviceCapacity, 1> small{{{8}}}, exact{{{16}}}, unknown{{{std::nullopt}}}, zero{{{0}}};
   EXPECT_FALSE(MeetsCapacityRequirements(true, {16}, small));

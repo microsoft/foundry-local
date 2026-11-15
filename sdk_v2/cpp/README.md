@@ -169,7 +169,7 @@ FOUNDRY_LOCAL_TEST_CUDA_EP_LIBRARY=/absolute/path/to/libonnxruntime_providers_cu
 ```
 
 The provider must match the ORT runtime used to build the tests. Configure CUDA and cuDNN library search paths
-as for normal CUDA usage. The test skips when built without the capacity API or when the provider path is unset.
+as for normal CUDA usage. The capacity API is required to build; the test skips when the provider path is unset.
 Once the provider path is set, registration failures, missing visible GPUs, and failed capacity queries fail
 the test. Set `CUDA_VISIBLE_DEVICES=7,2` (or another valid subset) to verify reordered device visibility.
 
