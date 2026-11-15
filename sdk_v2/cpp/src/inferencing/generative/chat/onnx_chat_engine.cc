@@ -3,14 +3,12 @@
 #include "inferencing/generative/chat/onnx_chat_engine.h"
 
 #include "exception.h"
-#include "inferencing/generative/chat/inference_failure.h"
 #include "inferencing/generative/genai_model_instance.h"
 #include "inferencing/generative/toolcalling/tool_call_context.h"
 
 #include <ort_genai.h>
 
 #include <chrono>
-#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -194,23 +192,13 @@ uint64_t OnnxChatEngine::BeginTurn(const std::shared_ptr<Conversation>& conversa
               static_cast<uint64_t>(existing_tokens) + static_cast<uint64_t>(tokens.size()) +
               static_cast<uint64_t>(*plan.max_generated_tokens);
           if (total_required > max_request_length_) {
-            InferenceFailureDetails details;
-            details.cause = InferenceFailureCause::kContextLengthExceeded;
-            if (total_required <= static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()) &&
-                max_request_length_ <= static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) {
-              details.budget = ComputeRequestBudget(
-                  static_cast<int64_t>(total_required) - *plan.max_generated_tokens, *plan.max_generated_tokens,
-                  static_cast<int64_t>(max_request_length_));
-            }
-
-            throw InferenceFailureException(
+            throw ContextLengthException(
                 FL_WHERE_WITH_STACK,
                 "request requires " + std::to_string(total_required) + " total tokens (" +
                     std::to_string(existing_tokens) + " existing + " + std::to_string(tokens.size()) +
                     " input + " + std::to_string(*plan.max_generated_tokens) +
                     " output), which exceeds the Engine's maximum request length of " +
-                    std::to_string(max_request_length_) + " tokens",
-                std::move(details), FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT);
+                    std::to_string(max_request_length_) + " tokens");
           }
         }
 

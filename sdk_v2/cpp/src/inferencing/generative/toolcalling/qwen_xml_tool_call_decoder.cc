@@ -919,13 +919,15 @@ BlockParseResult ParseBlock(std::string_view source, size_t start, const Functio
     position = body_end + kParameterEnd.size();
   }
 
+  if (!std::ranges::all_of(schema_it->second.required, [&](const auto& required) {
+        return seen_parameters.contains(required);
+      })) {
+    return BlockResult(ParseState::kSchemaViolation);
+  }
+
   const auto arguments_json = arguments.dump();
   return {
-      .state = std::ranges::all_of(schema_it->second.required, [&](const auto& required) {
-        return seen_parameters.contains(required);
-      })
-                   ? ParseState::kComplete
-                   : ParseState::kSchemaViolation,
+      .state = ParseState::kComplete,
       .end = position,
       .call = ParsedToolCall{"", std::string(*function_name), arguments_json},
   };
@@ -1067,8 +1069,7 @@ RejectedBatch RejectedBatchEnd(std::string_view source, size_t invalid_position,
 
 ToolCallPayloadParseResult ParseBatch(std::string_view source, bool end_of_stream,
                                       const FunctionSchemas& schemas, bool recovery_aware,
-                                      const ToolCallMarkers& markers,
-                                      const std::shared_ptr<const ToolCallPlan>& plan) {
+                                      const ToolCallMarkers& markers) {
   std::vector<ParsedToolCall> calls;
   size_t position = 0;
   size_t batch_end = 0;
@@ -1093,21 +1094,11 @@ ToolCallPayloadParseResult ParseBatch(std::string_view source, bool end_of_strea
     if (block.state == ParseState::kInvalid || block.state == ParseState::kStructuralFailure ||
         block.state == ParseState::kSchemaViolation) {
       if (block.state == ParseState::kSchemaViolation) {
-        std::string error = "Native function arguments could not be decoded without changing their values";
-        // Preserve early fail-closed classification, but report decoded argument errors through the original plan.
-        if (plan && !block.call.name.empty()) {
-          try {
-            plan->ValidateCall(block.call);
-          } catch (const Exception& ex) {
-            error = ex.what();
-          }
-        }
-
         return {
             .disposition = ToolCallPayloadDisposition::kMalformed,
             .consumed_size = source.size(),
             .calls = {},
-            .error = std::move(error),
+            .error = "Native function arguments could not be decoded without changing their values",
         };
       }
       const auto rejected = RejectedBatchEnd(source, position, end_of_stream, schemas, markers);
@@ -1458,7 +1449,7 @@ ToolCallPayloadParser CreateQwenXmlToolCallPayloadParser(
     if (recovery_aware && body_start != std::string_view::npos && source[body_start] == '{') {
       return AdmitNativeBatch(ParseTaggedJsonBatch(source, end_of_stream, markers), plan);
     }
-    return AdmitNativeBatch(ParseBatch(source, end_of_stream, schemas, recovery_aware, markers, plan), plan);
+    return AdmitNativeBatch(ParseBatch(source, end_of_stream, schemas, recovery_aware, markers), plan);
   };
 }
 

@@ -5,7 +5,6 @@
 #ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
 
 #include "exception.h"
-#include "inferencing/generative/chat/inference_failure.h"
 #include "inferencing/session/request.h"
 
 #include <nlohmann/json.hpp>
@@ -64,103 +63,6 @@ inline std::shared_ptr<HttpRequestHandler::OutgoingResponse> ErrorResponse(const
 
   nlohmann::json body = {{"error", error_obj}};
   return JsonResponse(status, body);
-}
-
-inline nlohmann::json InferenceFailureUsageJson(const InferenceFailureUsage& usage) {
-  nlohmann::json result = {{"complete", usage.complete}, {"accounting", "consumed"}};
-  const auto add = [&](const char* name, const auto& value) {
-    if (value) {
-      result[name] = *value;
-    }
-  };
-  add("prompt_tokens", usage.prompt_tokens);
-  add("completion_tokens", usage.completion_tokens);
-  add("reasoning_tokens", usage.reasoning_tokens);
-  add("cached_prompt_tokens", usage.cached_prompt_tokens);
-  return result;
-}
-
-inline void AddInferenceFailureDetails(nlohmann::json& error, const std::exception& ex, bool include_usage = true) {
-  const auto* failure = dynamic_cast<const InferenceFailureException*>(&ex);
-  if (!failure) {
-    return;
-  }
-
-  const auto& details = failure->details();
-  error["code"] = InferenceFailureCode(details.cause);
-  nlohmann::json value = {
-      {"stage", details.recovery_attempted                                       ? "recovery"
-                : details.cause == InferenceFailureCause::kContextLengthExceeded ? "request_budget"
-                                                                                 : "tool_call"},
-      {"retryable", false},
-      {"recovery_attempted", details.recovery_attempted},
-  };
-  if (!details.original_error.empty()) {
-    value["original_error"] = details.original_error;
-  }
-  if (details.recovery_cause) {
-    value["recovery_cause"] = InferenceFailureCode(*details.recovery_cause);
-  }
-  if (details.budget) {
-    const auto& budget = *details.budget;
-    value["budget"] = {{"prompt_tokens", budget.prompt_tokens},
-                       {"output_reserve_tokens", budget.output_reserve_tokens},
-                       {"required_tokens", budget.required_tokens},
-                       {"context_limit_tokens", budget.context_limit_tokens},
-                       {"deficit_tokens", budget.deficit_tokens}};
-  }
-  if (include_usage && details.usage) {
-    value["usage"] = InferenceFailureUsageJson(*details.usage);
-    auto attempts = nlohmann::json::array();
-    for (const auto& attempt : details.attempts) {
-      if (attempt) {
-        attempts.push_back(InferenceFailureUsageJson(*attempt));
-      }
-    }
-    if (!attempts.empty()) {
-      value["usage"]["attempts"] = std::move(attempts);
-    }
-  }
-
-  error["details"] = std::move(value);
-}
-
-inline nlohmann::json ExceptionErrorJson(const Status& status, const std::exception& ex,
-                                         const std::string& message = "", bool include_usage = true) {
-  nlohmann::json error = {
-      {"message", message.empty() ? std::string(ex.what()) : message + ": " + ex.what()},
-      {"type", status.code >= 500 ? "server_error" : "invalid_request_error"},
-      {"param", nullptr},
-      {"code", nullptr},
-  };
-  AddInferenceFailureDetails(error, ex, include_usage);
-  return error;
-}
-
-inline std::shared_ptr<HttpRequestHandler::OutgoingResponse> ErrorResponse(const Status& status,
-                                                                           const std::string& message,
-                                                                           const std::exception& ex) {
-  return JsonResponse(status, {{"error", ExceptionErrorJson(status, ex, message)}});
-}
-
-inline void AddResponsesFailureDetails(nlohmann::json& response, const std::exception& ex) {
-  response["usage"] = nullptr;
-  const auto* failure = dynamic_cast<const InferenceFailureException*>(&ex);
-  if (!failure) {
-    return;
-  }
-
-  AddInferenceFailureDetails(response["error"], ex);
-  response["error"]["type"] =
-      failure->code() == FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT ? "invalid_request_error" : "server_error";
-  const auto& usage = failure->details().usage;
-  if (usage && usage->complete) {
-    response["usage"] = {{"input_tokens", *usage->prompt_tokens},
-                         {"output_tokens", *usage->completion_tokens},
-                         {"total_tokens", *usage->prompt_tokens + *usage->completion_tokens},
-                         {"input_tokens_details", {{"cached_tokens", *usage->cached_prompt_tokens}}},
-                         {"output_tokens_details", {{"reasoning_tokens", *usage->reasoning_tokens}}}};
-  }
 }
 
 inline ActionStatus ResponseToActionStatus(const std::shared_ptr<HttpRequestHandler::OutgoingResponse>& response) {

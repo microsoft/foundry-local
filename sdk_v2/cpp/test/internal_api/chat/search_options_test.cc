@@ -5,7 +5,6 @@
 // to construct params). Validates parameter mapping, token budget validation, and defaults.
 
 #include "inferencing/generative/chat/search_options.h"
-#include "inferencing/generative/chat/inference_failure.h"
 #include "inferencing/generative/chat/stop_strings.h"
 #include "inferencing/generative/toolcalling/tool_call_context.h"
 #include "inferencing/generative/toolcalling/tool_call_plan.h"
@@ -122,35 +121,13 @@ TEST(SearchOptionsParsingTest, GeneratorBudgetValidatorMatchesPreflightBoundarie
     if (budget.fits) {
       EXPECT_EQ(ValidateGeneratorRequestBudget(prompt_tokens, 10, 100), 100);
     } else {
-      EXPECT_THROW(ValidateGeneratorRequestBudget(prompt_tokens, 10, 100), fl::Exception);
+      EXPECT_THROW(ValidateGeneratorRequestBudget(prompt_tokens, 10, 100), fl::ContextLengthException);
     }
   }
 
   const auto overflow = ComputeRequestBudget(10, (std::numeric_limits<int>::max)(), 100);
   EXPECT_FALSE(overflow.fits);
   EXPECT_THROW(ValidateGeneratorRequestBudget(10, (std::numeric_limits<int>::max)(), 100), fl::Exception);
-}
-
-TEST(SearchOptionsParsingTest, ContextRejectionCarriesExactBudgetWithoutGenerationUsage) {
-  try {
-    ValidateGeneratorRequestBudget(20, 16, 32);
-    FAIL() << "Expected context rejection";
-  } catch (const Exception& ex) {
-    EXPECT_EQ(ex.code(), FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT);
-    const auto* failure = dynamic_cast<const InferenceFailureException*>(&ex);
-    ASSERT_NE(failure, nullptr);
-    EXPECT_EQ(failure->details().cause, InferenceFailureCause::kContextLengthExceeded);
-    ASSERT_TRUE(failure->details().budget);
-    const auto& budget = *failure->details().budget;
-    EXPECT_EQ(budget.prompt_tokens, 20);
-    EXPECT_EQ(budget.output_reserve_tokens, 16);
-    EXPECT_EQ(budget.required_tokens, 36);
-    EXPECT_EQ(budget.context_limit_tokens, 32);
-    EXPECT_EQ(budget.deficit_tokens, 4);
-    EXPECT_FALSE(failure->details().usage);
-  }
-
-  EXPECT_EQ(ValidateGeneratorRequestBudget(20, 12, 32), 32);
 }
 
 TEST(SearchOptionsParsingTest, OutputReserveMatchesBackendGenerationPolicy) {
@@ -437,7 +414,8 @@ TEST(EngineTurnOptionsPlanTest, SuppressesNativeStopsOnlyForAssistantTextFraming
   ASSERT_NE(raw.ActiveRawEnvelope(), nullptr);
 
   const std::vector<std::pair<ToolCallContext, bool>> cases{
-      {ToolCallContext{}, false}, {automatic, true}, {required, false}, {disabled_tools, false}, {explicit_guidance, false}, {raw, false}};
+      {ToolCallContext{}, false}, {automatic, true}, {required, false},
+      {disabled_tools, false}, {explicit_guidance, false}, {raw, false}};
   for (const auto& [context, framed] : cases) {
     for (const bool reasoning : {false, true}) {
       auto turn_context = context;

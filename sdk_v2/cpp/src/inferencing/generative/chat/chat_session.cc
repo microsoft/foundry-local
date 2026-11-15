@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 #include "inferencing/generative/chat/chat_session.h"
-#include "inferencing/generative/chat/inference_failure.h"
 
 #include "contracts/chat_completions.h"
 #include "contracts/tool_definitions.h"
@@ -859,44 +858,6 @@ struct GuidedToolRetryResult {
   bool canceled = false;
 };
 
-[[noreturn]] void ThrowBackendToolRecoveryFailure(const std::exception& error,
-                                                  const std::string& original_error,
-                                                  const InferenceFailureUsage& initial_usage,
-                                                  const InferenceFailureUsage& retry_usage = {}) {
-  const auto* sdk_error = dynamic_cast<const Exception*>(&error);
-  throw InferenceFailureException(
-      FL_WHERE_WITH_STACK, error.what(),
-      {.cause = InferenceFailureCause::kToolRecoveryFailed,
-       .usage = initial_usage.Add(retry_usage),
-       .attempts = {initial_usage, retry_usage},
-       .original_error = original_error,
-       .recovery_cause = InferenceFailureCause::kBackendFailure,
-       .recovery_attempted = true},
-      sdk_error ? sdk_error->code() : FOUNDRY_LOCAL_ERROR_INTERNAL);
-}
-
-InferenceFailureUsage FailedAttemptUsage(int prompt_tokens, int total_tokens, int reasoning_tokens,
-                                         int cached_prompt_tokens, bool backend_usage_reported) {
-  InferenceFailureUsage usage{
-      prompt_tokens, static_cast<int64_t>(total_tokens) - prompt_tokens, reasoning_tokens,
-      backend_usage_reported ? std::optional<int64_t>(cached_prompt_tokens) : std::nullopt, backend_usage_reported};
-  usage.Normalize();
-  return usage;
-}
-
-InferenceFailureCause ToolOutputFailureCause(bool natural_end, bool host_limit,
-                                             std::optional<BackendTerminationCause> termination) {
-  if (natural_end) {
-    return InferenceFailureCause::kInvalidToolCall;
-  }
-  if (host_limit || termination == BackendTerminationCause::kOutputTokenLimit ||
-      termination == BackendTerminationCause::kSessionTokenLimit) {
-    return InferenceFailureCause::kOutputBudgetExhausted;
-  }
-
-  return InferenceFailureCause::kToolOutputInterrupted;
-}
-
 [[noreturn]] void ThrowInvalidGuidedToolRetry(const std::string& detail) {
   FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
            "Model emitted a malformed tool call and guided recovery did not produce a valid tool call: " + detail);
@@ -934,7 +895,6 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
                                          const SearchOptions& options, GenAIModelInstance& model,
                                          ToolCallContext tool_ctx, const Request& request,
                                          const TextChatGeneratorFactory& factory, const std::string& validation_error,
-                                         const InferenceFailureUsage& initial_usage,
                                          std::optional<PreparedChatPrompt> retry_prompt = std::nullopt) {
   if (!tool_ctx.tool_plan || !options.stop_sequences.empty()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "Guided tool recovery requires a schema plan and no stop sequences");
@@ -961,8 +921,8 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
 
   // Keep the published prefix's token identity. Encode private correction data literally, never as controls.
   auto diagnostic = nlohmann::json(validation_error).dump(-1, ' ', true);
-  if (diagnostic.size() > InferenceFailureDetails::kMaxDiagnosticBytes) {
-    diagnostic.resize(InferenceFailureDetails::kMaxDiagnosticBytes);
+  if (diagnostic.size() > 4096) {
+    diagnostic.resize(4096);
     diagnostic += " [diagnostic truncated]";
   }
   auto correction =
@@ -1014,33 +974,20 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
   try {
     generator = CreatePreparedTextChatGenerator(messages, std::move(*retry_prompt), options, model, tool_ctx,
                                                 /*use_full_context=*/false, factory);
-  } catch (const InferenceFailureException& ex) {
+  } catch (const ContextLengthException& ex) {
     if (request.IsCancellationRequested()) {
       GuidedToolRetryResult canceled;
       canceled.canceled = true;
       return canceled;
     }
-
-    auto details = ex.details();
-    const bool repair_context_overflow = details.cause == InferenceFailureCause::kContextLengthExceeded;
-    if (repair_context_overflow) {
-      details.recovery_cause = details.cause;
-      details.cause = InferenceFailureCause::kToolRecoveryFailed;
-    }
-
-    details.original_error = validation_error;
-    details.usage = initial_usage;
-    details.attempts = {initial_usage, std::nullopt};
-    details.recovery_attempted = true;
-    throw InferenceFailureException(FL_WHERE_WITH_STACK, ex.what(), std::move(details),
-                                    repair_context_overflow ? FOUNDRY_LOCAL_ERROR_INTERNAL : ex.code());
-  } catch (const std::exception& ex) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "Private tool-call recovery exceeded context capacity: ", ex.what());
+  } catch (const std::exception&) {
     if (request.IsCancellationRequested()) {
       GuidedToolRetryResult canceled;
       canceled.canceled = true;
       return canceled;
     }
-    ThrowBackendToolRecoveryFailure(ex, validation_error, initial_usage);
+    throw;
   }
   auto splitter = CreateReasoningSplitter(tool_ctx, model, generator->PromptOpensReasoning());
 
@@ -1075,9 +1022,9 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
 
   bool tool_payload_started = native_retry;
   int output_tokens = 0;
-  while (!generator->IsDone() && !request.IsCancellationRequested() && token_boundary_error.empty() &&
-         (!options.max_output_tokens || output_tokens < *options.max_output_tokens)) {
-    try {
+  try {
+    while (!generator->IsDone() && !request.IsCancellationRequested() && token_boundary_error.empty() &&
+           (!options.max_output_tokens || output_tokens < *options.max_output_tokens)) {
       generator->GenerateNextToken();
       ++output_tokens;
       const auto token_id = generator->CurrentTokenId();
@@ -1088,26 +1035,15 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
       }
       chat_session_internal::DeliverDecodedFragment(std::move(token), token_id, splitter, process_segments,
                                                     tool_payload_started);
-    } catch (const std::exception& ex) {
-      generator->Cancel();
-      if (request.IsCancellationRequested()) {
-        result.canceled = true;
-        result.events.clear();
-        return result;
-      }
-      InferenceFailureUsage retry_usage;
-      try {
-        if (const auto usage = generator->GetTurnUsage()) {
-          // The failing token may never reach the splitter; backend usage does not identify its reasoning ownership.
-          retry_usage = {usage->prompt_tokens, usage->generated_tokens, std::nullopt,
-                         usage->cached_prompt_tokens, false};
-          retry_usage.Normalize();
-        }
-      } catch (const std::exception&) {
-        // Failed backends can rethrow their error when usage is queried. Preserve unknown accounting and the cause.
-      }
-      ThrowBackendToolRecoveryFailure(ex, validation_error, initial_usage, retry_usage);
     }
+  } catch (const std::exception&) {
+    generator->Cancel();
+    if (request.IsCancellationRequested()) {
+      result.canceled = true;
+      result.events.clear();
+      return result;
+    }
+    throw;
   }
 
   result.canceled = request.IsCancellationRequested();
@@ -1127,27 +1063,24 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
     generator->Cancel();
   }
 
-  bool backend_usage_reported = false;
   try {
     result.prompt_tokens = generator->PromptTokenCount();
     result.total_tokens = generator->TokenCount();
     if (const auto usage = generator->GetTurnUsage()) {
-      backend_usage_reported = true;
       result.prompt_tokens = usage->prompt_tokens;
       result.total_tokens = usage->prompt_tokens + usage->generated_tokens;
       result.cached_prompt_tokens = usage->cached_prompt_tokens;
       result.finish_reason = usage->finish_reason;
       result.termination_cause = usage->termination_cause;
     }
-  } catch (const std::exception& ex) {
+  } catch (const std::exception&) {
     generator->Cancel();
     if (result.canceled || request.IsCancellationRequested()) {
       result.canceled = true;
       result.events.clear();
       return result;
     }
-
-    ThrowBackendToolRecoveryFailure(ex, validation_error, initial_usage);
+    throw;
   }
 
   const bool canceled_after_usage = result.canceled || request.IsCancellationRequested();
@@ -1160,82 +1093,64 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
     return result;
   }
 
-  const bool output_budget_exceeded =
-      host_output_limit_reached ||
-      (options.max_output_tokens && result.total_tokens - result.prompt_tokens > *options.max_output_tokens);
+  if (!token_boundary_error.empty()) {
+    ThrowInvalidGuidedToolRetry(token_boundary_error);
+  }
+
   const bool natural_end = chat_session_internal::IsNaturalToolOutputEnd(
       /*canceled=*/false, /*stop_sequence_matched=*/false,
-      output_budget_exceeded, result.termination_cause);
+      host_output_limit_reached ||
+          (options.max_output_tokens && result.total_tokens - result.prompt_tokens > *options.max_output_tokens),
+      result.termination_cause);
   result.reasoning_tokens = splitter.ReasoningTokenCount();
 
-  try {
-    if (!token_boundary_error.empty()) {
-      ThrowInvalidGuidedToolRetry(token_boundary_error);
+  std::vector<ParsedToolCall> calls;
+  if (native_retry) {
+    if (natural_end && !boundary_validator.HasCompleteTokenOwnedEnvelope()) {
+      // Only this privately token-prefilled mandatory scope may end at confirmed backend EOS.
+      structured_output += tool_ctx.tool_call_end;
     }
+    const auto parser = CreateQwenTaggedJsonToolCallPayloadParser(
+        tool_ctx.tools_json, tool_ctx.tool_kinds, tool_ctx.tool_call_start, tool_ctx.tool_call_end,
+        /*repair_extra_closes=*/false, tool_ctx.tool_plan);
+    auto parsed = parser(structured_output, /*end_of_stream=*/true);
+    if (parsed.disposition != ToolCallPayloadDisposition::kParsed ||
+        structured_output.find_first_not_of(" \t\r\n", parsed.consumed_size) != std::string::npos) {
+      ThrowInvalidGuidedToolRetry(parsed.error.empty() ? "Incomplete native JSON tool-call batch" : parsed.error);
+    }
+    tool_ctx.tool_plan->ValidateBatch(parsed.calls);
+    calls = std::move(parsed.calls);
+  } else {
+    if (!tool_ctx.fenced_tool_call_output &&
+        tool_ctx.tool_call_start_token_id && tool_ctx.tool_call_end_token_id &&
+        !boundary_validator.HasCompleteTokenOwnedEnvelope()) {
+      ThrowInvalidGuidedToolRetry("Missing token-owned tool-call boundaries");
+    }
+    calls = ParseStrictGuidedToolCalls(structured_output, tool_ctx);
+  }
 
-    std::vector<ParsedToolCall> calls;
-    if (native_retry) {
-      if (natural_end && !boundary_validator.HasCompleteTokenOwnedEnvelope()) {
-        // Only this privately token-prefilled mandatory scope may end at confirmed backend EOS.
-        structured_output += tool_ctx.tool_call_end;
-      }
-      const auto parser = CreateQwenTaggedJsonToolCallPayloadParser(
-          tool_ctx.tools_json, tool_ctx.tool_kinds, tool_ctx.tool_call_start, tool_ctx.tool_call_end,
-          /*repair_extra_closes=*/false, tool_ctx.tool_plan);
-      auto parsed = parser(structured_output, /*end_of_stream=*/true);
-      if (parsed.disposition != ToolCallPayloadDisposition::kParsed ||
-          structured_output.find_first_not_of(" \t\r\n", parsed.consumed_size) != std::string::npos) {
-        ThrowInvalidGuidedToolRetry(parsed.error.empty() ? "Incomplete native JSON tool-call batch" : parsed.error);
-      }
-      tool_ctx.tool_plan->ValidateBatch(parsed.calls);
-      calls = std::move(parsed.calls);
-    } else {
-      if (!tool_ctx.fenced_tool_call_output &&
-          tool_ctx.tool_call_start_token_id && tool_ctx.tool_call_end_token_id &&
-          !boundary_validator.HasCompleteTokenOwnedEnvelope()) {
-        ThrowInvalidGuidedToolRetry("Missing token-owned tool-call boundaries");
-      }
-      calls = ParseStrictGuidedToolCalls(structured_output, tool_ctx);
-    }
+  if (!natural_end || calls.empty()) {
+    ThrowInvalidGuidedToolRetry("Incomplete, interrupted, or over-budget tool-call output");
+  }
 
-    if (!natural_end || calls.empty()) {
-      ThrowInvalidGuidedToolRetry("Incomplete, interrupted, or over-budget tool-call output");
+  for (auto& call : calls) {
+    ToolCallStreamAccumulator::Output output;
+    output.events.emplace_back(std::move(call));
+    chat_session_internal::NormalizeToolOutputBatch(output, tool_ctx);
+    if (output.malformed || output.events.empty()) {
+      ThrowInvalidGuidedToolRetry("Corrected tool call failed normalization");
     }
-
-    for (auto& call : calls) {
-      ToolCallStreamAccumulator::Output output;
-      output.events.emplace_back(std::move(call));
-      chat_session_internal::NormalizeToolOutputBatch(output, tool_ctx);
-      if (output.malformed || output.events.empty()) {
-        ThrowInvalidGuidedToolRetry("Corrected tool call failed normalization");
-      }
-      result.events.emplace_back(std::move(std::get<ParsedToolCall>(output.events.front())));
-    }
-  } catch (const Exception& ex) {
-    const auto retry_usage = FailedAttemptUsage(result.prompt_tokens, result.total_tokens, result.reasoning_tokens,
-                                                result.cached_prompt_tokens, backend_usage_reported);
-    throw InferenceFailureException(
-        FL_WHERE_WITH_STACK, ex.what(),
-        {.cause = InferenceFailureCause::kToolRecoveryFailed,
-         .usage = initial_usage.Add(retry_usage),
-         .attempts = {initial_usage, retry_usage},
-         .original_error = validation_error,
-         .recovery_cause = ToolOutputFailureCause(natural_end, output_budget_exceeded, result.termination_cause),
-         .recovery_attempted = true},
-        ex.code());
+    result.events.emplace_back(std::move(std::get<ParsedToolCall>(output.events.front())));
   }
 
   return result;
 }
 
-[[noreturn]] void ThrowInvalidToolCallWithoutRecovery(const std::string& detail, InferenceFailureCause cause,
-                                                      const InferenceFailureUsage& usage) {
-  throw InferenceFailureException(
-      FL_WHERE_WITH_STACK,
-      "Model emitted an invalid tool call: " + detail +
-          ". Recovery requires an uncommitted call, an exact streamed-prefix checkpoint, and remaining "
-          "output budget; canceled or truncated turns are not replayed",
-      {.cause = cause, .usage = usage, .attempts = {usage, std::nullopt}, .original_error = detail});
+[[noreturn]] void ThrowInvalidToolCallWithoutRecovery(const std::string& detail) {
+  FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
+           "Model emitted an invalid tool call: " + detail +
+               ". Recovery requires an uncommitted call, an exact streamed-prefix checkpoint, and remaining "
+               "output budget; canceled or truncated turns are not replayed");
 }
 
 bool IsGuidedToolRetryEligible(
@@ -1504,14 +1419,12 @@ ToolCallContext BuildToolCallContextForRequest(const Request& request,
   if (tool_ctx.HasTools() && tool_ctx.HasToolCallTokens() && qualified_projection_markers && !tool_ctx.forced_tool &&
       !legacy_projection && !tool_ctx.HasAnyExplicitGuidance() &&
       tool_choice != FOUNDRY_LOCAL_TOOL_CHOICE_REQUIRED) {
-    const bool native_projection =
+    tool_ctx.native_tool_history =
         tool_ctx.tool_output
             ? tool_ctx.native_qwen_xml_tool_calls || tool_ctx.native_tagged_json_tool_calls
             : model.HasNativeTaggedJsonToolCalls() ||
                   (model.HasNativeQwenXmlToolCalls() &&
                    CanDecodeQwenXmlToolSchemas(tool_ctx.tools_json, tool_ctx.tool_kinds));
-    tool_ctx.prompt_projection =
-        native_projection ? ToolPromptProjection::kNative : ToolPromptProjection::kCanonical;
   }
 
   return tool_ctx;
@@ -2195,11 +2108,9 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
 
   int total_tokens = cached_generator_->TokenCount();
   int cached_prompt_tokens = 0;
-  bool backend_usage_reported = false;
   std::optional<flFinishReason> backend_finish_reason;
   std::optional<BackendTerminationCause> backend_termination;
   if (const auto turn_usage = cached_generator_->GetTurnUsage()) {
-    backend_usage_reported = true;
     prompt_tokens = turn_usage->prompt_tokens;
     total_tokens = turn_usage->prompt_tokens + turn_usage->generated_tokens;
     cached_prompt_tokens = turn_usage->cached_prompt_tokens;
@@ -2237,8 +2148,6 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
   bool recovered_tool_output = false;
   ToolCallContext completed_tool_ctx;
   if (malformed_tool_output_seen) {
-    const auto attempted_usage = FailedAttemptUsage(prompt_tokens, total_tokens, splitter.ReasoningTokenCount(),
-                                                    cached_prompt_tokens, backend_usage_reported);
     const bool preserve_prefix = recovery_checkpoint.HasBoundary() ||
                                  (recovery_checkpoint.HasExactPrefix() && !cached_tool_ctx_.text_output &&
                                   (cached_tool_ctx_.native_qwen_xml_tool_calls ||
@@ -2255,10 +2164,7 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
         streaming_callback->Drain();
       }
 
-      ThrowInvalidToolCallWithoutRecovery(
-          malformed_tool_error,
-          ToolOutputFailureCause(natural_tool_output_end, host_output_limit_reached, backend_termination),
-          attempted_usage);
+      ThrowInvalidToolCallWithoutRecovery(malformed_tool_error);
     }
 
     completed_tool_ctx = cached_tool_ctx_;
@@ -2275,7 +2181,7 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
     auto retry = RunGuidedToolRetry(
         prepared_messages, retry_options, Model(), std::move(retry_tool_ctx), request,
         text_generator_factory_,
-        malformed_tool_error, attempted_usage,
+        malformed_tool_error,
         preserve_prefix ? std::optional<PreparedChatPrompt>(recovery_checkpoint.TakePrompt()) : std::nullopt);
 
     if (!preserve_prefix) {
@@ -2604,11 +2510,9 @@ void ChatSession::ProcessChatCompletionsJson(PreparedChatRequest& prepared, cons
 
   int total_tokens = generator->TokenCount();
   int cached_prompt_tokens = 0;
-  bool backend_usage_reported = false;
   std::optional<flFinishReason> backend_finish_reason;
   std::optional<BackendTerminationCause> backend_termination;
   if (const auto turn_usage = generator->GetTurnUsage()) {
-    backend_usage_reported = true;
     prompt_tokens = turn_usage->prompt_tokens;
     total_tokens = turn_usage->prompt_tokens + turn_usage->generated_tokens;
     cached_prompt_tokens = turn_usage->cached_prompt_tokens;
@@ -2645,8 +2549,6 @@ void ChatSession::ProcessChatCompletionsJson(PreparedChatRequest& prepared, cons
 
   text_framer.ValidateBoundary();
   if (malformed_tool_output_seen) {
-    const auto attempted_usage = FailedAttemptUsage(prompt_tokens, total_tokens, splitter.ReasoningTokenCount(),
-                                                    cached_prompt_tokens, backend_usage_reported);
     const bool preserve_prefix = recovery_checkpoint.HasBoundary() ||
                                  (recovery_checkpoint.HasExactPrefix() && !tool_ctx.text_output &&
                                   (tool_ctx.native_qwen_xml_tool_calls || tool_ctx.native_tagged_json_tool_calls));
@@ -2665,9 +2567,7 @@ void ChatSession::ProcessChatCompletionsJson(PreparedChatRequest& prepared, cons
         streaming_callback->Drain();
       }
 
-      ThrowInvalidToolCallWithoutRecovery(
-          malformed_tool_error, ToolOutputFailureCause(natural_tool_output_end, false, backend_termination),
-          attempted_usage);
+      ThrowInvalidToolCallWithoutRecovery(malformed_tool_error);
     }
 
     generator->Close();
@@ -2681,7 +2581,7 @@ void ChatSession::ProcessChatCompletionsJson(PreparedChatRequest& prepared, cons
     auto retry = RunGuidedToolRetry(
         prepared_messages, retry_options, Model(), tool_ctx, original_request,
         text_generator_factory_,
-        malformed_tool_error, attempted_usage,
+        malformed_tool_error,
         preserve_prefix ? std::optional<PreparedChatPrompt>(recovery_checkpoint.TakePrompt()) : std::nullopt);
 
     if (!preserve_prefix) {

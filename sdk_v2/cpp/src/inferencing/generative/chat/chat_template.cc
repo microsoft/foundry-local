@@ -223,7 +223,7 @@ std::string BuildCanonicalToolMessagesJson(const std::vector<TranscriptMessage>&
       }
     }
 
-    if (tool_ctx.ProjectsAssistantTextFraming() && message.at("role") == "assistant" &&
+    if (tool_ctx.UsesAssistantTextFraming() && message.at("role") == "assistant" &&
         !message.at("content").get_ref<const std::string&>().empty()) {
       message["content"] = std::string(ToolCallContext::kAssistantTextPrefix) +
                            message.at("content").get<std::string>();
@@ -264,11 +264,10 @@ std::string BuildCanonicalToolMessagesJson(const std::vector<TranscriptMessage>&
   auto instructions =
       "Tool calling protocol for this conversation:\nAvailable tools:\n" +
       (protect_literal ? protect_literal(tool_ctx.tools_json) : tool_ctx.tools_json);
-  if (tool_ctx.ProjectsAssistantTextFraming()) {
+  if (tool_ctx.UsesAssistantTextFraming()) {
     instructions =
-        "When tools are disabled for the current turn, return ordinary text without MESSAGE protocol framing. "
-        "When tools are enabled, all natural-language answers must begin with MESSAGE followed by a newline "
-        "after reasoning. A tool call is not a substitute for an answer.\n\n" +
+        "Do not forget the required MESSAGE framing after reasoning. All natural-language answers must begin "
+        "with MESSAGE followed by a newline. A tool call is not a substitute for an answer.\n\n" +
         instructions;
   }
 
@@ -316,12 +315,11 @@ std::string BuildCanonicalToolMessagesJson(const std::vector<TranscriptMessage>&
     instructions += protect_literal ? protect_literal(raw_instructions) : raw_instructions;
   }
 
-  if (tool_ctx.ProjectsAssistantTextFraming()) {
+  if (tool_ctx.UsesAssistantTextFraming()) {
     instructions +=
-        "\nWhen tools are enabled, for ordinary assistant text, including a brief preamble, first emit MESSAGE "
-        "followed by a newline. "
+        "\nFor ordinary assistant text, including a brief preamble, first emit MESSAGE followed by a newline. "
         "This framing line is not message content. For a direct tool call, start with its tool boundary instead. "
-        "When tools are enabled, never return an unframed description, JSON array, or textual imitation of a tool call.";
+        "Never return an unframed description, JSON array, or textual imitation of a tool call.";
   }
 
   if (!projected.empty() && projected.front().at("role") == "system") {
@@ -329,13 +327,6 @@ std::string BuildCanonicalToolMessagesJson(const std::vector<TranscriptMessage>&
   } else {
     nlohmann::ordered_json system = {{"role", "system"}, {"content", instructions}};
     projected.insert(projected.begin(), std::move(system));
-  }
-
-  if (tool_ctx.prompt_projection != ToolPromptProjection::kDefault && !tool_ctx.tool_output) {
-    const auto policy =
-        std::string(ToolCallContext::kToolsDisabledInstruction) +
-        " For this turn, do not add MESSAGE protocol framing; preserve the requested text as ordinary content.";
-    projected.push_back({{"role", "user"}, {"content", protect_literal ? protect_literal(policy) : policy}});
   }
 
   return projected.dump();

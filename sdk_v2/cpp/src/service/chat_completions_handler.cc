@@ -215,11 +215,11 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ChatCompletionsHandler::ha
       }
 
       ctx_.logger.Log(LogLevel::Warning, fmt::format("Chat completion request rejected: {}", ex.what()));
-      return ErrorResponse(status, "Invalid request", ex);
+      return ErrorResponse(status, "Invalid request", ex.what());
     }
 
     ctx_.logger.Log(LogLevel::Error, fmt::format("Chat completion inference failed: {}", ex.what()));
-    return ErrorResponse(status, "Inference failed", ex);
+    return ErrorResponse(status, "Inference failed", ex.what());
   } catch (const std::exception& ex) {
     // Not an fl::Exception, so it carries no error code to classify: nothing below reports a client mistake this
     // way, which makes it a service failure by construction.
@@ -354,8 +354,11 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ChatCompletionsHandler::Ha
       // The status line is already sent, so a rejected request can only be reported in the event payload. Keep the
       // error type honest so the caller can tell a client mistake from a service failure.
       const auto* request_error = dynamic_cast<const fl::Exception*>(&ex);
-      const auto status = request_error != nullptr ? StatusForException(*request_error) : Status::CODE_500;
-      nlohmann::json err = {{"error", ExceptionErrorJson(status, ex, "", include_usage)}};
+      const char* error_type = request_error != nullptr ? ErrorTypeForStatus(StatusForException(*request_error))
+                                                        : "server_error";
+      nlohmann::json err = {
+          {"error", {{"message", ex.what()}, {"type", error_type}, {"param", nullptr}, {"code", nullptr}}},
+      };
       stream->Push("data: " + err.dump() + "\n\n");
 
       // Preserve exception-based classification for cancellation, client errors and dependency failures.
