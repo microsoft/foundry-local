@@ -98,7 +98,7 @@ class EmbeddedModel final : public ModelBackend {
   }
   void Unload() override { model_.Unload(); }
   void RemoveFromCache(std::optional<std::string_view> expected_path) override { model_.RemoveFromCache(expected_path); }
-  std::vector<ModelBackend*> Variants(bool include_hidden = false) const override {
+  std::vector<ModelBackend*> Variants(bool include_hidden) const override {
     if (owned_) {
       return {const_cast<EmbeddedModel*>(this)};
     }

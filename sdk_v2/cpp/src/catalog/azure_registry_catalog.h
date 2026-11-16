@@ -45,11 +45,17 @@ class AzureRegistryCatalog final : public RemoteModelCatalog {
   void RefreshRetainedVariantCache(Model& model) const override;
 
  private:
+  friend class AzureRegistryCatalogTestAccess;
+
   std::optional<ModelInfo> Adapt(const nlohmann::json& model) const;
   std::vector<ModelInfo> AdaptModels(const std::vector<nlohmann::json>& models) const;
   std::vector<Model*> RetainedVariants() const;
   std::vector<Model> CachedVariants(const std::string& alias) const;
-  void ReconcileCachedAlias(Model& model) const;
+  Model* GetModel(const std::string& alias, VariantPolicy policy) const;
+  void PublishAliasPolicy(VariantPolicy& policy,
+                         const std::function<void(const VariantPolicy&)>& publish) const;
+  void RefreshCachedAlias(Model& model, VariantPolicy policy) const;
+  void ReconcileCachedAlias(Model& model, const VariantPolicy& policy) const;
   // Callers hold snapshot_mutex_; live observations take precedence over best-effort disk persistence.
   void RememberLiveCapacityRequirements(std::span<const ModelInfo> infos) const;
   void ApplyLiveCapacityRequirement(ModelInfo& info) const;

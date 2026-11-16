@@ -130,4 +130,21 @@ inline CompatibilityResult EvaluateProviderCapacity(bool is_gpu, const ModelCapa
   return EvaluateCapacity(is_gpu, requirements, candidates);
 }
 
+inline std::optional<ExecutionTarget> SelectKnownCapacityTarget(const CompatibilityResult& result) {
+  if (result.state != CompatibilityState::kFits) {
+    return std::nullopt;
+  }
+
+  return result.preferred_target;
+}
+
+inline bool MeetsCapacityRequirements(bool is_gpu, const ModelCapacityRequirements& requirements,
+                                      std::span<const DeviceCapacity> devices) {
+  std::vector<ExecutionTarget> targets;
+  for (const auto& device : devices) {
+    targets.push_back({{}, 0, "GPU", device});
+  }
+  return EvaluateCapacity(is_gpu, requirements, targets).state != CompatibilityState::kDoesNotFit;
+}
+
 }  // namespace fl

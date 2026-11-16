@@ -248,7 +248,8 @@ std::optional<ModelInfo> AzureRegistryCatalog::Adapt(const nlohmann::json& model
 }
 
 std::vector<Model*> AzureRegistryCatalog::ListModels() const {
-  auto models = RemoteModelCatalog::ListModels();
+  auto policy = CaptureVariantPolicy(/*allow_refresh=*/true);
+  auto models = RemoteModelCatalog::ListModels(policy);
   for (auto* model : models) {
     for (auto* variant : model->Variants(/*include_hidden=*/true)) {
       RefreshRetainedVariantCache(*variant);
@@ -260,12 +261,11 @@ std::vector<Model*> AzureRegistryCatalog::ListModels() const {
       RefreshRetainedVariantCache(*model);
     }
   }
-  {
-    std::lock_guard lock(alias_models_mutex_);
+  PublishAliasPolicy(policy, [&](const VariantPolicy& current) {
     for (const auto& [alias, model] : alias_models_) {
-      ReconcileCachedAlias(*model);
+      ReconcileCachedAlias(*model, current);
     }
-  }
+  });
 
   return models;
 }
@@ -282,7 +282,7 @@ std::vector<Model> AzureRegistryCatalog::CachedVariants(const std::string& alias
   return CreateModels(infos, Query::Lookup);
 }
 
-void AzureRegistryCatalog::ReconcileCachedAlias(Model& model) const {
+void AzureRegistryCatalog::ReconcileCachedAlias(Model& model, const VariantPolicy& policy) const {
   std::unordered_map<std::string, Model*> known_variants;
   for (auto* variant : model.Variants(/*include_hidden=*/true)) {
     known_variants.emplace(variant->Id(), variant);
@@ -297,56 +297,81 @@ void AzureRegistryCatalog::ReconcileCachedAlias(Model& model) const {
     }
   }
 
-  const auto [eligible, visible] = MakeVariantPredicates();
-  model.UpdateVariantVisibility(visible);
-  model.SelectDefaultVariant(eligible, /*preserve_explicit_selection=*/true);
+  model.UpdateVariantVisibility(policy.visibility);
+  model.SelectDefaultVariant(policy.eligibility, /*preserve_explicit_selection=*/true);
+}
+
+void AzureRegistryCatalog::PublishAliasPolicy(
+    VariantPolicy& policy, const std::function<void(const VariantPolicy&)>& publish) const {
+  PublishVariantPolicy(policy, [&](const VariantPolicy& current) {
+    std::lock_guard lock(alias_models_mutex_);
+    publish(current);
+  });
+}
+
+void AzureRegistryCatalog::RefreshCachedAlias(Model& model, VariantPolicy policy) const {
+  PublishAliasPolicy(policy, [&](const VariantPolicy& current) { ReconcileCachedAlias(model, current); });
 }
 
 Model* AzureRegistryCatalog::GetModel(const std::string& alias) const {
-  std::lock_guard lock(alias_models_mutex_);
-  auto it = alias_models_.find(alias);
-  if (it != alias_models_.end()) {
-    ReconcileCachedAlias(*it->second);
-    if (it->second->HasEligibleDefaultVariant()) {
-      return it->second.get();
-    }
-    return nullptr;
-  }
+  return GetModel(alias, CaptureVariantPolicy());
+}
 
-  const auto make_alias = [&](std::vector<Model> variants) -> Model* {
-    if (variants.empty()) return nullptr;
-    std::sort(variants.begin(), variants.end(), Model::CompareBestFirst);
-    auto container = std::make_unique<Model>(Model::MakeContainer(std::move(variants.front())));
-    for (size_t i = 1; i < variants.size(); ++i) container->AddVariant(std::move(variants[i]));
-    container->SetDefaultVariantRefresh([this, c = container.get()] {
-      EnsurePopulated();
-      std::lock_guard lock(alias_models_mutex_);
-      ReconcileCachedAlias(*c);
-    });
-    const auto [eligible, visible] = MakeVariantPredicates();
-    container->UpdateVariantVisibility(visible);
-    container->SelectDefaultVariant(eligible);
-    if (container->HasEligibleDefaultVariant()) {
-      return alias_models_.emplace(alias, std::move(container)).first->second.get();
+Model* AzureRegistryCatalog::GetModel(const std::string& alias, VariantPolicy policy) const {
+  Model* result = nullptr;
+  bool found = false;
+  const auto find_alias = [&](const VariantPolicy& current) {
+    const auto existing = alias_models_.find(alias);
+    if (existing != alias_models_.end()) {
+      found = true;
+      ReconcileCachedAlias(*existing->second, current);
+      result = existing->second->HasEligibleDefaultVariant() ? existing->second.get() : nullptr;
     }
-    return nullptr;
   };
-  if (auto* cached = make_alias(CachedVariants(alias))) return cached;
-
-  if (cache_only_) {
-    return nullptr;
+  PublishAliasPolicy(policy, find_alias);
+  if (found) {
+    return result;
   }
 
-  // Use the shared listing refresh interval rather than enumerating the registry for every alias miss.
+  const auto make_alias = [&](std::vector<Model> variants) {
+    PublishAliasPolicy(policy, [&](const VariantPolicy& current) {
+      find_alias(current);
+      if (found || variants.empty()) {
+        return;
+      }
+
+      std::sort(variants.begin(), variants.end(), Model::CompareBestFirst);
+      auto container = std::make_unique<Model>(Model::MakeContainer(std::move(variants.front())));
+      for (size_t index = 1; index < variants.size(); ++index) {
+        container->AddVariant(std::move(variants[index]));
+      }
+
+      container->SetDefaultVariantRefresh([this, alias_model = container.get()] {
+        RefreshCachedAlias(*alias_model, CaptureVariantPolicy());
+      });
+      container->UpdateVariantVisibility(current.visibility);
+      container->SelectDefaultVariant(current.eligibility);
+      if (container->HasEligibleDefaultVariant()) {
+        result = alias_models_.emplace(alias, std::move(container)).first->second.get();
+      }
+    });
+    return result;
+  };
+  if (auto* cached = make_alias(CachedVariants(alias)); cached || found || cache_only_) {
+    return cached;
+  }
+
+  // Listing takes the base catalog mutex, so it must run outside the alias publication lock.
   std::vector<ModelInfo> infos;
-  for (const auto* group : RemoteModelCatalog::ListModels()) {
+  for (const auto* group : RemoteModelCatalog::ListModels(policy)) {
     if (group->Alias() == alias) {
       for (const auto* variant : group->Variants(/*include_hidden=*/true)) {
         infos.push_back(variant->Info());
       }
     }
   }
-  return make_alias(CreateModels(infos, Query::Listing));
+
+  return make_alias(CreateModels(infos, Query::Listing, &policy));
 }
 
 Model* AzureRegistryCatalog::GetModelVariant(const std::string& model_id) const {

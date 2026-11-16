@@ -160,12 +160,13 @@ AzureModelCatalog::AzureModelCatalog(std::vector<std::pair<std::string, std::opt
 AzureModelCatalog::~AzureModelCatalog() = default;
 
 std::unique_ptr<ICatalogClient> AzureModelCatalog::CreateCatalogClient(const std::string& url,
-                                                                       const std::string& filter) const {
-  return MakeCatalogClient(url, filter, CatalogDevices(), logger_, cache_dir_);
+                                                                       const std::string& filter,
+                                                                       const IEpDetector& devices) const {
+  return MakeCatalogClient(url, filter, devices, logger_, cache_dir_);
 }
 
 AzureModelCatalog::CatalogResult AzureModelCatalog::GetLiveCatalogOrLocalSnapshot(
-    const std::vector<std::string>& cached_model_ids) const {
+    const std::vector<std::string>& cached_model_ids, const VariantPolicy& policy) const {
   if (!cache_only_) {
     std::vector<ModelInfo> live_model_infos;
     bool any_url_succeeded = false;
@@ -173,7 +174,7 @@ AzureModelCatalog::CatalogResult AzureModelCatalog::GetLiveCatalogOrLocalSnapsho
 
     for (const auto& [url, filter] : catalog_urls_) {
       try {
-        auto client = CreateCatalogClient(url, filter.value_or(""));
+        auto client = CreateCatalogClient(url, filter.value_or(""), *policy.devices);
         const auto telemetry_info = BuildCatalogFetchInfo(url, correlation_id);
         auto model_infos =
             FetchAllModelInfosWithCachedModels(*client, cached_model_ids, logger_, telemetry_, telemetry_info);
@@ -216,6 +217,10 @@ std::string AzureModelCatalog::GetModelPath(const ModelInfo& info, Query query) 
 }
 
 std::vector<ModelInfo> AzureModelCatalog::FetchModelInfos() const {
+  return FetchModelInfos(MakeVariantPolicy());
+}
+
+std::vector<ModelInfo> AzureModelCatalog::FetchModelInfos(const VariantPolicy& policy) const {
   logger_.Log(LogLevel::Information, "Getting catalog metadata and locally cached models.");
 
   auto local_models = ScanLocalModels(cache_dir_, logger_);
@@ -227,7 +232,7 @@ std::vector<ModelInfo> AzureModelCatalog::FetchModelInfos() const {
 
   logger_.Log(LogLevel::Information, fmt::format("Found {} locally cached models.", cached_model_ids.size()));
 
-  auto catalog_result = GetLiveCatalogOrLocalSnapshot(cached_model_ids);
+  auto catalog_result = GetLiveCatalogOrLocalSnapshot(cached_model_ids, policy);
   std::erase_if(catalog_result.model_infos, [this](const ModelInfo& info) { return !IsModelCompatible(info); });
 
   if (catalog_result.source == CatalogSource::kLive && !catalog_result.model_infos.empty()) {
@@ -250,6 +255,11 @@ std::vector<ModelInfo> AzureModelCatalog::FetchModelVersionInfos(
     const std::string& model_alias,
     const std::string& model_name,
     int max_versions) const {
+  return FetchModelVersionInfos(model_alias, model_name, max_versions, MakeVariantPolicy());
+}
+
+std::vector<ModelInfo> AzureModelCatalog::FetchModelVersionInfos(
+    const std::string& model_alias, const std::string& model_name, int max_versions, const VariantPolicy& policy) const {
   std::vector<ModelInfo> model_infos;
   if (cache_only_) {
     // In cache-only mode we have no remote source to query for older versions.
@@ -260,7 +270,7 @@ std::vector<ModelInfo> AzureModelCatalog::FetchModelVersionInfos(
 
   for (const auto& [url, filter] : catalog_urls_) {
     try {
-      auto client = CreateCatalogClient(url, filter.value_or(""));
+      auto client = CreateCatalogClient(url, filter.value_or(""), *policy.devices);
       auto fetched = client->FetchAllVersionsByAlias(model_alias, model_name, max_versions);
       std::erase_if(fetched, [this](const ModelInfo& info) { return !IsModelCompatible(info); });
       model_infos.insert(model_infos.end(), std::make_move_iterator(fetched.begin()),
@@ -281,6 +291,11 @@ std::vector<ModelInfo> AzureModelCatalog::FetchModelVersionInfos(
 }
 
 std::vector<ModelInfo> AzureModelCatalog::FetchModelInfosByIds(const std::vector<std::string>& model_ids) const {
+  return FetchModelInfosByIds(model_ids, MakeVariantPolicy());
+}
+
+std::vector<ModelInfo> AzureModelCatalog::FetchModelInfosByIds(const std::vector<std::string>& model_ids,
+                                                             const VariantPolicy& policy) const {
   if (model_ids.empty()) {
     return {};
   }
@@ -307,7 +322,7 @@ std::vector<ModelInfo> AzureModelCatalog::FetchModelInfosByIds(const std::vector
     }
 
     try {
-      auto client = CreateCatalogClient(url, filter.value_or(""));
+      auto client = CreateCatalogClient(url, filter.value_or(""), *policy.devices);
       auto model_infos = client->FetchModelsByIds(remaining);
       for (auto& info : model_infos) {
         if (!IsModelCompatible(info)) continue;

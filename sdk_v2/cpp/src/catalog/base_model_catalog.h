@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -16,6 +17,8 @@
 #include <vector>
 
 namespace fl {
+
+class IEpDetector;
 
 /// BaseModelCatalog: holds model collection, indices, and lookup logic.
 /// Derived classes implement FetchModels() to provide models from their specific source.
@@ -113,6 +116,27 @@ class BaseModelCatalog : public ICatalog {
     return {MakeVariantEligibility(), MakeVariantVisibility()};
   }
 
+  struct VariantPolicy {
+    VariantPolicy(VariantEligibility eligibility, VariantEligibility visibility, VariantEligibility admission = {});
+
+    VariantEligibility eligibility;
+    VariantEligibility visibility;
+    VariantEligibility admission;
+    std::shared_ptr<const IEpDetector> devices;
+    uint64_t generation = 0;
+  };
+
+  virtual VariantPolicy MakeVariantPolicy() const { return {MakeVariantEligibility(), MakeVariantVisibility(), {}}; }
+
+  virtual std::vector<Model> FetchModels(const VariantPolicy&) const { return FetchModels(); }
+  virtual std::vector<Model> FetchModelsByIds(const std::vector<std::string>& ids, const VariantPolicy&) const {
+    return FetchModelsByIds(ids);
+  }
+  virtual std::vector<Model> FetchModelVersions(const std::string& alias, const std::string& name, int max_versions,
+                                               const VariantPolicy&) const {
+    return FetchModelVersions(alias, name, max_versions);
+  }
+
   virtual bool ShouldRethrowFetchErrors() const { return false; }
 
  private:
@@ -143,12 +167,20 @@ class BaseModelCatalog : public ICatalog {
   mutable bool populated_ = false;
   mutable bool lookup_only_ = false;
   mutable std::mutex mutex_;
+  mutable std::optional<VariantPolicy> published_policy_;
+  mutable uint64_t policy_generation_ = 0;
   mutable std::chrono::steady_clock::time_point next_refresh_at_{};
 
   static constexpr std::chrono::hours kCacheDuration{4};
 
+  std::optional<VariantPolicy> EnsurePopulatedLocked(bool allow_refresh, const VariantPolicy* policy = nullptr) const;
+  void RefreshVariantPolicyLocked(VariantPolicy& policy) const;
+  std::vector<Model*> ListModelsLocked(VariantPolicy& policy, bool refreshed) const;
+
   /// Populate or refresh the catalog (under lock). Groups variants, builds indices.
-  void PopulateModels(std::vector<Model> variants) const;
+  void PopulateModels(std::vector<Model> variants, const VariantPolicy& policy) const;
+
+  struct VariantEligibilitySnapshot;
 
   void SelectDefaultVariant(Model& model, const VariantEligibility& is_eligible,
                             const VariantEligibility& is_visible,
@@ -158,7 +190,7 @@ class BaseModelCatalog : public ICatalog {
   /// existing alias container, appends any variants whose model_id isn't already
   /// present. For new aliases, creates a new container. Rebuilds the lookup
   /// index when the model set actually changed.
-  void IntegrateVariants(std::vector<Model> variants) const;
+  void IntegrateVariants(std::vector<Model> variants, VariantPolicy policy) const;
 
   /// Build lookup indices from the current models_ collection.
   /// Builds a complete new ModelIndex locally, then atomically swaps it into index_.
@@ -166,7 +198,12 @@ class BaseModelCatalog : public ICatalog {
 
  protected:
   /// Thread-safe access: ensures catalog is populated, refreshes if allowed and stale.
-  void EnsurePopulated(bool allow_refresh = false) const;
+  std::optional<VariantPolicy> EnsurePopulated(bool allow_refresh = false) const;
+  VariantPolicy CaptureVariantPolicy(bool allow_refresh = false) const;
+  /// Validate and publish under the catalog mutex; callbacks may take derived locks, never the reverse.
+  void PublishVariantPolicy(VariantPolicy& policy,
+                            const std::function<void(const VariantPolicy&)>& publish) const;
+  std::vector<Model*> ListModels(VariantPolicy& policy) const;
 
  private:
   /// Append-only storage for GetModelVersions query results. Each call appends a new

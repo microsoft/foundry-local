@@ -41,6 +41,47 @@ const char* HostArchitecture() {
 
 }  // namespace
 
+struct RemoteModelCatalog::CompatibilitySnapshot final : IEpDetector {
+  CompatibilitySnapshot(std::vector<ExecutionTarget> execution_targets,
+                        std::optional<std::map<std::string, std::vector<std::string>>> device_types,
+                        bool unknown_host)
+      : targets(std::move(execution_targets)), devices(device_types.value_or(DeviceTypes(targets))),
+        providers(Providers(targets)), unknown_host(unknown_host) {}
+
+  std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override { return devices; }
+  std::vector<ExecutionTarget> GetExecutionTargets() const override { return targets; }
+
+  static std::map<std::string, std::vector<std::string>> DeviceTypes(const std::vector<ExecutionTarget>& targets) {
+    std::map<std::string, std::vector<std::string>> devices;
+    for (const auto& target : targets) {
+      auto& providers = devices[target.device_type];
+      if (std::find(providers.begin(), providers.end(), target.provider) == providers.end()) {
+        providers.push_back(target.provider);
+      }
+    }
+
+    // Match local EpDetector discovery: ORT may omit its built-in CPU provider from execution targets.
+    devices.try_emplace("CPU", std::vector<std::string>{"CPUExecutionProvider"});
+    return devices;
+  }
+
+  static std::unordered_set<std::string> Providers(const std::vector<ExecutionTarget>& targets) {
+    std::unordered_set<std::string> providers;
+    for (const auto& target : targets) {
+      providers.insert(ToLower(EPUtils::NormalizeRegistrationName(target.provider)));
+    }
+
+    return providers;
+  }
+
+  const std::vector<ExecutionTarget> targets;
+  const std::map<std::string, std::vector<std::string>> devices;
+  const std::unordered_set<std::string> providers;
+  const bool unknown_host;
+  mutable std::mutex mutex;
+  mutable std::unordered_map<std::string, std::optional<GenAIConfig>> configured_models;
+};
+
 class RemoteModelCatalog::Devices final : public IEpDetector {
  public:
   explicit Devices(const IEpDetector& local) : local_(local) {}
@@ -52,6 +93,32 @@ class RemoteModelCatalog::Devices final : public IEpDetector {
 
   std::vector<ExecutionTarget> GetExecutionTargets() const override {
     std::lock_guard lock(mutex_);
+    return ExecutionTargetsLocked();
+  }
+
+  std::shared_ptr<const CompatibilitySnapshot> Capture(bool include_device_types) const {
+    std::lock_guard lock(mutex_);
+    auto targets = ExecutionTargetsLocked();
+    auto devices = hosted_;
+    if (!devices && include_device_types) {
+      devices = local_.GetAvailableDevicesToEPs();
+    }
+
+    const bool unknown_host = hosted_ && hosted_->empty() && execution_targets_.empty();
+    return std::make_shared<const CompatibilitySnapshot>(std::move(targets), std::move(devices), unknown_host);
+  }
+
+  bool Set(std::map<std::string, std::vector<std::string>> devices,
+           std::vector<ExecutionTarget> execution_targets) {
+    std::lock_guard lock(mutex_);
+    if (hosted_ && *hosted_ == devices && execution_targets_ == execution_targets) return false;
+    hosted_ = std::move(devices);
+    execution_targets_ = std::move(execution_targets);
+    return true;
+  }
+
+ private:
+  std::vector<ExecutionTarget> ExecutionTargetsLocked() const {
     if (!hosted_) return local_.GetExecutionTargets();
 
     auto targets = execution_targets_;
@@ -69,21 +136,6 @@ class RemoteModelCatalog::Devices final : public IEpDetector {
     return targets;
   }
 
-  bool Set(std::map<std::string, std::vector<std::string>> devices,
-           std::vector<ExecutionTarget> execution_targets) {
-    std::lock_guard lock(mutex_);
-    if (hosted_ && *hosted_ == devices && execution_targets_ == execution_targets) return false;
-    hosted_ = std::move(devices);
-    execution_targets_ = std::move(execution_targets);
-    return true;
-  }
-
-  bool IsUnknownHost() const {
-    std::lock_guard lock(mutex_);
-    return hosted_ && hosted_->empty() && execution_targets_.empty();
-  }
-
- private:
   const IEpDetector& local_;
   mutable std::mutex mutex_;
   std::optional<std::map<std::string, std::vector<std::string>>> hosted_;
@@ -112,31 +164,40 @@ bool RemoteModelCatalog::IsModelCompatible(const ModelInfo& info) const {
   return (!os || *os == HostOS()) && (!architecture || *architecture == HostArchitecture());
 }
 
-std::vector<Model> RemoteModelCatalog::CreateModels(const std::vector<ModelInfo>& infos, Query query) const {
+std::vector<Model> RemoteModelCatalog::CreateModels(const std::vector<ModelInfo>& infos, Query query,
+                                                   const VariantPolicy* policy) const {
   std::vector<Model> models;
   models.reserve(infos.size());
-  VariantEligibility eligible;
-  if (GetType() == CatalogType::kAzureRegistry && (query == Query::Listing || query == Query::History)) {
-    eligible = [predicate = MakeCompatibilityPredicate(query != Query::Listing)](const Model& model) mutable {
-      return predicate(model, false);
-    };
+  const bool needs_eligibility = GetType() == CatalogType::kAzureRegistry &&
+                                (query == Query::Listing || query == Query::History);
+  std::optional<VariantPolicy> owned_policy;
+  if (!policy && (needs_eligibility || query == Query::History)) {
+    owned_policy = MakeVariantPolicy();
+    policy = &*owned_policy;
   }
-  const auto visible = query == Query::History ? MakeVariantVisibility() : VariantEligibility{};
+
+  const auto* eligible = needs_eligibility
+      ? (query == Query::Listing ? &policy->admission : &policy->eligibility) : nullptr;
+  const auto* visible = query == Query::History ? &policy->visibility : nullptr;
   for (const auto& info : infos) {
     if (!IsModelCompatible(info)) continue;
 
     auto path = GetModelPath(info, query);
     if (RequiresCompletedCache() && path.empty()) continue;
     auto model = factory_(info, std::move(path));
-    if (eligible && !eligible(model)) continue;
-    if (visible && !visible(model)) continue;
+    if (eligible && *eligible && !(*eligible)(model)) continue;
+    if (visible && *visible && !(*visible)(model)) continue;
     models.push_back(std::move(model));
   }
   return models;
 }
 
 std::vector<Model> RemoteModelCatalog::FetchModels() const {
-  auto models = CreateModels(FetchModelInfos(), Query::Listing);
+  return FetchModels(MakeVariantPolicy());
+}
+
+std::vector<Model> RemoteModelCatalog::FetchModels(const VariantPolicy& policy) const {
+  auto models = CreateModels(FetchModelInfos(policy), Query::Listing, &policy);
   if (GetType() == CatalogType::kAzureRegistry) {
     std::map<std::string, int> latest;
     for (const auto& model : models) latest[model.Info().name] = std::max(latest[model.Info().name], model.Info().version);
@@ -154,9 +215,19 @@ std::vector<Model> RemoteModelCatalog::FetchModelsByIds(const std::vector<std::s
   return CreateModels(FetchModelInfosByIds(ids), Query::Exact);
 }
 
+std::vector<Model> RemoteModelCatalog::FetchModelsByIds(const std::vector<std::string>& ids,
+                                                       const VariantPolicy& policy) const {
+  return CreateModels(FetchModelInfosByIds(ids, policy), Query::Exact, &policy);
+}
+
 std::vector<Model> RemoteModelCatalog::FetchModelVersions(const std::string& alias, const std::string& name,
                                                          int max_versions) const {
-  auto models = CreateModels(FetchModelVersionInfos(alias, name, max_versions), Query::History);
+  return FetchModelVersions(alias, name, max_versions, MakeVariantPolicy());
+}
+
+std::vector<Model> RemoteModelCatalog::FetchModelVersions(const std::string& alias, const std::string& name,
+                                                         int max_versions, const VariantPolicy& policy) const {
+  auto models = CreateModels(FetchModelVersionInfos(alias, name, max_versions, policy), Query::History, &policy);
   if (GetType() == CatalogType::kAzureRegistry) {
     std::sort(models.begin(), models.end(), Model::CompareBestFirst);
     std::map<std::string, int> counts;
@@ -168,50 +239,49 @@ std::vector<Model> RemoteModelCatalog::FetchModelVersions(const std::string& ali
 }
 
 BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeVariantEligibility() const {
-  return MakeVariantPredicates().first;
+  return MakeVariantPolicy().eligibility;
 }
 
 BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeVariantVisibility() const {
-  return MakeVariantPredicates().second;
+  return MakeVariantPolicy().visibility;
 }
 
 std::pair<BaseModelCatalog::VariantEligibility, BaseModelCatalog::VariantEligibility>
 RemoteModelCatalog::MakeVariantPredicates() const {
-  const auto predicate = std::make_shared<CompatibilityPredicate>(MakeCompatibilityPredicate());
-  VariantEligibility eligible = [predicate](const Model& variant) { return (*predicate)(variant, false); };
-  VariantEligibility visible = [predicate](const Model& variant) {
-    if (variant.Info().device_type != DeviceType::kGPU ||
-        !variant.MinimumVramBytes()) {
-      return true;
-    }
-    return (*predicate)(variant, true);
-  };
-  return {std::move(eligible), std::move(visible)};
+  auto policy = MakeVariantPolicy();
+  return {std::move(policy.eligibility), std::move(policy.visibility)};
 }
 
-RemoteModelCatalog::CompatibilityPredicate RemoteModelCatalog::MakeCompatibilityPredicate(bool check_capacity) const {
-  auto targets = devices_->GetExecutionTargets();
-  auto devices = GetType() == CatalogType::kAzureRegistry
-                     ? devices_->GetAvailableDevicesToEPs()
-                     : std::map<std::string, std::vector<std::string>>{};
-  std::unordered_set<std::string> providers;
-  for (const auto& target : targets) {
-    providers.insert(ToLower(EPUtils::NormalizeRegistrationName(target.provider)));
-  }
+BaseModelCatalog::VariantPolicy RemoteModelCatalog::MakeVariantPolicy() const {
+  const auto snapshot = devices_->Capture(GetType() == CatalogType::kAzureRegistry);
+  VariantPolicy policy{MakeCompatibilityPredicate(snapshot, false), MakeCompatibilityPredicate(snapshot, true),
+                       MakeCompatibilityPredicate(snapshot, false, false)};
+  policy.devices = snapshot;
+  return policy;
+}
 
-  return [this, check_capacity, devices = std::move(devices), targets = std::move(targets),
-          providers = std::move(providers),
-          unknown_host = devices_->IsUnknownHost(),
-          evaluator_mutex = std::make_shared<std::mutex>(),
-          configured_models = std::make_shared<std::unordered_map<std::string, std::optional<GenAIConfig>>>()](
-             const Model& variant, bool capacity_only) mutable {
-    std::lock_guard lock(*evaluator_mutex);
+GenAIConfig RemoteModelCatalog::ReadConfiguredModel(const std::string& path) const {
+  return GenAIConfig::LoadFromFile((std::filesystem::path(path) / "genai_config.json").string());
+}
+
+BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeCompatibilityPredicate(
+    std::shared_ptr<const CompatibilitySnapshot> snapshot, bool capacity_only, bool check_capacity) const {
+  return [this, snapshot = std::move(snapshot), capacity_only, check_capacity](const Model& variant) {
+    std::lock_guard lock(snapshot->mutex);
     const auto& info = variant.Info();
-    if (!capacity_only && !IsModelCompatible(info)) return false;
-    if (unknown_host) return true;
+    if (!capacity_only && !IsModelCompatible(info)) {
+      return false;
+    }
+
+    if (snapshot->unknown_host) {
+      return true;
+    }
+
     ModelCapacityRequirements requirements;
     requirements.minimum_vram_bytes = variant.MinimumVramBytes();
-    if (capacity_only && (info.device_type != DeviceType::kGPU || !requirements.minimum_vram_bytes)) return true;
+    if (capacity_only && (info.device_type != DeviceType::kGPU || !requirements.minimum_vram_bytes)) {
+      return true;
+    }
 
     bool generic_gpu = info.model_id.find("generic-gpu") != std::string::npos;
     bool is_multimodal = HasNonTextModalities(info);
@@ -220,15 +290,16 @@ RemoteModelCatalog::CompatibilityPredicate RemoteModelCatalog::MakeCompatibility
     if (info.device_type == DeviceType::kGPU || provider.empty()) {
       const auto path = variant.LocalPathSnapshot();
       if (!path.empty()) {
-        auto [entry, inserted] = configured_models->try_emplace(path);
+        auto [entry, inserted] = snapshot->configured_models.try_emplace(path);
         if (inserted) {
           try {
-            entry->second = GenAIConfig::LoadFromFile((std::filesystem::path(path) / "genai_config.json").string());
+            entry->second = ReadConfiguredModel(path);
           } catch (const std::exception& ex) {
             logger_.Log(LogLevel::Warning, fmt::format("Cannot determine execution provider for model '{}': {}",
                                                       info.model_id, ex.what()));
           }
         }
+
         if (entry->second) {
           configured_model = &*entry->second;
           is_multimodal = entry->second->model && entry->second->model->IsMultiModal();
@@ -238,25 +309,36 @@ RemoteModelCatalog::CompatibilityPredicate RemoteModelCatalog::MakeCompatibility
               (!configured_provider.empty() && (!generic_gpu || is_multimodal || constrained))) {
             provider = entry->second->DefaultProvider();
           }
-          if (constrained) generic_gpu = false;
+          if (constrained) {
+            generic_gpu = false;
+          }
         } else if (provider.empty() && !generic_gpu) {
           return capacity_only;
         }
       }
     }
-    if (provider.empty()) provider = EPUtils::RequiredEpForModelId(info.model_id);
+
+    if (provider.empty()) {
+      provider = EPUtils::RequiredEpForModelId(info.model_id);
+    }
+
     provider = ToLower(EPUtils::NormalizeRegistrationName(provider));
 
     const auto meets_capacity = [&](const std::string& provider, bool generic_gpu = false) {
-      return !check_capacity || EvaluateProviderCapacity(info.device_type == DeviceType::kGPU, requirements,
-                                                         ConfiguredCapacityTargets(targets, generic_gpu ? nullptr : configured_model,
-                                                                                   requirements.minimum_vram_bytes),
-                                                         provider, generic_gpu, is_multimodal)
-                                        .state != CompatibilityState::kDoesNotFit;
+      return !check_capacity ||
+             EvaluateProviderCapacity(info.device_type == DeviceType::kGPU, requirements,
+                                      ConfiguredCapacityTargets(snapshot->targets, generic_gpu ? nullptr : configured_model,
+                                                                requirements.minimum_vram_bytes),
+                                      provider, generic_gpu, is_multimodal)
+                     .state != CompatibilityState::kDoesNotFit;
     };
+
     if (!capacity_only && GetType() == CatalogType::kAzureRegistry) {
-      const auto device = devices.find(DeviceTypeToString(info.device_type));
-      if (device == devices.end()) return false;
+      const auto device = snapshot->devices.find(DeviceTypeToString(info.device_type));
+      if (device == snapshot->devices.end()) {
+        return false;
+      }
+
       return std::any_of(device->second.begin(), device->second.end(), [&](const std::string& ep) {
                const auto available = ToLower(EPUtils::NormalizeRegistrationName(ep));
                return available == provider ||
@@ -265,11 +347,14 @@ RemoteModelCatalog::CompatibilityPredicate RemoteModelCatalog::MakeCompatibility
              }) &&
              meets_capacity(provider, generic_gpu);
     }
-    if (generic_gpu && (providers.contains("webgpuexecutionprovider") ||
-                        (!is_multimodal && providers.contains("cudaexecutionprovider")))) {
+
+    if (generic_gpu && (snapshot->providers.contains("webgpuexecutionprovider") ||
+                        (!is_multimodal && snapshot->providers.contains("cudaexecutionprovider")))) {
       return meets_capacity(provider, true);
     }
-    return (capacity_only || provider.empty() || provider == "cpuexecutionprovider" || providers.contains(provider)) &&
+
+    return (capacity_only || provider.empty() || provider == "cpuexecutionprovider" ||
+            snapshot->providers.contains(provider)) &&
            meets_capacity(provider);
   };
 }

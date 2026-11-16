@@ -49,6 +49,95 @@ TEST(ModelConstructionTest, LeafHasMetadataImmediately) {
   EXPECT_EQ(model.Info().task, "chat-completion");
 }
 
+TEST(ModelConstructionTest, CapacityRefreshPreservesBorrowedMetadataAndExecutionSnapshots) {
+  auto model = MakeLeaf();
+  const auto& original = model.Info();
+  auto captured_before = model.CaptureExecutionModel();
+  auto updated = original;
+  updated.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 8;
+  updated.alias = "ignored-alias";
+  updated.uri = "ignored-uri";
+  updated.execution_provider = "ignored-provider";
+  updated.task = "ignored-task";
+  model.UpdateCapacityRequirement(updated);
+  const auto& first = model.Info();
+  const auto* requirement = first.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  ASSERT_NE(requirement, nullptr);
+  EXPECT_EQ(*requirement, 8);
+  auto expected = original;
+  expected.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 8;
+  EXPECT_EQ(first, expected);
+  EXPECT_EQ(captured_before.Info(), original);
+  auto captured_after = model.CaptureExecutionModel();
+  EXPECT_EQ(captured_after.Info(), first);
+
+  model.UpdateCapacityRequirement(updated);
+  EXPECT_EQ(&model.Info(), &first);
+  updated.int_properties.erase(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  model.UpdateCapacityRequirement(updated);
+  EXPECT_EQ(model.Info(), original);
+  EXPECT_EQ(first, expected);
+  EXPECT_EQ(*requirement, 8);
+  EXPECT_EQ(captured_after.Info(), expected);
+  EXPECT_EQ(original.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT), nullptr);
+
+  updated.model_id = "different-id";
+  EXPECT_THROW(model.UpdateCapacityRequirement(updated), Exception);
+  EXPECT_EQ(model.Info(), original);
+}
+
+TEST(ModelConstructionTest, BorrowedMetadataRemainsImmutableDuringConcurrentCapacityRefresh) {
+  auto model = MakeLeaf();
+  auto updated = model.Info();
+  updated.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 8;
+  model.UpdateCapacityRequirement(updated);
+  const auto& original = model.Info();
+  std::atomic<bool> done{false};
+  std::atomic<bool> valid{true};
+  std::thread reader([&] {
+    do {
+      const auto& info = model.Info();
+      const auto* requirement = info.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+      if (!requirement || (*requirement != 8 && *requirement != 16) || info.model_id != "test-model") {
+        valid.store(false);
+      }
+
+      auto captured = model.CaptureExecutionModel();
+      const auto* captured_requirement = captured.Info().GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+      if (!captured_requirement || (*captured_requirement != 8 && *captured_requirement != 16)) {
+        valid.store(false);
+      }
+    } while (!done.load());
+  });
+  for (int iteration = 0; iteration < 500; ++iteration) {
+    updated.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = iteration % 2 == 0 ? 16 : 8;
+    model.UpdateCapacityRequirement(updated);
+  }
+
+  done.store(true);
+  reader.join();
+  EXPECT_TRUE(valid.load());
+  EXPECT_EQ(original.GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}), 8);
+}
+
+TEST(ModelConstructionTest, MovesRetainBorrowedMetadataFromBothModelsAndEarlierPublications) {
+  auto source = MakeLeaf("source");
+  auto destination = MakeLeaf("destination");
+  const auto& source_original = source.Info();
+  const auto& destination_original = destination.Info();
+  auto updated = source_original;
+  updated.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
+  source.UpdateCapacityRequirement(updated);
+  const auto& source_updated = source.Info();
+  Model moved(std::move(source));
+  EXPECT_EQ(&moved.Info(), &source_updated);
+  destination = std::move(moved);
+  EXPECT_EQ(&destination.Info(), &source_updated);
+  EXPECT_EQ(source_original.model_id, "source");
+  EXPECT_EQ(destination_original.model_id, "destination");
+  EXPECT_EQ(source_updated.GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}), 16);
+}
+
 TEST(ModelConstructionTest, LocalRegistrationHasMetadataImmediately) {
   static fl::test::FakeServiceBindings svc;
   ModelInfo info;
@@ -163,6 +252,17 @@ TEST(ModelConstructionTest, HiddenPinnedLeafPreventsRetirementAndIsDeactivatedOn
   EXPECT_NO_THROW(leaf->CaptureExecutionModel());
   EXPECT_TRUE(leaf->PreserveLoadedSelection(false));
   EXPECT_TRUE(container.TryDeactivateForRefresh());
+  EXPECT_THROW(leaf->CaptureExecutionModel(), Exception);
+}
+
+TEST(ModelConstructionTest, DeactivationIncludesCapacityHiddenLeaves) {
+  auto container = Model::MakeContainer(MakeLeaf());
+  auto* leaf = container.Variants().front();
+  container.UpdateVariantVisibility([](const Model&) { return false; });
+  ASSERT_TRUE(container.Variants().empty());
+  ASSERT_EQ(container.Variants(true).front(), leaf);
+
+  container.Deactivate();
   EXPECT_THROW(leaf->CaptureExecutionModel(), Exception);
 }
 

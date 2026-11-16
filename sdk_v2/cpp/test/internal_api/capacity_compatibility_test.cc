@@ -1,4 +1,5 @@
 #include "catalog/capacity_compatibility.h"
+#include "inferencing/generative/capacity_routing.h"
 
 #include <gtest/gtest.h>
 
@@ -100,4 +101,236 @@ TEST(CapacityCompatibilityTest, MultimodalGenericGpuDoesNotUseCudaCapacityForDef
   EXPECT_EQ(EvaluateProviderCapacity(true, {16}, targets, "cuda").state, CompatibilityState::kFits);
   const auto fallback = EvaluateProviderCapacity(true, {16}, std::span(targets).first(1), "cuda", true, true);
   EXPECT_EQ(fallback.state, CompatibilityState::kFits);
+}
+
+TEST(CapacityCompatibilityTest, UnknownProviderCapacityDoesNotSelectFirstDevice) {
+  const std::array<ExecutionTarget, 2> targets{{
+      {"CustomExecutionProvider", 7, "GPU", {}, {{"device_id", "0"}}},
+      {"CustomExecutionProvider", 9, "GPU", {}, {{"device_id", "1"}}},
+  }};
+  const auto result = EvaluateProviderCapacity(true, {16}, targets, "CustomExecutionProvider");
+  EXPECT_EQ(result.state, CompatibilityState::kUnknown);
+  EXPECT_FALSE(SelectKnownCapacityTarget(result).has_value());
+}
+
+TEST(CapacityCompatibilityTest, KnownCapacitySelectsFittingTargetAndInsufficientCapacitySelectsNone) {
+  const std::array<ExecutionTarget, 2> targets{{
+      {"WebGpuExecutionProvider", 7, "GPU", {8}},
+      {"WebGpuExecutionProvider", 9, "GPU", {24}},
+  }};
+  const auto selected = SelectKnownCapacityTarget(EvaluateProviderCapacity(true, {16}, targets, "webgpu"));
+  ASSERT_TRUE(selected.has_value());
+  EXPECT_EQ(selected->device_id, 9u);
+  EXPECT_FALSE(SelectKnownCapacityTarget(EvaluateProviderCapacity(true, {32}, targets, "webgpu")).has_value());
+}
+
+namespace {
+
+GenAIConfig ConfigWithTargetOptions(std::string provider, std::string options) {
+  GenAIConfig config;
+  config.model.emplace().decoder.emplace().session_options.emplace().provider_options.push_back(
+      {{std::move(provider), std::move(options)}});
+  return config;
+}
+
+}  // namespace
+
+TEST(GenAICapacityRoutingTest, UnknownProviderPreservesExplicitNonFirstGpu) {
+  const auto config = ConfigWithTargetOptions("CustomExecutionProvider", R"({"device_id":"1"})");
+  const std::array<ExecutionTarget, 2> targets{{
+      {"CustomExecutionProvider", 7, "GPU", {}, {{"device_id", "0"}}},
+      {"CustomExecutionProvider", 9, "GPU", {}, {{"device_id", "1"}}},
+  }};
+  const auto result = EvaluateGenAICapacity(config, {16}, targets, "CustomExecutionProvider", false);
+  EXPECT_EQ(result.state, CompatibilityState::kUnknown);
+  EXPECT_FALSE(result.preferred_target.has_value());
+  const auto configured = ConfiguredCapacityTargets(targets, &config, 16);
+  ASSERT_EQ(configured.size(), 1u);
+  EXPECT_EQ(configured.front().device_id, 9u);
+  EXPECT_FALSE(SelectKnownCapacityTarget(result).has_value());
+  EXPECT_EQ(GetConfiguredTargetOptions(config).values.at("device_id"), "1");
+}
+
+TEST(GenAICapacityRoutingTest, KnownFitRespectsConfiguredDeviceInsteadOfFirstFit) {
+  const auto config = ConfigWithTargetOptions("webgpu", R"({"device_id":"1"})");
+  const std::array<ExecutionTarget, 2> targets{{
+      {"WebGpuExecutionProvider", 7, "GPU", {32}, {{"device_id", "0"}}},
+      {"WebGpuExecutionProvider", 9, "GPU", {24}, {{"device_id", "1"}}},
+  }};
+  const auto result = EvaluateGenAICapacity(config, {16}, targets, "WebGpuExecutionProvider", true);
+  const auto selected = SelectKnownCapacityTarget(result);
+  ASSERT_TRUE(selected.has_value());
+  EXPECT_EQ(selected->device_id, 9u);
+  EXPECT_EQ(selected->options.at("device_id"), "1");
+}
+
+TEST(GenAICapacityRoutingTest, NumericConfiguredDeviceLeavesAmbiguousCapacityUnknown) {
+  const auto config = ConfigWithTargetOptions("webgpu", R"({"device_id":1})");
+  const std::array<ExecutionTarget, 2> targets{{
+      {"WebGpuExecutionProvider", 7, "GPU", {32}, {{"device_id", "0"}}},
+      {"WebGpuExecutionProvider", 9, "GPU", {24}, {{"device_id", "1"}}},
+  }};
+  EXPECT_FALSE(config.ProviderDeviceSelection("webgpu").device_id.has_value());
+  const auto configured = ConfiguredCapacityTargets(targets, &config, 16);
+  ASSERT_EQ(configured.size(), 2u);
+  for (const auto& target : configured) {
+    EXPECT_FALSE(target.capacity.total_vram_bytes.has_value());
+  }
+
+  const auto result = EvaluateGenAICapacity(config, {16}, targets, "webgpu", true);
+  EXPECT_EQ(result.state, CompatibilityState::kUnknown);
+  EXPECT_FALSE(result.preferred_target.has_value());
+  EXPECT_FALSE(SelectKnownCapacityTarget(result).has_value());
+  EXPECT_EQ(GetConfiguredTargetOptions(config).values.at("device_id"), "1");
+}
+
+TEST(GenAICapacityRoutingTest, ConfiguredUndersizedDeviceCannotBeReplacedByUnrelatedFit) {
+  const auto config = ConfigWithTargetOptions("webgpu", R"({"device_id":"1"})");
+  const std::array<ExecutionTarget, 2> targets{{
+      {"WebGpuExecutionProvider", 7, "GPU", {32}, {{"device_id", "0"}}},
+      {"WebGpuExecutionProvider", 9, "GPU", {8}, {{"device_id", "1"}}},
+  }};
+  const auto result = EvaluateGenAICapacity(config, {16}, targets, "WebGpuExecutionProvider", true);
+  EXPECT_EQ(result.state, CompatibilityState::kDoesNotFit);
+  EXPECT_FALSE(SelectKnownCapacityTarget(result).has_value());
+}
+
+TEST(GenAICapacityRoutingTest, UnverifiableHardwareFilterPreservesConfiguration) {
+  const auto config = ConfigWithTargetOptions(
+      "webgpu", R"({"device_id":"1","device_filtering_options":{"hardware_device_id":9}})");
+  const std::array<ExecutionTarget, 1> targets{{
+      {"WebGpuExecutionProvider", 9, "GPU", {24}, {{"device_id", "1"}}},
+  }};
+  const auto result = EvaluateGenAICapacity(config, {16}, targets, "webgpu", false);
+  EXPECT_EQ(result.state, CompatibilityState::kUnknown);
+  EXPECT_FALSE(SelectKnownCapacityTarget(result).has_value());
+}
+
+TEST(GenAICapacityRoutingTest, ConfiguredTargetCannotSwitchProvidersEvenForGenericGpu) {
+  const auto config = ConfigWithTargetOptions("webgpu", R"({"device_id":"1"})");
+  const std::array<ExecutionTarget, 2> targets{{
+      {"CUDAExecutionProvider", 7, "GPU", {32}, {{"device_id", "1"}}},
+      {"WebGpuExecutionProvider", 9, "GPU", {24}, {{"device_id", "1"}}},
+  }};
+  const auto selected = SelectKnownCapacityTarget(EvaluateGenAICapacity(config, {16}, targets, "webgpu", true));
+  ASSERT_TRUE(selected.has_value());
+  EXPECT_EQ(selected->provider, "WebGpuExecutionProvider");
+  const auto configured = EvaluateGenAICapacity(config, {16}, targets, "cuda", false);
+  ASSERT_EQ(configured.state, CompatibilityState::kFits);
+  ASSERT_TRUE(configured.preferred_target.has_value());
+  EXPECT_EQ(configured.preferred_target->provider, "WebGpuExecutionProvider");
+
+  const auto overridden = EvaluateGenAICapacity(config, {16}, targets, "webgpu", true, ExecutionProvider::kCUDA);
+  ASSERT_EQ(overridden.state, CompatibilityState::kFits);
+  ASSERT_TRUE(overridden.preferred_target.has_value());
+  EXPECT_EQ(overridden.preferred_target->provider, "CUDAExecutionProvider");
+}
+
+TEST(GenAICapacityRoutingTest, CudaRoutingIsGatedEvenForOneDeviceAndAcrossRepeatedSelections) {
+  for (const auto* ordinal : {"0", "1", "0"}) {
+    SCOPED_TRACE(ordinal);
+    const ExecutionTarget target{"CUDAExecutionProvider", 99, "GPU", {24}, {{"device_id", ordinal}}};
+    EXPECT_THROW(ValidateGenAICapacityTarget(target, false), fl::Exception);
+  }
+}
+
+TEST(GenAICapacityRoutingTest, MultimodalRoutingIsGatedEvenWithoutTargetOptions) {
+  for (const auto* provider : {"CUDAExecutionProvider", "WebGpuExecutionProvider", "CustomExecutionProvider"}) {
+    SCOPED_TRACE(provider);
+    const ExecutionTarget target{provider, 99, "GPU", {24}};
+    EXPECT_THROW(ValidateGenAICapacityTarget(target, true), fl::Exception);
+  }
+}
+
+TEST(GenAICapacityRoutingTest, TextOnlyNonCudaRoutingRemainsSupported) {
+  const ExecutionTarget target{"WebGpuExecutionProvider", 99, "GPU", {24}, {{"device_id", "1"}}};
+  EXPECT_NO_THROW(ValidateGenAICapacityTarget(target, false));
+}
+
+TEST(GenAICapacityRoutingTest, CudaTuningPreservesConfiguredFitButProviderOnlyOverrideRemainsUnknown) {
+  const auto config = ConfigWithTargetOptions("cuda", R"({"device_id":"1","enable_cuda_graph":"0"})");
+  const std::array<ExecutionTarget, 2> targets{{
+      {"CUDAExecutionProvider", 0, "GPU", {8}, {{"device_id", "0"}}},
+      {"CUDAExecutionProvider", 1, "GPU", {24}, {{"device_id", "1"}}},
+  }};
+  for (const auto ep : {ExecutionProvider::kDefault, ExecutionProvider::kCUDA}) {
+    SCOPED_TRACE(static_cast<int>(ep));
+    const auto result = EvaluateGenAICapacity(config, {16}, targets, "CUDAExecutionProvider", false, ep);
+    EXPECT_EQ(result.state, ep == ExecutionProvider::kDefault ? CompatibilityState::kFits
+                                                            : CompatibilityState::kUnknown);
+    const auto selected = SelectKnownCapacityTarget(result);
+    if (ep == ExecutionProvider::kDefault) {
+      ASSERT_TRUE(selected.has_value());
+      EXPECT_EQ(selected->device_id, 1u);
+      EXPECT_THROW(ValidateGenAICapacityTarget(*selected, false), fl::Exception);
+    } else {
+      EXPECT_FALSE(selected.has_value());
+      EXPECT_FALSE(result.preferred_target.has_value());
+    }
+
+    const auto route = ResolveGenAIProviderRoute(config, ep);
+    EXPECT_EQ(route.options.values, GetConfiguredTargetOptions(config).values);
+  }
+}
+
+TEST(GenAICapacityRoutingTest, UnknownCudaCapacityRetainsConfiguredDeviceAndTuningForDefaultAndExplicitOverride) {
+  const auto config = ConfigWithTargetOptions("cuda", R"({"device_id":"1","enable_cuda_graph":"0"})");
+  const std::array<ExecutionTarget, 2> targets{{
+      {"CUDAExecutionProvider", 0, "GPU", {8}, {{"device_id", "0"}}},
+      {"CUDAExecutionProvider", 1, "GPU", {}, {{"device_id", "1"}}},
+  }};
+  for (const auto ep : {ExecutionProvider::kDefault, ExecutionProvider::kCUDA}) {
+    SCOPED_TRACE(static_cast<int>(ep));
+    const auto configured = ConfiguredCapacityTargets(targets, ep == ExecutionProvider::kDefault ? &config : nullptr, 16);
+    ASSERT_EQ(configured.size(), ep == ExecutionProvider::kDefault ? 1u : 2u);
+    EXPECT_EQ(configured.back().device_id, 1u);
+    EXPECT_EQ(configured.back().options.at("device_id"), "1");
+    const auto result = EvaluateGenAICapacity(config, {16}, targets, "CUDAExecutionProvider", false, ep);
+    EXPECT_EQ(result.state, CompatibilityState::kUnknown);
+    EXPECT_FALSE(result.preferred_target.has_value());
+    const auto selected = SelectKnownCapacityTarget(result);
+    EXPECT_FALSE(selected.has_value());
+    const auto route = ResolveGenAIProviderRoute(config, ep, selected);
+    EXPECT_EQ(route.options.values, GetConfiguredTargetOptions(config).values);
+    EXPECT_EQ(route.clear_providers, ep != ExecutionProvider::kDefault);
+  }
+
+  EXPECT_EQ(GetConfiguredTargetOptions(config).values.at("device_id"), "1");
+}
+
+TEST(GenAICapacityRoutingTest, FinalProviderRouteKeepsConfiguredOptionsOverDetectorDefaults) {
+  const auto config = ConfigWithTargetOptions("cuda", R"({"device_id":"1","enable_cuda_graph":"1"})");
+  const ExecutionTarget target{"CUDAExecutionProvider", 1, "GPU", {24},
+                               {{"device_id", "0"}, {"enable_cuda_graph", "1"}}};
+  const auto route = ResolveGenAIProviderRoute(config, ExecutionProvider::kCUDA, target);
+  EXPECT_EQ(route.provider, "cuda");
+  EXPECT_EQ(route.options.values.at("device_id"), "1");
+  EXPECT_EQ(route.options.values.at("enable_cuda_graph"), "0");
+  EXPECT_EQ(GetConfiguredTargetOptions(config).values.at("enable_cuda_graph"), "1");
+}
+
+TEST(GenAICapacityRoutingTest, ConfiguredDmlDeviceUsesRoutingIdentityForKnownAndUnknownCapacity) {
+  for (const auto capacity : {std::optional<uint64_t>{24}, std::optional<uint64_t>{8}, std::optional<uint64_t>{}}) {
+    const auto config = ConfigWithTargetOptions("dml", R"({"device_id":"1"})");
+    const std::array<ExecutionTarget, 2> targets{{
+        {"DmlExecutionProvider", 0, "GPU", {32}, {{"device_id", "0"}}},
+        {"DmlExecutionProvider", 1, "GPU", {capacity}, {{"device_id", "1"}}},
+    }};
+    const auto route = ResolveGenAIProviderRoute(config, ExecutionProvider::kDefault);
+    EXPECT_TRUE(EPUtils::RequiredEpForConfigProvider(route.provider).empty());
+    const auto configured = ConfiguredCapacityTargets(targets, &config, 16);
+    ASSERT_EQ(configured.size(), 1u);
+    EXPECT_EQ(configured.front().device_id, 1u);
+    EXPECT_EQ(configured.front().options.at("device_id"), "1");
+    const auto result = EvaluateGenAICapacity(config, {16}, targets, route.provider, false);
+    EXPECT_EQ(result.state, !capacity ? CompatibilityState::kUnknown
+                                     : *capacity >= 16 ? CompatibilityState::kFits
+                                                       : CompatibilityState::kDoesNotFit);
+    if (capacity && *capacity >= 16) {
+      ASSERT_TRUE(result.preferred_target.has_value());
+      EXPECT_EQ(result.preferred_target->device_id, 1u);
+    } else {
+      EXPECT_FALSE(result.preferred_target.has_value());
+    }
+  }
 }

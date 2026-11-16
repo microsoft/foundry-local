@@ -294,7 +294,7 @@ class HostedModel final : public ModelBackend {
     return descriptors->View();
   }
 
-  std::vector<ModelBackend*> Variants(bool include_hidden = false) const override {
+  std::vector<ModelBackend*> Variants(bool include_hidden) const override {
     if (owned_) {
       return {const_cast<HostedModel*>(this)};
     }
