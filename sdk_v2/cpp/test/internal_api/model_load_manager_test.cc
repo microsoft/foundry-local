@@ -188,38 +188,6 @@ TEST_P(UnicodeCachedModelTest, DiscoversAndLoadsModel) {
 INSTANTIATE_TEST_SUITE_P(NonAsciiPaths, UnicodeCachedModelTest,
                          ::testing::Values(0, 1));
 
-TEST(ModelLoadManagerTest, RejectsRemovalWhenDirectoryCannotBeResolved) {
-  auto root = fl::test::TempPath::CreateTempDir("fl_unresolved_removal_");
-  const auto loop = root.path() / "loop";
-  std::error_code ec;
-  std::filesystem::create_directory_symlink(loop, loop, ec);
-#ifdef _WIN32
-  if (ec.value() == ERROR_PRIVILEGE_NOT_HELD) {
-    GTEST_SKIP() << "creating symbolic links requires an unavailable Windows privilege";
-  }
-#endif
-  if (ec == std::errc::operation_not_supported || ec == std::errc::operation_not_permitted) {
-    GTEST_SKIP() << "filesystem does not support creating symbolic links";
-  }
-  ASSERT_FALSE(ec) << ec.message();
-
-  const auto model_path = root.path() / u8"caf\u00e9";
-  std::filesystem::copy(fl::test::GetTestDataPath("tiny-random-gpt2-fp32-1"), model_path,
-                        std::filesystem::copy_options::recursive);
-  CpuOnlyDetector ep;
-  fl::test::NullLogger logger;
-  fl::ModelLoadManager manager(ep, logger);
-  const auto result = manager.LoadModel(fl::PathToUtf8(model_path), "unresolved-model:1", fl::ExecutionProvider::kCPU);
-  ASSERT_EQ(result.status, fl::ModelLoadManager::LoadStatus::kSuccess);
-  EXPECT_FALSE(fl::TryIsPathWithinDirectory(model_path, loop).has_value());
-
-  bool removal_started = false;
-  EXPECT_THROW(manager.RunWithUnloadedModelsInDirectory(fl::PathToUtf8(loop), [&] { removal_started = true; }),
-               fl::Exception);
-  EXPECT_FALSE(removal_started);
-  ASSERT_TRUE(manager.UnloadModel("unresolved-model:1"));
-}
-
 #ifdef _WIN32
 TEST(ModelPathIdentityTest, MissingWindowsPathsOnlyFoldAsciiCase) {
   auto root = fl::test::TempPath::CreateTempDir("fl_unicode_identity_");

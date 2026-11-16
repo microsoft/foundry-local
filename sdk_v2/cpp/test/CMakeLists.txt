@@ -8,6 +8,10 @@ if(NOT CMAKE_CROSSCOMPILING AND NOT ANDROID AND NOT IOS)
     target_include_directories(sdk-dependency-probe PRIVATE ../include)
     target_compile_options(sdk-dependency-probe PRIVATE ${FOUNDRY_LOCAL_COMPILE_OPTIONS})
     target_link_libraries(sdk-dependency-probe PRIVATE ${CMAKE_DL_LIBS})
+    if(WIN32)
+        add_test(NAME sdk-dependency-probe-unicode-home
+            COMMAND sdk-dependency-probe "$<TARGET_FILE:foundry_local>" "${CMAKE_CURRENT_BINARY_DIR}/probe-é")
+    endif()
 
     add_executable(cpp-api-v2-compatibility cpp-api-v2-compatibility.cc)
     target_include_directories(cpp-api-v2-compatibility PRIVATE ../include)
