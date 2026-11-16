@@ -116,16 +116,21 @@ bool SameArtifactPath(std::string_view left, std::string_view right) {
   if (left == right) {
     return true;
   }
-  if (!ModelPathsEqual(left, right)) {
+  const auto normalized_left = NormalizeModelPath(left);
+  const auto normalized_right = NormalizeModelPath(right);
+  if (normalized_left == normalized_right) {
+    return true;
+  }
+  if (!ModelPathsEqual(normalized_left, normalized_right)) {
     return false;
   }
 #ifdef _WIN32
   // Missing case variants cannot prove that they represented the same artifact in a case-sensitive directory.
   std::error_code ec;
-  if (!std::filesystem::exists(PathFromUtf8(left), ec) || ec) {
+  if (!std::filesystem::exists(PathFromUtf8(normalized_left), ec) || ec) {
     return false;
   }
-  if (!std::filesystem::exists(PathFromUtf8(right), ec) || ec) {
+  if (!std::filesystem::exists(PathFromUtf8(normalized_right), ec) || ec) {
     return false;
   }
 #endif
