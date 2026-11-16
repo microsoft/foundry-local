@@ -169,8 +169,8 @@ async function registerStagedModel(
     { task: "automatic-speech-recognition", modelId: "openai-whisper-tiny-generic-cpu:4" },
     { task: "automatic-speech-recognition", modelId: "nemotron-speech-streaming-en-0.6b-generic-cpu:3" },
     { task: "embeddings", modelId: "qwen3-embedding-0.6b-generic-cpu:1" },
-    { task: "text-ranking", modelId: "clm-v0.1-8b-mixed-generic-cpu:1" },
-    { task: "typed-decision", modelId: "kev-0.8b-mixed-generic-cpu:1" },
+    { task: "ranking", modelId: "clm-v0.1-8b-mixed-generic-cpu:2" },
+    { task: "decision", modelId: "kev-0.8b-mixed-generic-cpu:2" },
   ].filter((entry) => entry.task === task);
   const packageInfo = packages.find((entry) => entry.modelId.startsWith(namePreference)) ?? packages[0];
   if (packageInfo === undefined) return undefined;
@@ -178,7 +178,7 @@ async function registerStagedModel(
   let packagePath = join(envCache, "Microsoft", packageInfo.modelId.replace(":", "-"));
   if (!existsSync(packagePath) || !statSync(packagePath).isDirectory()) return undefined;
 
-  if (task !== "text-ranking" && task !== "typed-decision" && !existsSync(join(packagePath, "genai_config.json"))) {
+  if (!existsSync(join(packagePath, "genai_config.json"))) {
     // Match DownloadManager's root-or-immediate-child resolution for multi-variant packages.
     const variant = readdirSync(packagePath, { withFileTypes: true }).find(
       (entry) => entry.isDirectory() && existsSync(join(packagePath, entry.name, "genai_config.json")),
