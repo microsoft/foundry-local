@@ -4,6 +4,7 @@
 
 #include "logger.h"
 #include "platform/dynlib_loader.h"
+#include "util/utf8_path.h"
 #include "utils.h"
 
 #include <fmt/format.h>
@@ -146,7 +147,7 @@ WebGpuEpBootstrapper::WebGpuEpBootstrapper(std::string root_dir, EpRegistrationC
                                            EpBundleManifestFactory manifest_factory, EpArtifactDownloadFn download_fn)
     : register_ep_(std::move(register_ep)),
       manifest_factory_(manifest_factory ? std::move(manifest_factory) : [] { return BuildWebGpuManifest(); }),
-      installer_(std::filesystem::path(root_dir), kLockFileName, "WebGPU EP", std::move(download_fn)) {}
+      installer_(PathFromUtf8(root_dir), kLockFileName, "WebGPU EP", std::move(download_fn)) {}
 
 const std::string& WebGpuEpBootstrapper::Name() const { return name_; }
 
@@ -173,13 +174,13 @@ bool WebGpuEpBootstrapper::DownloadAndRegister(bool force, const ProgressCallbac
   attempts_++;
 
   try {
-    auto override_path = Utils::GetEnv(kWebGpuProviderOverrideEnv);
+    auto override_path = Utils::GetPathEnv(kWebGpuProviderOverrideEnv);
     if (override_path.has_value() && !override_path->empty()) {
-      std::filesystem::path provider_path = std::filesystem::absolute(*override_path);
+      const auto provider_path = std::filesystem::absolute(PathFromUtf8(*override_path));
 
       if (!std::filesystem::exists(provider_path)) {
         logger.Log(LogLevel::Warning, fmt::format("WebGPU EP: {} set but file does not exist ({})",
-                                                  kWebGpuProviderOverrideEnv, provider_path.string()));
+                                                  kWebGpuProviderOverrideEnv, PathToUtf8(provider_path)));
         return false;
       }
 
@@ -189,7 +190,7 @@ bool WebGpuEpBootstrapper::DownloadAndRegister(bool force, const ProgressCallbac
 
       if (!register_ep_(kRegistrationName, provider_path)) {
         logger.Log(LogLevel::Warning, fmt::format("WebGPU EP: ORT registration failed for override {}={}",
-                                                  kWebGpuProviderOverrideEnv, provider_path.string()));
+                                                  kWebGpuProviderOverrideEnv, PathToUtf8(provider_path)));
         return false;
       }
 
@@ -201,7 +202,7 @@ bool WebGpuEpBootstrapper::DownloadAndRegister(bool force, const ProgressCallbac
       }
 
       logger.Log(LogLevel::Information, fmt::format("WebGPU EP: ready (override_env={} install_path={})",
-                                                    kWebGpuProviderOverrideEnv, provider_path.string()));
+                                                    kWebGpuProviderOverrideEnv, PathToUtf8(provider_path)));
       return true;
     }
 
@@ -240,7 +241,7 @@ bool WebGpuEpBootstrapper::DownloadAndRegister(bool force, const ProgressCallbac
       progress_cb(name_, 100.0f);
     }
 
-    logger.Log(LogLevel::Information, fmt::format("WebGPU EP: ready (install_path={})", txn->bin_dir().string()));
+    logger.Log(LogLevel::Information, fmt::format("WebGPU EP: ready (install_path={})", PathToUtf8(txn->bin_dir())));
     return true;
   } catch (const std::exception& e) {
     logger.Log(LogLevel::Warning, fmt::format("WebGPU EP: error: {}", e.what()));

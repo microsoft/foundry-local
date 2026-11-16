@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #include "inferencing/model_load_manager.h"
 
+#include "catalog/local_model_scanner.h"
 #include "ep_detection/ep_detector.h"
 #include "exception.h"
 #include "inferencing/generative/chat/onnx_chat_engine.h"
@@ -10,10 +11,13 @@
 #include "internal_api/test_model_cache.h"
 #include "logger.h"
 #include "util/path_safety.h"
+#include "util/scope_guard.h"
+#include "util/utf8_path.h"
 #include "utils/temp_path.h"
 
 #include <gtest/gtest.h>
 
+#include <clocale>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -137,7 +141,9 @@ TEST(TryIsPathWithinDirectoryTest, DistinguishesContainedAndOutsidePaths) {
 
 TEST(ModelLoadManagerTest, RejectsRemovalWhenDirectoryCannotBeResolved) {
   auto root = fl::test::TempPath::CreateTempDir("fl_unresolved_removal_");
-  const auto loop = root.path() / "loop";
+  const auto unicode_dir = root.path() / u8"caf\u00e9";
+  std::filesystem::create_directory(unicode_dir);
+  const auto loop = unicode_dir / "loop";
   std::error_code ec;
   std::filesystem::create_directory_symlink(loop, loop, ec);
 #ifdef _WIN32
@@ -150,13 +156,13 @@ TEST(ModelLoadManagerTest, RejectsRemovalWhenDirectoryCannotBeResolved) {
   }
   ASSERT_FALSE(ec) << ec.message();
 
-  const auto model_path = root.path() / "model";
+  const auto model_path = unicode_dir / "model";
   std::filesystem::copy(fl::test::GetTestDataPath("tiny-random-gpt2-fp32-1"), model_path,
                         std::filesystem::copy_options::recursive);
   CpuOnlyDetector ep;
   fl::StderrLogger logger;
   fl::ModelLoadManager manager(ep, logger);
-  const auto result = manager.LoadModel(model_path.string(), "unresolved-model:1", fl::ExecutionProvider::kCPU);
+  const auto result = manager.LoadModel(fl::PathToUtf8(model_path), "unresolved-model:1", fl::ExecutionProvider::kCPU);
   ASSERT_EQ(result.status, fl::ModelLoadManager::LoadStatus::kSuccess);
   EXPECT_FALSE(fl::TryIsPathWithinDirectory(model_path, loop).has_value());
   EXPECT_FALSE(fl::TryIsPathWithinDirectory(loop, model_path).has_value());
@@ -164,7 +170,7 @@ TEST(ModelLoadManagerTest, RejectsRemovalWhenDirectoryCannotBeResolved) {
   EXPECT_FALSE(fl::IsPathWithinDirectory(loop, model_path));
 
   bool removal_started = false;
-  EXPECT_THROW(manager.RunWithUnloadedModelsInDirectory(loop.string(), [&] { removal_started = true; }),
+  EXPECT_THROW(manager.RunWithUnloadedModelsInDirectory(fl::PathToUtf8(loop), [&] { removal_started = true; }),
                fl::Exception);
   EXPECT_FALSE(removal_started);
   ASSERT_TRUE(manager.UnloadModel("unresolved-model:1"));
@@ -181,7 +187,113 @@ TEST(ModelPathIdentityTest, MissingPathsNormalizeDotSegmentsAndTrailingSeparator
   EXPECT_FALSE(fl::ModelPathsEqual(model_path.string(), (root.path() / "other-model").string()));
 }
 
+class UnicodeCachedModelTest : public ::testing::TestWithParam<int> {};
+
+TEST_P(UnicodeCachedModelTest, DiscoversAndLoadsModel) {
+  constexpr const char8_t* kDirectoryNames[] = {u8"caf\u00e9", u8"\u6f22\U0001f600"};
+  auto root = fl::test::TempPath::CreateTempDir("fl_unicode_model_");
+  const auto cache = root.path() / kDirectoryNames[GetParam()] / "cache";
+  const auto model_path = cache / "Microsoft" / kDirectoryNames[GetParam()] / "v3";
+  std::filesystem::create_directories(model_path.parent_path());
+  std::filesystem::copy(fl::test::GetTestDataPath("tiny-random-gpt2-fp32-1"), model_path,
+                        std::filesystem::copy_options::recursive);
+  std::ofstream(model_path / "inference_model.json") << R"({"Name":"unicode-model:1"})";
+
+  fl::test::NullLogger logger;
+  const auto models = fl::ScanLocalModels(fl::PathToUtf8(cache), logger);
+  ASSERT_EQ(models.size(), 1u);
+  ASSERT_TRUE(models.contains("unicode-model:1"));
+
+  CpuOnlyDetector ep;
+  fl::ModelLoadManager manager(ep, logger);
+  const auto result = manager.LoadModel(models.at("unicode-model:1"), "unicode-model:1", fl::ExecutionProvider::kCPU);
+  ASSERT_EQ(result.status, fl::ModelLoadManager::LoadStatus::kSuccess);
+  EXPECT_NE(result.model, nullptr);
+
+  EXPECT_EQ(models.at("unicode-model:1"), fl::PathToUtf8(model_path));
+
+  bool removal_started = false;
+  EXPECT_THROW(manager.RunWithUnloadedModelsInDirectory(fl::PathToUtf8(cache), [&] { removal_started = true; }),
+               fl::Exception);
 #ifdef _WIN32
+  if (GetParam() == 0) {
+    const auto alternate_cache = root.path() / u8"CAF\u00c9" / "cache";
+    EXPECT_THROW(manager.RunWithUnloadedModelsInDirectory(fl::PathToUtf8(alternate_cache),
+                                                          [&] { removal_started = true; }),
+                 fl::Exception);
+  }
+#endif
+  EXPECT_FALSE(removal_started);
+  ASSERT_TRUE(manager.UnloadModel("unicode-model:1"));
+  EXPECT_NO_THROW(manager.RunWithUnloadedModelsInDirectory(fl::PathToUtf8(cache), [&] { removal_started = true; }));
+  EXPECT_TRUE(removal_started);
+}
+
+INSTANTIATE_TEST_SUITE_P(NonAsciiPaths, UnicodeCachedModelTest,
+                         ::testing::Values(0, 1));
+
+#ifdef _WIN32
+TEST(ModelPathIdentityTest, MissingWindowsPathsOnlyFoldAsciiCase) {
+  auto root = fl::test::TempPath::CreateTempDir("fl_unicode_identity_");
+  const auto lower = root.path() / u8"caf\u00e9";
+  const auto ascii_upper = root.path() / u8"CAF\u00e9";
+  const auto upper = root.path() / u8"CAF\u00c9";
+  EXPECT_TRUE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(ascii_upper)));
+  EXPECT_FALSE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
+  EXPECT_FALSE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(root.path() / "cafe")));
+}
+
+TEST(ModelPathIdentityTest, ExistingWindowsAsciiCaseVariantsMatchInCaseSensitiveDirectories) {
+  auto root = fl::test::TempPath::CreateTempDir("fl_case_sensitive_unicode_");
+  HANDLE directory = ::CreateFileW(root.path().c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  ASSERT_NE(directory, INVALID_HANDLE_VALUE);
+  fl::ScopeGuard close([&]() noexcept { ::CloseHandle(directory); });
+  FILE_CASE_SENSITIVE_INFO info{FILE_CS_FLAG_CASE_SENSITIVE_DIR};
+  const bool enabled = ::SetFileInformationByHandle(directory, FileCaseSensitiveInfo, &info, sizeof(info)) != FALSE;
+  const auto error = enabled ? ERROR_SUCCESS : ::GetLastError();
+  const bool unsupported = error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED;
+  if (!enabled && (unsupported || error == ERROR_INVALID_PARAMETER)) {
+    GTEST_SKIP() << "filesystem does not support case-sensitive directories";
+  }
+  ASSERT_TRUE(enabled) << "SetFileInformationByHandle failed: " << error;
+
+  const auto lower = root.path() / "model";
+  const auto upper = root.path() / "Model";
+  ASSERT_TRUE(std::filesystem::create_directory(lower));
+  ASSERT_TRUE(std::filesystem::create_directory(upper));
+  EXPECT_TRUE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
+  ASSERT_TRUE(std::filesystem::remove(upper));
+  EXPECT_TRUE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
+  ASSERT_TRUE(std::filesystem::remove(lower));
+  EXPECT_TRUE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
+}
+
+TEST(ModelPathIdentityTest, PreservedUnicodePathSurvivesLegacyWindowsLocale) {
+  const std::string original_locale = std::setlocale(LC_CTYPE, nullptr);
+  struct RestoreLocale {
+    std::string value;
+    ~RestoreLocale() { std::setlocale(LC_CTYPE, value.c_str()); }
+  } restore_locale{original_locale};
+  ASSERT_NE(std::setlocale(LC_CTYPE, ".1252"), nullptr);
+
+  auto root = fl::test::TempPath::CreateTempDir("fl_unicode_selection_");
+  const auto model_path = fl::PathToUtf8(root.path() / u8"caf\u00e9");
+  CpuOnlyDetector ep;
+  fl::test::NullLogger logger;
+  fl::ModelLoadManager manager(ep, logger);
+  manager.PreserveLoadedSelection("model:1", model_path, true);
+
+  std::string observed_path;
+  manager.ReconcileLoadedSelections([&](const std::string&, const std::string& path) {
+    observed_path = path;
+    return true;
+  });
+  EXPECT_NE(observed_path.find("\xc3\xa9"), std::string::npos);
+  EXPECT_TRUE(manager.HasPreservedLoadedSelection("model:1", model_path));
+}
+
 TEST(ModelPathIdentityTest, MissingWindowsExtendedDrivePathMatchesPlainPath) {
   auto root = fl::test::TempPath::CreateTempDir("fl_extended_model_path_");
   const auto model_path = root.path() / "removed-artifact";

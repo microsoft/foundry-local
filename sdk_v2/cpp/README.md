@@ -123,6 +123,13 @@ required runtime directories when using it. It is not needed solely for the x64 
 Foundry Local leaves runtime dependency loading to ORT and GenAI. On Linux, use the
 system loader configuration or `LD_LIBRARY_PATH`.
 
+## Filesystem Paths
+
+The C and C++ APIs use UTF-8 for configuration directories, registered model paths, and returned model paths on every
+platform. On Windows, callers that previously supplied active-code-page strings must convert them to UTF-8. For a
+`std::filesystem::path`, `path.string()` uses the Windows code page; use `path.u8string()` and copy its bytes into a
+`std::string` instead.
+
 ## Clearing a Model Cache
 
 Use `Model::RemoveFromCache()` to clear a completed, interrupted, or corrupted download.

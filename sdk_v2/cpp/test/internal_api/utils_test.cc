@@ -5,12 +5,19 @@
 //
 #include "utils.h"
 
+#include "configuration.h"
 #include "logger.h"
+#include "spdlog_logger.h"
+#include "util/scope_guard.h"
+#include "util/utf8_path.h"
+#include "utils/scoped_environment_variable.h"
+#include "utils/temp_path.h"
 
 #include <gtest/gtest.h>
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 
@@ -39,6 +46,47 @@ class RecordingLogger : public ILogger {
 };
 
 }  // namespace
+
+TEST(UtilsTest, UnicodeHomeUsesNativeDirectoriesAndWritesDailyLog) {
+  auto root = fl::test::TempPath::CreateTempDir("fl_unicode_home_");
+  const auto home = root.path() / u8"caf\u00e9-\u6f22\U0001f600";
+  std::filesystem::create_directories(home);
+#ifdef _WIN32
+  ::SetLastError(ERROR_SUCCESS);
+  const auto size = ::GetEnvironmentVariableW(L"USERPROFILE", nullptr, 0);
+  const bool existed = size != 0 || ::GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+  std::wstring original(size, L'\0');
+  if (size != 0) {
+    original.resize(::GetEnvironmentVariableW(L"USERPROFILE", original.data(), size));
+  }
+  ScopeGuard restore([&]() noexcept {
+    ::SetEnvironmentVariableW(L"USERPROFILE", existed ? original.c_str() : nullptr);
+  });
+  ASSERT_TRUE(::SetEnvironmentVariableW(L"USERPROFILE", home.c_str()));
+#else
+  fl::test::ScopedEnvironmentVariable profile("HOME", PathToUtf8(home));
+#endif
+
+  Configuration config;
+  config.app_name = "unicode-home-test";
+  config.Validate();
+  const auto app_data = home / ".unicode-home-test";
+  EXPECT_EQ(*config.app_data_dir, PathToUtf8(home) + "/.unicode-home-test");
+  EXPECT_TRUE(Utils::EnsureDirectoryExists(*config.model_cache_dir));
+  EXPECT_TRUE(std::filesystem::is_directory(app_data / "cache" / "models"));
+  {
+    SpdlogLogger logger(LogLevel::Information, *config.logs_dir);
+    logger.Log(LogLevel::Warning, "unicode-home-log");
+  }
+
+  bool found_log = false;
+  for (const auto& entry : std::filesystem::directory_iterator(app_data / "logs")) {
+    std::ifstream input(entry.path(), std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    found_log |= text.find("unicode-home-log") != std::string::npos;
+  }
+  EXPECT_TRUE(found_log);
+}
 
 // ========================================================================
 // SplitModelNameAndVersion tests

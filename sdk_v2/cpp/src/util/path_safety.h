@@ -13,7 +13,7 @@ namespace fl {
 /// Removes trailing separators and equivalent Windows extended drive/UNC prefixes.
 std::string NormalizeModelPath(std::string_view path);
 
-/// Compare normalized artifact paths, case-insensitively on Windows. Neither path needs to exist.
+/// Compare normalized artifact paths. Windows matching folds ASCII letters only; other UTF-8 bytes must match.
 bool ModelPathsEqual(std::string_view left, std::string_view right);
 
 /// Returns containment, or nullopt if either path cannot be resolved. Paths need not exist on disk.

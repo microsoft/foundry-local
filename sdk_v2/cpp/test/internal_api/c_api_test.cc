@@ -1,8 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 #include "internal_api/c_api_test_helpers.h"
+#include "internal_api/test_model_cache.h"
 #include "c_api_types.h"
 #include "items/tool_call_item.h"
+#include "util/utf8_path.h"
 #include "utils/temp_path.h"
 
 #include <foundry_local/foundry_local_cpp.h>
@@ -480,6 +482,53 @@ TEST(CApiTest, ConcurrentCatalogAccessReturnsStableWrappers) {
     EXPECT_EQ(status.s, nullptr);
     EXPECT_EQ(catalogs[index], index % 3 == 2 ? local_catalog : public_catalog);
   }
+}
+
+TEST(CApiTest, UnicodeDirectoriesSupportRegistrationAndRealModelLoad) {
+  auto root = fl::test::TempPath::CreateTempDir("c_api_unicode");
+  const auto unicode_root = root.path() / u8"caf\u00e9-\u6f22\U0001f600";
+  const auto model_path = unicode_root / "model";
+  std::filesystem::create_directories(unicode_root);
+  std::filesystem::copy(fl::test::GetTestDataPath("tiny-random-gpt2-fp32-1"), model_path,
+                        std::filesystem::copy_options::recursive);
+
+  const flApi* api = GetApi();
+  const auto* config_api = api->GetConfigurationApi();
+  const auto* model_api = api->GetModelApi();
+  flConfiguration* config = nullptr;
+  ASSERT_FL_OK(api, config_api->Create("unicode-c-api", &config));
+  std::unique_ptr<flConfiguration, std::function<void(flConfiguration*)>> config_guard(
+      config, [config_api](flConfiguration* value) { config_api->Configuration_Release(value); });
+  const auto app_data = fl::PathToUtf8(unicode_root / "app-data");
+  ASSERT_FL_OK(api, config_api->SetAppDataDir(config, app_data.c_str()));
+
+  flManager* manager = nullptr;
+  ASSERT_FL_OK(api, api->Manager_Create(config, &manager));
+  std::unique_ptr<flManager, std::function<void(flManager*)>> manager_guard(
+      manager, [api](flManager* value) { api->Manager_Release(value); });
+  flCatalog* catalog = nullptr;
+  ASSERT_FL_OK(api, api->Manager_GetCatalogByType(manager, FOUNDRY_LOCAL_CATALOG_LOCAL, &catalog));
+  flModelInfo* info = nullptr;
+  ASSERT_FL_OK(api, model_api->CreateModelInfo(&info));
+  std::unique_ptr<flModelInfo, std::function<void(flModelInfo*)>> info_guard(
+      info, [model_api](flModelInfo* value) { model_api->ReleaseModelInfo(value); });
+  ASSERT_FL_OK(api, model_api->Info_SetStringProperty(info, FOUNDRY_LOCAL_MODEL_PROP_TASK_STR, "chat-completion"));
+
+  const auto model_path_utf8 = fl::PathToUtf8(model_path);
+  flModel* model = nullptr;
+  ASSERT_FL_OK(api, api->GetCatalogApi()->RegisterModel(catalog, model_path_utf8.c_str(), "unicode-c-api:1", info,
+                                                        &model));
+  const char* registered_path = nullptr;
+  ASSERT_FL_OK(api, model_api->GetPath(model, &registered_path));
+  ASSERT_NE(registered_path, nullptr);
+  EXPECT_EQ(registered_path, fl::PathToUtf8(std::filesystem::canonical(model_path)));
+  ASSERT_FL_OK(api, model_api->Load(model));
+  int loaded = 0;
+  ASSERT_FL_OK(api, model_api->IsLoaded(model, &loaded));
+  EXPECT_EQ(loaded, 1);
+  ASSERT_FL_OK(api, model_api->Unload(model));
+  manager_guard.reset();
+  EXPECT_TRUE(std::filesystem::is_directory(unicode_root / "app-data" / "logs"));
 }
 
 TEST(CApiTest, LocalCatalogRegistersListsAndUnregistersWithoutOwningAssets) {

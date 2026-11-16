@@ -11,6 +11,7 @@
 #include "items/text_item.h"
 #include "util/path_safety.h"
 #include "util/scope_guard.h"
+#include "util/utf8_path.h"
 
 #include <filesystem>
 #include <exception>
@@ -461,7 +462,7 @@ class HostedCatalog final : public CatalogBackend {
     }
 
     const auto context = state_.Connect(true);
-    const auto absolute = path.empty() ? path : std::filesystem::absolute(path).string();
+    const auto absolute = path.empty() ? path : PathToUtf8(std::filesystem::absolute(PathFromUtf8(path)));
     const auto result = context->Call(
         Operation::RegisterModel,
         {{"catalog", CatalogName(type_)}, {"path", absolute}, {"id", id}, {"metadata", EncodeModelInfo(metadata)}});

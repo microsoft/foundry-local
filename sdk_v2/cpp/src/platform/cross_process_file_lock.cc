@@ -7,6 +7,7 @@
 // src/platform/{windows,posix}/cross_process_file_lock.cc.
 #include "platform/cross_process_file_lock.h"
 #include "exception.h"
+#include "util/utf8_path.h"
 
 #include <foundry_local/foundry_local_c.h>
 
@@ -50,7 +51,7 @@ std::unique_ptr<CrossProcessFileLock> CrossProcessFileLock::WaitForDirectoryLock
         *exit_reason = WaitExitReason::kTimedOut;
       }
       FL_THROW_TIMEOUT(FOUNDRY_LOCAL_ERROR_INTERNAL,
-                       "timed out waiting for cross-process download lock on '" + directory.string() + "'");
+                       "timed out waiting for cross-process download lock on '" + PathToUtf8(directory) + "'");
     }
     std::this_thread::sleep_for(poll_interval);
   }
