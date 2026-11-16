@@ -67,7 +67,7 @@ class HostServerTest : public testing::Test {
     model_ = manager_->GetCatalog(CatalogType::kLocal)
                  .RegisterModel((std::filesystem::path(FOUNDRY_LOCAL_TEST_DATA_DIR) / "tiny-paged-attention").string(),
                                 "host-model:1", info);
-    lifetime_ = std::make_shared<HostLifetime>(Now() + 30s);
+    lifetime_ = std::make_shared<HostLifetime>(Now() + 30s, [this] { return Now(); });
     Manager::Instance().SetSharedHostLifetime(lifetime_);
     server_ = std::make_unique<HostServer>(manager_, endpoint_, "test-profile", "native-test-incarnation",
                                            CurrentProcessIdentity(), lifetime_, [this] { return Now(); });
