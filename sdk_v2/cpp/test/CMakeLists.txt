@@ -16,6 +16,7 @@ if(NOT CMAKE_CROSSCOMPILING AND NOT ANDROID AND NOT IOS)
     set_target_properties(cpp-api-v2-compatibility PROPERTIES CXX_STANDARD 17)
     add_test(NAME cpp-api-v2-compatibility COMMAND cpp-api-v2-compatibility)
     add_test(NAME cpp-api-v3-compatibility COMMAND cpp-api-v2-compatibility 3)
+    # API 4 has catalog options, but must reject the API 5 transport setter before reading its table tail.
     add_test(NAME cpp-api-v4-compatibility COMMAND cpp-api-v2-compatibility 4)
     add_test(NAME cpp-api-unsupported-compatibility COMMAND cpp-api-v2-compatibility 0)
 endif()
@@ -90,6 +91,7 @@ endif()
 add_executable(foundry_local_tests
     test_main.cc
     internal_api/api_backend_test.cc
+    internal_api/model_http_transport_test.cc
     internal_api/request_admission_test.cc
     internal_api/audio/audio_session_test.cc
     internal_api/audio/audio_transcription_contract_test.cc

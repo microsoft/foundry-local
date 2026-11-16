@@ -40,17 +40,19 @@ TEST(CApiTest, GetApiReturnsNullForFutureVersion) {
   EXPECT_EQ(api, nullptr);
 }
 
-TEST(CApiTest, SupportedVersionsReturnSameExpandedApiTables) {
+TEST(CApiTest, VersionsThroughFourShareTablesAndFiveAddsOnlyTransportConfiguration) {
   const flApi* v0 = FoundryLocalGetApi(0);
   const flApi* v1 = FoundryLocalGetApi(1);
   const flApi* v2 = FoundryLocalGetApi(2);
   const flApi* v3 = FoundryLocalGetApi(3);
   const flApi* v4 = FoundryLocalGetApi(4);
+  const flApi* v5 = FoundryLocalGetApi(5);
   ASSERT_NE(v0, nullptr);
   ASSERT_NE(v1, nullptr);
   ASSERT_NE(v2, nullptr);
   ASSERT_NE(v3, nullptr);
   ASSERT_NE(v4, nullptr);
+  ASSERT_NE(v5, nullptr);
 
   EXPECT_EQ(v0, v2);
   EXPECT_EQ(v1, v2);
@@ -62,6 +64,12 @@ TEST(CApiTest, SupportedVersionsReturnSameExpandedApiTables) {
   EXPECT_NE(v1->GetModelApi()->CreateModelInfo, nullptr);
   EXPECT_NE(v3->GetConfigurationApi()->SetUseSharedHost, nullptr);
   EXPECT_NE(v4->Manager_GetCatalogWithOptions, nullptr);
+  EXPECT_NE(v4, v5);
+  EXPECT_EQ(v4->Manager_GetCatalogWithOptions, v5->Manager_GetCatalogWithOptions);
+  EXPECT_EQ(v4->GetCatalogApi(), v5->GetCatalogApi());
+  EXPECT_EQ(v4->GetModelApi(), v5->GetModelApi());
+  EXPECT_EQ(v4->GetConfigurationApi()->SetModelHttpTransport, nullptr);
+  EXPECT_NE(v5->GetConfigurationApi()->SetModelHttpTransport, nullptr);
 }
 
 TEST(CApiTest, VersionReturnsNonNull) {
@@ -393,16 +401,16 @@ TEST(CApiTest, GetCatalogFromManager) {
   ASSERT_NE(options, nullptr);
   api->AddKeyValuePair(options, "name", "Mock-Registry");
   ASSERT_FL_OK(api, api->Manager_GetCatalogWithOptions(
-      mgr, FOUNDRY_LOCAL_CATALOG_AZURE_REGISTRY, options, &configured));
+                        mgr, FOUNDRY_LOCAL_CATALOG_AZURE_REGISTRY, options, &configured));
   flCatalog* repeated = nullptr;
   api->AddKeyValuePair(options, "name", "mock-registry");
   api->AddKeyValuePair(options, "credential", "azure_cli");
   ASSERT_FL_OK(api, api->Manager_GetCatalogWithOptions(
-      mgr, FOUNDRY_LOCAL_CATALOG_AZURE_REGISTRY, options, &repeated));
+                        mgr, FOUNDRY_LOCAL_CATALOG_AZURE_REGISTRY, options, &repeated));
   EXPECT_EQ(configured, repeated);
   api->AddKeyValuePair(options, "credential", "workload_identity");
   ASSERT_FL_OK(api, api->Manager_GetCatalogWithOptions(
-      mgr, FOUNDRY_LOCAL_CATALOG_AZURE_REGISTRY, options, &repeated));
+                        mgr, FOUNDRY_LOCAL_CATALOG_AZURE_REGISTRY, options, &repeated));
   EXPECT_NE(configured, repeated);
   api->KeyValuePairs_Release(options);
 

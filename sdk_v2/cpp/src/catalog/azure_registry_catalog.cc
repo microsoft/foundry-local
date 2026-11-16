@@ -108,6 +108,12 @@ AzureRegistryCatalog::AzureRegistryCatalog(std::string registry, const Configura
       logger_(logger),
       load_manager_(load_manager),
       client_(std::move(client)) {
+  // Registry credentials have their own network stack; never bypass an application's acquisition policy.
+  if (config.model_http_transport) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED,
+             "Azure Registry catalogs do not yet support custom model HTTP transports");
+  }
+
   int download_concurrency = 64;
   const auto it = config.additional_options.find("NumModelDownloadThreads");
   if (it != config.additional_options.end()) {

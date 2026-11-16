@@ -41,6 +41,11 @@ and unloads it. Review the model license before running; adjust the registry/mod
 Models with task `coding` use `ChatSession`. See [coding models](../INFERENCING.md#coding-models) for
 capabilities, registration, and compatibility considerations.
 
+For custom model acquisition clients, see [Custom model HTTP transports](docs/model-http-transport.md).
+Registration requires native API v5. Azure Registry catalogs currently reject custom transports explicitly;
+they never silently bypass the application's acquisition transport.
+The guide describes the native callback contract and proposed adapters for Rust, JavaScript, C#, and Python.
+
 ## Install From NuGet
 
 **You do not need to build Foundry Local from source.** Restore the published

@@ -30,7 +30,8 @@ class AzureModelCatalog : public RemoteModelCatalog {
                     const IEpDetector& ep_detector,
                     ILogger& logger,
                     bool cache_only,
-                    ITelemetry& telemetry);
+                    ITelemetry& telemetry,
+                    std::shared_ptr<http::ModelHttpTransport> model_http_transport = nullptr);
   ~AzureModelCatalog() override;
 
  protected:
@@ -68,6 +69,7 @@ class AzureModelCatalog : public RemoteModelCatalog {
   ILogger& logger_;
   bool cache_only_;
   ITelemetry& telemetry_;
+  std::shared_ptr<http::ModelHttpTransport> model_http_transport_;
 };
 
 }  // namespace fl

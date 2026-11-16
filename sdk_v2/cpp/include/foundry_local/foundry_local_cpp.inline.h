@@ -67,6 +67,10 @@ inline void Check(flStatus* status) {
   }
 }
 
+inline flStatus* CreateStatus(flErrorCode code, const char* message) {
+  return detail::api()->Status_Create(code, message);
+}
+
 inline const char* Version() noexcept {
   return FoundryLocalGetVersionString();
 }
@@ -190,6 +194,16 @@ inline Configuration& Configuration::SetUseSharedHost(bool enabled) {
   }
 
   Check(detail::config_api()->SetUseSharedHost(handle_.get_mutable(), enabled));
+  return *this;
+}
+
+inline Configuration& Configuration::SetModelHttpTransport(const flHttpTransport* transport) {
+  if (detail::api_version() < 5) {
+    throw Error("custom model HTTP transport requires an API v5 Foundry Local runtime",
+                FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED);
+  }
+
+  Check(detail::config_api()->SetModelHttpTransport(handle_.get_mutable(), transport));
   return *this;
 }
 
