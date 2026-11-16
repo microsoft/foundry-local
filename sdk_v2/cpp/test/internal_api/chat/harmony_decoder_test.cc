@@ -118,6 +118,26 @@ TEST(HarmonyDecoderTest, UsesControlIdsWithEmptyDecodedTextAndAcceptsSplitJsonHe
   EXPECT_FALSE(call.id.empty());
 }
 
+TEST(HarmonyDecoderTest, ChannelFirstToolHeaderAcceptsSampledHandoffMetadata) {
+  auto prompt = MakePrompt();
+  HarmonyDecoder decoder(kProtocol, ToolCallPlan::Create(kTools), prompt);
+  EXPECT_FALSE(decoder.Push(kProtocol.channel, {}).malformed);
+  EXPECT_FALSE(decoder.Push(100, "commentary to=func").malformed);
+  EXPECT_FALSE(decoder.Push(101, "tions.lookup").malformed);
+  EXPECT_FALSE(decoder.Push(kProtocol.format, {}).malformed);
+  EXPECT_FALSE(decoder.Push(102, "json").malformed);
+  EXPECT_FALSE(decoder.Push(kProtocol.message, {}).malformed);
+  constexpr std::string_view arguments = R"({"city":"Paris"})";
+  const auto pending = decoder.Push(103, std::string(arguments));
+  EXPECT_FALSE(pending.malformed);
+  EXPECT_TRUE(pending.events.empty());
+  EXPECT_TRUE(decoder.HasRecoveryCheckpoint());
+  const auto output = decoder.Finish(kProtocol.handoff, true);
+  const auto& call = OnlyCall(output);
+  EXPECT_EQ(call.name, "lookup");
+  EXPECT_EQ(call.arguments, arguments);
+}
+
 TEST(HarmonyDecoderTest, LiteralControlSpellingsCannotManufactureHeaderMetadata) {
   auto prompt = MakePrompt();
   HarmonyDecoder decoder(kProtocol, ToolCallPlan::Create(kTools), prompt);
@@ -209,7 +229,7 @@ TEST(HarmonyDecoderTest, NativeRawBodyUsesInputEnvelopeWithoutLosingSourceBytes)
 
 TEST(HarmonyDecoderTest, PromptProjectionPreservesNativeJsonRawAndResultProvenance) {
   ToolCallContext context{};
-  context.harmony = kProtocol;
+  context.harmony.emplace(kProtocol);
   context.tools_json = kTools;
   context.tool_kinds = {{"lookup", ToolKind::kFunction}, {"patch", ToolKind::kCustom}};
   context.custom_lark_grammars = {{"patch", "start: /[\\s\\S]+/"}};
@@ -247,6 +267,21 @@ TEST(HarmonyDecoderTest, PromptProjectionPreservesNativeJsonRawAndResultProvenan
   const auto projected_tools = nlohmann::json::parse(projection.tools_json);
   EXPECT_FALSE(projected_tools[0]["function"].contains("native_freeform"));
   EXPECT_TRUE(projected_tools[1]["function"]["native_freeform"].get<bool>());
+}
+
+TEST(HarmonyDecoderTest, PromptProjectionRejectsParallelHistoryBeforeTemplateRendering) {
+  ToolCallContext context{};
+  context.harmony.emplace(kProtocol);
+  TranscriptMessage assistant(FOUNDRY_LOCAL_ROLE_ASSISTANT, "");
+  for (const auto* id : {"call_first", "call_second"}) {
+    assistant.AppendToolCall(
+        MakeGeneratedToolCall(id, "lookup", R"({"path":"file.txt"})",
+                              ToolKind::kFunction, GeneratedCallEncoding::kNativeJson)
+            .call);
+  }
+
+  EXPECT_THROW(BuildHarmonyPromptProjection({assistant}, context, [](std::string value) { return value; }),
+               Exception);
 }
 
 TEST(HarmonyDecoderTest, StoredInputAndOutputReplayRetainHistoricalCustomBodyEncoding) {
@@ -287,7 +322,7 @@ TEST(HarmonyDecoderTest, StoredInputAndOutputReplayRetainHistoricalCustomBodyEnc
         EXPECT_EQ(call_count, 1u);
 
         ToolCallContext context{};
-        context.harmony = kProtocol;
+        context.harmony.emplace(kProtocol);
         context.tools_json = kTools;
         context.tool_kinds = {{"patch", ToolKind::kCustom}};
         if (current_raw) {
@@ -319,7 +354,7 @@ TEST(HarmonyDecoderTest, StoredInputAndOutputReplayRetainHistoricalCustomBodyEnc
 TEST(HarmonyDecoderTest, UnannotatedCallerHistoryStillUsesTheCurrentCustomBodyDeclaration) {
   for (const bool current_raw : {false, true}) {
     ToolCallContext context{};
-    context.harmony = kProtocol;
+    context.harmony.emplace(kProtocol);
     context.tools_json = kTools;
     context.tool_kinds = {{"patch", ToolKind::kCustom}};
     if (current_raw) {
@@ -382,6 +417,9 @@ class HarmonyOutputGenerator final : public ChatGenerator {
 class HarmonySessionTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {
+#if !FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN
+    return;
+#endif
     directory_ = test::MakeUniqueTempPath("harmony_session_");
     std::filesystem::create_directory(directory_);
     const auto source = test::GetTestDataPath("tiny-paged-attention");
@@ -398,7 +436,7 @@ class HarmonySessionTest : public ::testing::Test {
       if (!output) throw std::runtime_error("Cannot write Harmony test fixture");
     };
     auto config = read(directory_ / "genai_config.json");
-    config["model"]["type"] = "gptoss";
+    config["model"]["type"] = "decoder";
     config["model"]["eos_token_id"] = {114, 115};
     write(directory_ / "genai_config.json", config);
     auto tokenizer = read(directory_ / "tokenizer.json");
@@ -426,6 +464,11 @@ class HarmonySessionTest : public ::testing::Test {
     ASSERT_EQ(loaded.status, ModelLoadManager::LoadStatus::kSuccess);
     model_ = loaded.model;
     ASSERT_TRUE(model_->GetHarmonyProtocol());
+  }
+  void SetUp() override {
+#if !FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN
+    GTEST_SKIP() << "Native Harmony requires GenAI terminal-token metadata";
+#endif
   }
   static void TearDownTestSuite() {
     if (model_) {
@@ -650,6 +693,69 @@ TEST_F(HarmonySessionTest, ResponsesHandlerStoresCallerEncodingForColdReplayAfte
     }
   }
 }
+
+TEST_F(HarmonySessionTest, ResponsesHandlerStoresOnlyPerHopToolCallEncodings) {
+  HttpHarness http(telemetry_);
+  const auto protocol = *model_->GetHarmonyProtocol();
+  auto generation = std::make_shared<int>(0);
+  TextChatGeneratorFactory factory = [protocol, generation](const auto&, const auto&, auto&, const auto&, bool) {
+    if ((*generation)++ == 0) {
+      std::vector<Fragment> call{
+          {3, " to=functions.lookup"},
+          {protocol.channel, ""},
+          {3, "commentary json"},
+          {protocol.message, ""},
+          {3, R"({"city":"Paris"})"},
+          {protocol.handoff, ""},
+      };
+      return std::make_unique<HarmonyOutputGenerator>(std::move(call), protocol, false);
+    }
+    return std::make_unique<HarmonyOutputGenerator>(FinalAnswer(protocol), protocol, false);
+  };
+  http.Seed(std::move(factory));
+
+  const auto lookup_tool = nlohmann::json{
+      {"type", "function"},
+      {"name", "lookup"},
+      {"parameters", {{"type", "object"}, {"properties", {{"city", {{"type", "string"}}}}}, {"required", {"city"}}}},
+  };
+  const auto first = http.Post({{"model", "harmony-session:1"},
+                                {"previous_response_id", "seed"},
+                                {"input", "look up Paris"},
+                                {"store", true},
+                                {"tools", nlohmann::json::array({lookup_tool})}});
+  ASSERT_EQ(first.at("output").size(), 1u);
+  ASSERT_EQ(first.at("output")[0].at("type"), "function_call");
+  const auto generated_call_id = first.at("output")[0].at("call_id").get<std::string>();
+
+  const std::string patch_body = "*** Begin Patch\n*** End Patch";
+  const auto patch_tool = nlohmann::json{
+      {"type", "custom"},
+      {"name", "apply_patch"},
+      {"format", {{"type", "grammar"}, {"syntax", "lark"}, {"definition", tools::kStockGhcpApplyPatchLarkGrammar}}},
+  };
+  const auto second = http.Post(
+      {{"model", "harmony-session:1"},
+       {"previous_response_id", first.at("id")},
+       {"input",
+        nlohmann::json::array(
+            {{{"type", "function_call_output"}, {"call_id", generated_call_id}, {"output", "Paris"}},
+             {{"type", "custom_tool_call"}, {"call_id", "caller_patch"}, {"name", "apply_patch"}, {"input", patch_body}},
+             {{"type", "custom_tool_call_output"}, {"call_id", "caller_patch"}, {"output", "applied"}},
+             {{"role", "user"}, {"content", "continue"}}})},
+       {"store", true},
+       {"tools", nlohmann::json::array({patch_tool})}});
+
+  const auto chain = http.store.BuildChainContext(second.at("id").get<std::string>());
+  ASSERT_TRUE(chain);
+  ASSERT_EQ(chain->size(), 3u);
+  EXPECT_TRUE((*chain)[0].call_encodings.empty());
+  ASSERT_EQ((*chain)[1].call_encodings.size(), 1u);
+  EXPECT_EQ((*chain)[1].call_encodings.at(generated_call_id), GeneratedCallEncoding::kNativeJson);
+  ASSERT_EQ((*chain)[2].call_encodings.size(), 1u);
+  EXPECT_EQ((*chain)[2].call_encodings.at("caller_patch"), GeneratedCallEncoding::kNativeRaw);
+  EXPECT_EQ((*chain)[2].call_encodings.count(generated_call_id), 0u);
+}
 #endif
 
 TEST(HarmonyGrammarTest, ChoicesKeepAuthoritativeHeadersBoundariesAndAllowedRecipients) {
@@ -658,7 +764,7 @@ TEST(HarmonyGrammarTest, ChoicesKeepAuthoritativeHeadersBoundariesAndAllowedReci
       SCOPED_TRACE(reasoning);
       SCOPED_TRACE(choice);
       ToolCallContext context{};
-      context.harmony = kProtocol;
+      context.harmony.emplace(kProtocol);
       context.supports_reasoning = reasoning;
       context.text_output = choice == "auto" || choice == "none";
       context.tool_output = choice != "none";
@@ -692,7 +798,7 @@ TEST(HarmonyGrammarTest, ChoicesKeepAuthoritativeHeadersBoundariesAndAllowedReci
 
 TEST(HarmonyGrammarTest, NativePatchBodiesUseTheirGrammarAndUnsupportedFormatsFailExplicitly) {
   ToolCallContext context{};
-  context.harmony = kProtocol;
+  context.harmony.emplace(kProtocol);
   context.tool_output = true;
   context.text_output = false;
   EXPECT_THROW(BuildLarkGrammar(context), fl::Exception);
@@ -710,7 +816,7 @@ TEST(HarmonyGrammarTest, NativePatchBodiesUseTheirGrammarAndUnsupportedFormatsFa
 TEST(HarmonyDecoderTest, PromptProjectionRejectsNonLeadingInstructionRoles) {
   for (const auto* tools : {"", kTools}) {
     ToolCallContext context{};
-    context.harmony = kProtocol;
+    context.harmony.emplace(kProtocol);
     context.tools_json = tools;
     for (const auto role : {FOUNDRY_LOCAL_ROLE_SYSTEM, FOUNDRY_LOCAL_ROLE_DEVELOPER}) {
       const auto protect = [](std::string value) { return value; };
@@ -733,7 +839,7 @@ TEST(HarmonyDecoderTest, PromptProjectionRejectsHeaderSeparatorsInToolAndHistory
     const std::string name = "lookup" + std::string(1, separator) + "city";
     for (const bool history : {false, true}) {
       ToolCallContext context{};
-      context.harmony = kProtocol;
+      context.harmony.emplace(kProtocol);
       context.tools_json = history ? kTools : nlohmann::json::array({{{"type", "function"}, {"function", {{"name", name}, {"parameters", {{"type", "object"}}}}}}}).dump();
       std::vector<TranscriptMessage> messages{{FOUNDRY_LOCAL_ROLE_USER, "Hello"}};
       if (history) {

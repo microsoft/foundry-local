@@ -22,6 +22,7 @@
 #include <chrono>
 #include <fmt/format.h>
 #include <thread>
+#include <unordered_set>
 
 namespace fl {
 
@@ -64,11 +65,35 @@ struct PublishRequest {
 
 /// Publish a completed response: store its metadata and cache its session as one indivisible step.
 void PublishResponse(PublishRequest request) {
+  std::unordered_set<std::string> current_call_ids;
+  const auto collect_call_ids = [&](const nlohmann::json& items) {
+    if (!items.is_array()) return;
+
+    for (const auto& item : items) {
+      if (!item.is_object()) continue;
+      const auto type = item.find("type");
+      const auto call_id = item.find("call_id");
+      if (type == item.end() || call_id == item.end() || !type->is_string() || !call_id->is_string()) continue;
+
+      const auto& type_text = type->get_ref<const std::string&>();
+      if (type_text != "function_call" && type_text != "custom_tool_call") continue;
+
+      const auto& id = call_id->get_ref<const std::string&>();
+      if (!id.empty()) current_call_ids.emplace(id);
+    }
+  };
+  collect_call_ids(request.input_items);
+  if (const auto output = request.response.find("output"); output != request.response.end()) {
+    collect_call_ids(*output);
+  }
+
   ToolCallEncodings call_encodings;
-  for (const auto& message : request.session->Transcript().Messages()) {
-    for (const auto* call : message.ToolCalls()) {
-      if (call->has_recorded_encoding) {
-        call_encodings.emplace(call->call_id, call->generated_encoding);
+  if (!current_call_ids.empty()) {
+    for (const auto& message : request.session->Transcript().Messages()) {
+      for (const auto* call : message.ToolCalls()) {
+        if (call->has_recorded_encoding && current_call_ids.contains(call->call_id)) {
+          call_encodings.emplace(call->call_id, call->generated_encoding);
+        }
       }
     }
   }
