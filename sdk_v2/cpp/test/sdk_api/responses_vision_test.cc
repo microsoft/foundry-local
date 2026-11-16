@@ -16,6 +16,7 @@
 // that CI on machines without vision-model storage stays green.
 
 #include "model_fixture.h"
+#include "malformed-image-test-data.h"
 #include "web_service_fixture.h"
 
 #include <regex>
@@ -154,6 +155,108 @@ TEST_F(ResponsesVisionIntegrationTest, DataUrlImageProducesOutput) {
   ASSERT_TRUE(response.contains("usage"));
   EXPECT_GT(response["usage"]["input_tokens"].get<int>(), 0);
   EXPECT_GT(response["usage"]["output_tokens"].get<int>(), 0);
+}
+
+TEST_F(ResponsesVisionIntegrationTest, MalformedImagesLeaveServiceUsable) {
+  auto client = MakeClient(180);
+  for (const bool responses : {false, true}) {
+    for (const bool streaming : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "responses=" << responses << " streaming=" << streaming);
+      const auto endpoint = VisionEndpoint(responses ? "/v1/responses" : "/v1/chat/completions");
+      auto make_body = [&](const std::string& url) {
+        json body = {{"model", vision_model_id()}, {"temperature", 0}, {"stream", streaming}};
+        if (responses) {
+          body["input"] = json::array(
+              {{{"role", "user"},
+                {"content", json::array({{{"type", "input_text"}, {"text", "Describe this image."}},
+                                         {{"type", "input_image"}, {"image_url", url}}})}}});
+          body["max_output_tokens"] = 32;
+          body["store"] = false;
+        } else {
+          body["messages"] = json::array(
+              {{{"role", "user"},
+                {"content", json::array({{{"type", "text"}, {"text", "Describe this image."}},
+                                         {{"type", "image_url"}, {"image_url", {{"url", url}}}}})}}});
+          body["max_completion_tokens"] = 32;
+          body["stream_options"] = {{"include_usage", true}};
+        }
+        return body;
+      };
+
+      for (const auto& image : fl::test::MalformedImages()) {
+        SCOPED_TRACE(image.name);
+        const auto body = make_body(std::string("data:image/") + image.format + ";base64," + image.base64);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+          SCOPED_TRACE(attempt);
+          const auto result = client.Post(endpoint, body.dump(), "application/json");
+          ASSERT_TRUE(result) << httplib::to_string(result.error());
+          std::string error;
+          if (result->status == 200) {
+            ASSERT_TRUE(streaming) << result->body;
+            std::istringstream events(result->body);
+            std::string line;
+            while (std::getline(events, line)) {
+              if (line.rfind("data: ", 0) != 0 || line.find("[DONE]") != std::string::npos) {
+                continue;
+              }
+
+              const auto event = json::parse(line.substr(6));
+              if (responses && event.value("type", "") == "response.failed") {
+                error = event["response"]["error"]["message"].get<std::string>();
+              } else if (!responses && event.contains("error")) {
+                error = event["error"]["message"].get<std::string>();
+              }
+              EXPECT_NE(event.value("type", ""), "response.completed");
+            }
+          } else {
+            EXPECT_TRUE(result->status == 400 || result->status == 500) << result->body;
+            const auto failure = json::parse(result->body);
+            error = failure["error"]["message"].get<std::string>();
+          }
+
+          const auto normalized = fl::test::ToLower(error);
+          EXPECT_TRUE(normalized.find("image") != std::string::npos || normalized.find("jpeg") != std::string::npos ||
+                      normalized.find("png") != std::string::npos)
+              << result->body;
+        }
+      }
+
+      const auto valid = make_body(std::string("data:image/png;base64,") + kRedPngBase64);
+      const auto recovered = client.Post(endpoint, valid.dump(), "application/json");
+      ASSERT_TRUE(recovered) << httplib::to_string(recovered.error());
+      ASSERT_EQ(recovered->status, 200) << recovered->body;
+      if (!streaming) {
+        const auto response = json::parse(recovered->body);
+        const auto text = responses ? response["output_text"].get<std::string>()
+                                    : response["choices"][0]["message"]["content"].get<std::string>();
+        EXPECT_FALSE(text.empty()) << recovered->body;
+      } else if (!responses) {
+        EXPECT_FALSE(ReadChatStream(recovered->body).empty());
+      } else {
+        std::istringstream events(recovered->body);
+        std::string line;
+        std::string text;
+        bool completed = false;
+        while (std::getline(events, line)) {
+          if (line.rfind("data: ", 0) != 0) {
+            continue;
+          }
+
+          const auto event = json::parse(line.substr(6));
+          const auto type = event.value("type", "");
+          EXPECT_NE(type, "response.failed") << line;
+          if (type == "response.output_text.delta") {
+            text += event["delta"].get<std::string>();
+          } else if (type == "response.completed") {
+            completed = true;
+          }
+        }
+
+        EXPECT_TRUE(completed) << recovered->body;
+        EXPECT_FALSE(text.empty()) << recovered->body;
+      }
+    }
+  }
 }
 
 TEST_F(ResponsesVisionIntegrationTest, ChatCompletionsUsesImageColorIncludingStreaming) {
