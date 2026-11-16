@@ -6,6 +6,7 @@
 #include "catalog/catalog_cache.h"
 #include "logger.h"
 #include "model_info.h"
+#include "util/utf8_path.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -115,6 +116,22 @@ TEST_F(CatalogCacheTest, SaveAndLoadRoundTrip) {
     EXPECT_EQ((*loaded)[1].model_id, "llama-3:1");
     EXPECT_EQ((*loaded)[1].version, 1);
   }
+}
+
+TEST_F(CatalogCacheTest, UnicodeCachePathSurvivesSaveAndReload) {
+  const auto directory = fs::path(test_dir_) / u8"caf\u00e9-\u6f22\U0001f600";
+  fs::create_directories(directory);
+  {
+    CatalogCache cache(PathToUtf8(directory), logger_);
+    cache.Save({MakeTestModel("unicode-model:1", 1)});
+  }
+
+  CatalogCache restored(PathToUtf8(directory), logger_);
+  restored.Load();
+  const auto models = restored.GetCachedModels();
+  ASSERT_TRUE(models.has_value());
+  ASSERT_EQ(models->size(), 1u);
+  EXPECT_EQ(models->front().model_id, "unicode-model:1");
 }
 
 TEST_F(CatalogCacheTest, DetectedRegionRoundTrip) {

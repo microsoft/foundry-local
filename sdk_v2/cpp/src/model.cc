@@ -11,6 +11,7 @@
 #include "util/path_safety.h"
 #include "util/scope_guard.h"
 #include "util/string_utils.h"
+#include "util/utf8_path.h"
 #include "utils.h"
 
 #include <foundry_local/foundry_local_c.h>
@@ -602,9 +603,10 @@ bool Model::IsCached() const {
 
   if (external_registration_) {
     std::error_code ec;
-    return std::filesystem::is_directory(local_path_, ec) &&
-           (std::filesystem::is_regular_file(std::filesystem::path(local_path_) / "genai_config.json", ec) ||
-            std::filesystem::is_regular_file(std::filesystem::path(local_path_) / "component_manifest.json", ec));
+    const auto path = PathFromUtf8(local_path_);
+    return std::filesystem::is_directory(path, ec) &&
+           (std::filesystem::is_regular_file(path / "genai_config.json", ec) ||
+            std::filesystem::is_regular_file(path / "component_manifest.json", ec));
   }
 
   return active_ && cached_;

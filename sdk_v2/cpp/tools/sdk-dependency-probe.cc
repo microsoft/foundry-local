@@ -3,11 +3,15 @@
 
 #include <foundry_local/foundry_local_c.h>
 
+#include "../src/util/utf8_path.h"
+
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -30,13 +34,11 @@ void Check(const flApi& api, flStatus* status) {
 }
 }  // namespace
 
-int main(int argc, char* argv[]) {
+int Run(const std::filesystem::path& library_arg, const std::filesystem::path& home_arg,
+        std::optional<std::string> model_id) {
   try {
-    if (argc != 3 && argc != 4) {
-      throw std::runtime_error("Expected: sdk-dependency-probe <library> <isolated-home> [model-id]");
-    }
-    const auto library = std::filesystem::absolute(argv[1]);
-    const auto home = std::filesystem::absolute(argv[2]);
+    const auto library = std::filesystem::absolute(library_arg);
+    const auto home = std::filesystem::absolute(home_arg);
     std::filesystem::create_directories(home);
     const auto load_start = Clock::now();
 #ifdef _WIN32
@@ -56,9 +58,9 @@ int main(int argc, char* argv[]) {
     const auto* config_api = api->GetConfigurationApi();
     flConfiguration* config = nullptr;
     Check(*api, config_api->Create("dependency-benchmark", &config));
-    Check(*api, config_api->SetAppDataDir(config, home.string().c_str()));
-    Check(*api, config_api->SetModelCacheDir(config, (home / "models").string().c_str()));
-    Check(*api, config_api->SetLogsDir(config, (home / "logs").string().c_str()));
+    Check(*api, config_api->SetAppDataDir(config, fl::PathToUtf8(home).c_str()));
+    Check(*api, config_api->SetModelCacheDir(config, fl::PathToUtf8(home / "models").c_str()));
+    Check(*api, config_api->SetLogsDir(config, fl::PathToUtf8(home / "logs").c_str()));
     Check(*api, config_api->SetDefaultLogLevel(config, FOUNDRY_LOCAL_LOG_ERROR));
     const auto create_start = Clock::now();
     flManager* manager = nullptr;
@@ -68,11 +70,11 @@ int main(int argc, char* argv[]) {
 
     double download_ms = 0;
     uintmax_t download_bytes = 0;
-    if (argc == 4) {
+    if (model_id) {
       flCatalog* catalog = nullptr;
       flModel* model = nullptr;
       Check(*api, api->Manager_GetCatalog(manager, &catalog));
-      Check(*api, api->GetCatalogApi()->GetModelVariant(catalog, argv[3], &model));
+      Check(*api, api->GetCatalogApi()->GetModelVariant(catalog, model_id->c_str(), &model));
       int cached = 0;
       Check(*api, api->GetModelApi()->IsCached(model, &cached));
       if (cached) throw std::runtime_error("Download benchmark must not use an already-cached model");
@@ -83,7 +85,7 @@ int main(int argc, char* argv[]) {
       if (!cached) throw std::runtime_error("Download did not produce a complete model cache");
       const char* path = nullptr;
       Check(*api, api->GetModelApi()->GetPath(model, &path));
-      for (const auto& entry : std::filesystem::recursive_directory_iterator(path)) {
+      for (const auto& entry : std::filesystem::recursive_directory_iterator(fl::PathFromUtf8(path))) {
         if (entry.is_regular_file()) download_bytes += entry.file_size();
       }
     }
@@ -101,3 +103,24 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t* argv[]) {
+  if (argc != 3 && argc != 4) {
+    std::fprintf(stderr, "Expected: sdk-dependency-probe <library> <isolated-home> [model-id]\n");
+    return 1;
+  }
+  auto model_id = argc == 4 ? std::optional<std::string>(fl::PathToUtf8(std::filesystem::path(argv[3])))
+                            : std::nullopt;
+  return Run(std::filesystem::path(argv[1]), std::filesystem::path(argv[2]), std::move(model_id));
+}
+#else
+int main(int argc, char* argv[]) {
+  if (argc != 3 && argc != 4) {
+    std::fprintf(stderr, "Expected: sdk-dependency-probe <library> <isolated-home> [model-id]\n");
+    return 1;
+  }
+  auto model_id = argc == 4 ? std::optional<std::string>(argv[3]) : std::nullopt;
+  return Run(std::filesystem::path(argv[1]), std::filesystem::path(argv[2]), std::move(model_id));
+}
+#endif

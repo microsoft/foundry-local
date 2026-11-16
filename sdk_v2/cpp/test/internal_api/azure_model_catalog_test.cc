@@ -12,6 +12,7 @@
 #include "model.h"
 #include "model_info.h"
 #include "util/scope_guard.h"
+#include "util/utf8_path.h"
 #include "utils.h"
 #include "utils/temp_path.h"
 
@@ -280,7 +281,7 @@ class AzureModelCatalogTest : public ::testing::Test {
   }
 
   fs::path AddLocalModel(const std::string& model_id, const std::string& directory_name) {
-    auto model_directory = cache_directory_.path() / "Microsoft" / directory_name;
+    auto model_directory = cache_directory_.path() / "Microsoft" / PathFromUtf8(directory_name);
     fs::create_directories(model_directory);
 
     {
@@ -1266,7 +1267,7 @@ TEST_F(AzureModelCatalogTest, MissingProviderUsesCachedConfigBeforeModelIdFallba
   auto configured = MakeModelInfo("configured:1", "configured", 1, "configured", "Azure");
   WriteSnapshot({cpu, gpu, configured});
   const auto gpu_path = AddLocalModel(gpu.model_id, "gpu");
-  const auto configured_path = AddLocalModel(configured.model_id, "configured");
+  const auto configured_path = AddLocalModel(configured.model_id, "configured-\xE6\xA8\xA1\xE5\x9E\x8B");
   const auto write_provider = [](const fs::path& path, const std::string& provider) {
     nlohmann::json contents;
     contents["model"]["decoder"]["session_options"]["provider_options"] =

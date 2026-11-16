@@ -27,7 +27,7 @@ class BlobDownloadState {
  public:
   /// Identity of the blob (populated by caller; not serialized).
   std::string blob_name;
-  std::string local_file_path;
+  std::filesystem::path local_file_path;
 
   /// Fixed at first save; serialized for resume integrity checks.
   int64_t blob_size = 0;

@@ -1002,6 +1002,7 @@ struct flInferenceApi {
 
 /* --- Configuration API ------------------------------------------------- */
 struct flConfigurationApi {
+  /// Directory paths passed to this API are UTF-8, including on Windows.
   /// Create a configuration. app_name is required and must not be null/empty.
   FL_API_STATUS(Create, _In_ const char* app_name, _Outptr_ flConfiguration** out_config);
   FL_TYPE_RELEASE(Configuration);
@@ -1096,7 +1097,7 @@ struct flCatalogApi {
 
   // End V1
   /// Register a model in a local catalog without taking ownership of its assets.
-  /// `model_path` must identify a model directory containing genai_config.json.
+  /// `model_path` is UTF-8 and must identify a model directory containing genai_config.json.
   /// `model_id` must use the canonical `<name>:<version>` format and be unique in the local catalog.
   /// `metadata.task` is required. The metadata is copied; model identity and location come from the explicit arguments.
   /// Missing display name and modalities receive defaults, while context length comes from model.context_length, then
@@ -1129,7 +1130,7 @@ struct flModelApi {
 
   /* Model handle operations. Catalog owns Model instances. */
   FL_API_STATUS(IsCached, _In_ const flModel* model, _Out_ int* out_cached);
-  /// Returns the inference directory, which may be a revision subdirectory, not the complete cache root.
+  /// Returns the UTF-8 inference directory, which may be a revision subdirectory, not the complete cache root.
   /// Returned path string is owned by the model and valid until the owning manager is destroyed or the model's cache
   /// state changes via Download or RemoveFromCache.
   FL_API_STATUS(GetPath, _In_ const flModel* model, _Out_ const char** out_path);

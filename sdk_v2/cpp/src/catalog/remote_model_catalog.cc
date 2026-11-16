@@ -6,10 +6,10 @@
 #include "catalog/capacity_compatibility.h"
 #include "inferencing/execution_provider.h"
 #include "inferencing/generative/genai_config.h"
+#include "util/utf8_path.h"
 #include "version.h"
 
 #include <algorithm>
-#include <filesystem>
 #include <fmt/format.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -223,7 +223,7 @@ BaseModelCatalog::VariantPolicy RemoteModelCatalog::MakeVariantPolicy() const {
 }
 
 GenAIConfig RemoteModelCatalog::ReadConfiguredModel(const std::string& path) const {
-  return GenAIConfig::LoadFromFile((std::filesystem::path(path) / "genai_config.json").string());
+  return GenAIConfig::LoadFromFile(PathFromUtf8(path) / "genai_config.json");
 }
 
 BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeCompatibilityPredicate(

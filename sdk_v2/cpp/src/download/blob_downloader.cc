@@ -8,6 +8,7 @@
 #include "logger.h"
 #include "util/path_safety.h"
 #include "util/string_utils.h"
+#include "util/utf8_path.h"
 
 #include <algorithm>
 #include <atomic>
@@ -320,7 +321,7 @@ namespace {
 /// stream, so there is nothing for `FileWriter::Open` to pre-allocate — we just
 /// materialize the empty file. The chunked path's pre-allocation lives in `Open`.
 void EnsureEmptyBlobFile(const std::string& local_path) {
-  std::ofstream f(local_path, std::ios::binary);
+  std::ofstream f(PathFromUtf8(local_path), std::ios::binary);
   if (!f.is_open()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
              "failed to create empty blob file: " + local_path);
@@ -340,6 +341,7 @@ void AzureBlobDownloader::DownloadBlob(const std::string& sas_uri,
                                        BlobBytesWrittenFn bytes_written_cb,
                                        std::atomic<bool>* cancelled,
                                        BlobDownloadValidation validation) {
+  const auto native_path = PathFromUtf8(local_path);
   try {
     // Configure retry at the SDK level instead of a manual retry loop.
     // Exponential backoff: 2s initial delay, 30s cap, generous retry count.
@@ -382,7 +384,7 @@ void AzureBlobDownloader::DownloadBlob(const std::string& sas_uri,
     if (blob_size == 0) {
       EnsureEmptyBlobFile(local_path);
       ThrowIfCancelled(cancelled);
-      BlobDownloadState::DeleteState(local_path, logger_);
+      BlobDownloadState::DeleteState(native_path, logger_);
       ThrowIfCancelled(cancelled);
       return;
     }
@@ -395,11 +397,11 @@ void AzureBlobDownloader::DownloadBlob(const std::string& sas_uri,
     auto state = std::move(validation.verified_state);
     const bool already_verified = state != nullptr;
     if (!state) {
-      state = BlobDownloadState::LoadState(blob_name, local_path, blob_size,
+      state = BlobDownloadState::LoadState(blob_name, native_path, blob_size,
                                            static_cast<int32_t>(kChunkSize),
                                            num_chunks, logger_);
       if (!state) {
-        state = BlobDownloadState::LoadState(blob_name, local_path, blob_size, static_cast<int32_t>(kChunkSize),
+        state = BlobDownloadState::LoadState(blob_name, native_path, blob_size, static_cast<int32_t>(kChunkSize),
                                              num_chunks, logger_, true);
       }
     }
@@ -412,9 +414,9 @@ void AzureBlobDownloader::DownloadBlob(const std::string& sas_uri,
       // zero-filled, and the result would be a silently corrupt file. Discard the
       // stale state and start fresh.
       std::error_code data_ec;
-      auto data_size = std::filesystem::file_size(local_path, data_ec);
+      auto data_size = std::filesystem::file_size(native_path, data_ec);
       if (data_ec || data_size != static_cast<uintmax_t>(blob_size) || state->etag != chunk_ctx.etag ||
-          state->blob_name != blob_name || state->local_file_path != local_path || state->blob_size != blob_size ||
+          state->blob_name != blob_name || state->local_file_path != native_path || state->blob_size != blob_size ||
           state->chunk_size != kChunkSize || state->total_chunks != num_chunks) {
         logger_.Log(LogLevel::Information,
                     "Resume sidecar for '" + local_path +
@@ -431,7 +433,7 @@ void AzureBlobDownloader::DownloadBlob(const std::string& sas_uri,
     }
 
     if (!state) {
-      state = BlobDownloadState::CreateNew(blob_name, local_path, blob_size,
+      state = BlobDownloadState::CreateNew(blob_name, native_path, blob_size,
                                            static_cast<int32_t>(kChunkSize), num_chunks);
       state->etag = chunk_ctx.etag;
     }
@@ -447,7 +449,7 @@ void AzureBlobDownloader::DownloadBlob(const std::string& sas_uri,
     auto pending = state->GetPendingChunks();
     if (pending.empty()) {
       FileWriter writer(logger_, close_file_);
-      writer.Open(local_path, blob_size);
+      writer.Open(native_path, blob_size);
       writer.Finish();
       if (bytes_written_cb) {
         bytes_written_cb(blob_size);
@@ -467,7 +469,7 @@ void AzureBlobDownloader::DownloadBlob(const std::string& sas_uri,
     }
 
     FileWriter writer(logger_, close_file_);
-    writer.Open(local_path, blob_size);
+    writer.Open(native_path, blob_size);
 
     // Checkpoint roughly every 16 MB of completed chunks. A crash can also require re-downloading in-flight chunks.
     constexpr int64_t kBytesPerSidecarSave = 16 * 1024 * 1024;
@@ -661,11 +663,12 @@ bool IsDownloadNeeded(const BlobItemInfo& blob, const std::string& local_path, I
                       const std::function<void()>& check_cancelled,
                       std::unique_ptr<BlobDownloadState>& verified_state) {
   std::error_code ec;
-  auto status = std::filesystem::status(local_path, ec);
+  const auto native_path = PathFromUtf8(local_path);
+  auto status = std::filesystem::status(native_path, ec);
   if (ec || !std::filesystem::exists(status) || !std::filesystem::is_regular_file(status)) {
     return true;
   }
-  auto size = std::filesystem::file_size(local_path, ec);
+  auto size = std::filesystem::file_size(native_path, ec);
   if (ec) {
     return true;
   }
@@ -675,14 +678,15 @@ bool IsDownloadNeeded(const BlobItemInfo& blob, const std::string& local_path, I
   // The data file is at the expected size, but a sidecar means a previous run
   // pre-allocated then aborted mid-download. The file has holes; let
   // AzureBlobDownloader resume from the sidecar.
-  auto sidecar = BlobDownloadState::GetStateFilePath(local_path);
+  auto sidecar = BlobDownloadState::GetStateFilePath(native_path);
   if (std::filesystem::exists(sidecar, ec)) {
     return true;
   }
   if (blob.content_md5.empty()) {
     constexpr int32_t kChunkSize = 2 * 1024 * 1024;
-    const auto chunks = static_cast<int32_t>((blob.content_length + kChunkSize - 1) / kChunkSize);
-    auto state = BlobDownloadState::LoadState(blob.name, local_path, blob.content_length, kChunkSize, chunks, logger, true);
+    const auto blob_size = blob.content_length;
+    const auto chunks = static_cast<int32_t>((blob_size + kChunkSize - 1) / kChunkSize);
+    auto state = BlobDownloadState::LoadState(blob.name, native_path, blob_size, kChunkSize, chunks, logger, true);
     if (!state || state->etag != blob.etag || !state->IsComplete()) {
       return true;
     }
@@ -697,7 +701,7 @@ bool IsDownloadNeeded(const BlobItemInfo& blob, const std::string& local_path, I
     return true;
   }
 
-  std::ifstream file(local_path, std::ios::binary);
+  std::ifstream file(native_path, std::ios::binary);
   return HashFileRange(file, 0, blob.content_length, check_cancelled) != blob.content_md5;
 }
 
@@ -722,6 +726,7 @@ void DownloadBlobsToDirectory(IBlobDownloader& downloader,
     std::unique_ptr<BlobDownloadState> verified_state;
   };
   std::vector<BlobToDownload> blobs_to_download;
+  const auto output_path = PathFromUtf8(output_directory);
 
   for (auto& blob : all_blobs) {
     if (!options.path_prefix.empty() &&
@@ -736,18 +741,18 @@ void DownloadBlobsToDirectory(IBlobDownloader& downloader,
     // would otherwise hide a `..\evil` segment from the canonicalization check.
     std::replace(relative_path.begin(), relative_path.end(), '\\', '/');
 
-    auto local_path_fs = std::filesystem::path(output_directory) / relative_path;
+    auto local_path_fs = output_path / PathFromUtf8(relative_path);
 
     // Defense-in-depth: blob names come from a remote service. Reject any
     // blob whose computed destination would escape `output_directory` via
     // `..` segments or an absolute path. This check must happen BEFORE any
     // file create/open/write so a malicious entry cannot touch the disk.
-    if (!IsPathWithinDirectory(local_path_fs, std::filesystem::path(output_directory))) {
+    if (!IsPathWithinDirectory(local_path_fs, output_path)) {
       FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
                std::string("blob path escapes destination directory: ") + blob.name);
     }
 
-    auto local_path = local_path_fs.string();
+    auto local_path = PathToUtf8(local_path_fs);
     blobs_to_download.push_back({std::move(blob), std::move(local_path), nullptr});
   }
 
@@ -856,7 +861,8 @@ void DownloadBlobsToDirectory(IBlobDownloader& downloader,
     }
 
     // Ensure parent directory exists
-    auto parent = std::filesystem::path(local_path).parent_path();
+    const auto native_path = PathFromUtf8(local_path);
+    auto parent = native_path.parent_path();
     if (!parent.empty()) {
       std::filesystem::create_directories(parent);
     }
@@ -876,7 +882,7 @@ void DownloadBlobsToDirectory(IBlobDownloader& downloader,
                             per_chunk_progress, &cancelled, {&blob, std::move(verified_state)});
 
     std::error_code ec;
-    const auto actual_size = std::filesystem::file_size(local_path, ec);
+    const auto actual_size = std::filesystem::file_size(native_path, ec);
     if (ec) {
       FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "failed to stat downloaded blob '" + blob.name + "': " + ec.message());
     }
@@ -887,7 +893,7 @@ void DownloadBlobsToDirectory(IBlobDownloader& downloader,
     if (!blob.content_md5.empty()) {
       VerificationCancellation verification(
           &cancelled, [&]() { report_progress(blob_base_bytes + blob.content_length); });
-      std::ifstream file(local_path, std::ios::binary);
+      std::ifstream file(native_path, std::ios::binary);
       if (HashFileRange(file, 0, blob.content_length, [&]() { verification.Check(); }) != blob.content_md5) {
         FL_THROW(FOUNDRY_LOCAL_ERROR_NETWORK, "model download checksum mismatch for blob '" + blob.name + "'");
       }

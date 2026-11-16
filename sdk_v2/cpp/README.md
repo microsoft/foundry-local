@@ -176,6 +176,13 @@ Register the matching CUDA provider before refreshing the catalog. Do not mix pr
 Hosted catalogs use the execution host's provider/device/capacity snapshot, never the client's local GPU.
 Older hosts that report only provider names retain unknown-capacity behavior.
 
+## Filesystem Paths
+
+The C and C++ APIs use UTF-8 for configuration directories, registered model paths, and returned model paths on every
+platform. On Windows, callers that previously supplied active-code-page strings must convert them to UTF-8. For a
+`std::filesystem::path`, `path.string()` uses the Windows code page; use `path.u8string()` and copy its bytes into a
+`std::string` instead.
+
 ## Clearing a Model Cache
 
 Use `Model::RemoveFromCache()` to clear a completed, interrupted, or corrupted download.

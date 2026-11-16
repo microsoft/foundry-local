@@ -8,6 +8,7 @@
 #include "telemetry/telemetry_environment.h"
 #include "util/sha256.h"
 #include "util/file_lock.h"
+#include "util/utf8_path.h"
 #include "utils.h"
 
 #include <azure/identity/azure_cli_credential.hpp>
@@ -22,8 +23,8 @@ namespace fl {
 namespace {
 
 std::string CacheDirectory(const std::string& registry, const Configuration& config) {
-  return (std::filesystem::path(*config.model_cache_dir) /
-          (registry + "-" + Sha256String("azureml://registries/" + registry))).string();
+  return PathToUtf8(PathFromUtf8(*config.model_cache_dir) /
+                    (registry + "-" + Sha256String("azureml://registries/" + registry)));
 }
 
 std::shared_ptr<Azure::Core::Credentials::TokenCredential> Credential(const std::string& mode) {
@@ -490,7 +491,7 @@ std::string AzureRegistryCatalog::GetModelPath(const ModelInfo& info, Query) con
 
 std::vector<ModelInfo> AzureRegistryCatalog::FetchModelInfos(const VariantPolicy&) const {
   std::lock_guard snapshot_lock(snapshot_mutex_);
-  FileLock transaction(std::filesystem::path(cache_dir_) / "foundry.modelinfo.lock");
+  FileLock transaction(PathFromUtf8(cache_dir_) / "foundry.modelinfo.lock");
   CatalogCache cache(cache_dir_, logger_);
   std::vector<ModelInfo> live_infos;
   if (cache_only_) {
@@ -553,7 +554,7 @@ std::vector<ModelInfo> AzureRegistryCatalog::FetchModelVersionInfos(const std::s
     models = FetchModelInfos(policy);
   } else {
     std::lock_guard snapshot_lock(snapshot_mutex_);
-    FileLock transaction(std::filesystem::path(cache_dir_) / "foundry.modelinfo.lock");
+    FileLock transaction(PathFromUtf8(cache_dir_) / "foundry.modelinfo.lock");
     models = AdaptModels(Client().ListModelVersions(name));
     RememberLiveCapacityRequirements(models);
     CatalogCache cache(cache_dir_, logger_);
@@ -574,7 +575,7 @@ std::vector<ModelInfo> AzureRegistryCatalog::FetchModelVersionInfos(const std::s
 std::vector<ModelInfo> AzureRegistryCatalog::FetchModelInfosByIds(const std::vector<std::string>& ids,
                                                                const VariantPolicy&) const {
   std::lock_guard snapshot_lock(snapshot_mutex_);
-  FileLock transaction(std::filesystem::path(cache_dir_) / "foundry.modelinfo.lock");
+  FileLock transaction(PathFromUtf8(cache_dir_) / "foundry.modelinfo.lock");
   CatalogCache cache(cache_dir_, logger_);
   cache.Load();
   auto snapshot = cache.GetCachedModels().value_or(std::vector<ModelInfo>{});

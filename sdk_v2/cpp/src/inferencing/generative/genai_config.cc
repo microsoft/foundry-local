@@ -3,6 +3,7 @@
 #include "inferencing/generative/genai_config.h"
 #include "exception.h"
 #include "inferencing/execution_provider.h"
+#include "util/utf8_path.h"
 #include "utils.h"
 
 #include <fstream>
@@ -150,10 +151,10 @@ std::optional<size_t> GenAIConfig::EngineMaxBatchSize() const {
   return std::nullopt;
 }
 
-GenAIConfig GenAIConfig::LoadFromFile(const std::string& path) {
+GenAIConfig GenAIConfig::LoadFromFile(const std::filesystem::path& path) {
   std::ifstream file(path);
   if (!file.is_open()) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "failed to open genai_config.json: " + path);
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "failed to open genai_config.json: " + PathToUtf8(path));
   }
 
   nlohmann::json j;

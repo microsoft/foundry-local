@@ -359,7 +359,7 @@ stages:
             # to Windows system DLLs so an agent-installed ORT cannot mask a
             # broken bundle.
             $env:PATH = "$env:SystemRoot\System32"
-            $env:FOUNDRY_LOCAL_SAMPLE_CACHE_DIR = Join-Path '$(Agent.TempDirectory)' 'cpp-package-model-cache'
+            $env:FOUNDRY_LOCAL_SAMPLE_CACHE_DIR = Join-Path '$(Agent.TempDirectory)' 'cpp-package-é-model-cache'
             if (Test-Path $env:FOUNDRY_LOCAL_SAMPLE_CACHE_DIR) {
               Remove-Item $env:FOUNDRY_LOCAL_SAMPLE_CACHE_DIR -Recurse -Force
             }

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #pragma once
 
+#include <filesystem>
 #include <map>
 #include <cstddef>
 #include <optional>
@@ -80,7 +81,7 @@ struct GenAIConfig {
   std::optional<size_t> EngineMaxBatchSize() const;
 
   /// Load and parse a genai_config.json file. Throws fl::Exception on failure.
-  static GenAIConfig LoadFromFile(const std::string& path);
+  static GenAIConfig LoadFromFile(const std::filesystem::path& path);
 };
 
 }  // namespace fl
