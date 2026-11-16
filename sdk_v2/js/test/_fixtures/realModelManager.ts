@@ -44,7 +44,7 @@ export interface RealModelManagerOptions {
    */
   readonly task?: string;
   /**
-   * Preferred public model alias, name, or full variant ID. Staged predictive packages take precedence when available.
+   * Preferred public model alias, name, or full variant ID. Staged packages take precedence when available.
    * Otherwise, a catalog match wins over the smallest-by-task fallback. Defaults to "qwen2.5-0.5b".
    */
   readonly namePreference?: string;
@@ -86,13 +86,11 @@ export async function setupRealModelManager(opts: RealModelManagerOptions = {}):
 
   let model: IModel | undefined;
 
-  // Keep predictive tests on their staged packages, independent of public catalog version gates.
-  if (opts.task !== undefined) {
-    const staged = await registerStagedNonGenerativeModel(manager, opts.task);
-    if (staged !== undefined) {
-      catalog = staged.catalog;
-      model = staged.model;
-    }
+  // Use the same real packages staged by fetch-models-from-artifacts-feed.yml, without a live catalog dependency.
+  const staged = await registerStagedModel(manager, opts.task ?? "chat-completion", namePref);
+  if (staged !== undefined) {
+    catalog = staged.catalog;
+    model = staged.model;
   }
 
   // Preference 1: exact name / alias hit (V1 throws on miss, so swallow).
@@ -156,26 +154,24 @@ export async function setupRealModelManager(opts: RealModelManagerOptions = {}):
   return { manager, catalog, model };
 }
 
-async function registerStagedNonGenerativeModel(
+async function registerStagedModel(
   manager: FoundryLocalManager,
   task: string,
+  namePreference: string,
 ): Promise<{ catalog: Catalog; model: IModel } | undefined> {
   if (envCache === undefined) return undefined;
-  const packageInfo =
-    task === "text-ranking"
-      ? {
-          directory: "clm-v0.1-8b-mixed-generic-cpu-1",
-          modelId: "clm-v0.1-8b-mixed-generic-cpu:1",
-        }
-      : task === "typed-decision"
-        ? {
-            directory: "kev-0.8b-mixed-generic-cpu-1",
-            modelId: "kev-0.8b-mixed-generic-cpu:1",
-          }
-        : undefined;
+  const packages = [
+    { task: "chat-completion", modelId: "qwen2.5-0.5b-instruct-generic-cpu:4" },
+    { task: "automatic-speech-recognition", modelId: "openai-whisper-tiny-generic-cpu:4" },
+    { task: "automatic-speech-recognition", modelId: "nemotron-speech-streaming-en-0.6b-generic-cpu:3" },
+    { task: "embeddings", modelId: "qwen3-embedding-0.6b-generic-cpu:1" },
+    { task: "text-ranking", modelId: "clm-v0.1-8b-mixed-generic-cpu:1" },
+    { task: "typed-decision", modelId: "kev-0.8b-mixed-generic-cpu:1" },
+  ].filter((entry) => entry.task === task);
+  const packageInfo = packages.find((entry) => entry.modelId.startsWith(namePreference)) ?? packages[0];
   if (packageInfo === undefined) return undefined;
 
-  const packagePath = join(envCache, "Microsoft", packageInfo.directory);
+  const packagePath = join(envCache, "Microsoft", packageInfo.modelId.replace(":", "-"));
   if (!existsSync(packagePath) || !statSync(packagePath).isDirectory()) return undefined;
 
   const localCatalog = manager.getCatalog(CatalogType.Local);

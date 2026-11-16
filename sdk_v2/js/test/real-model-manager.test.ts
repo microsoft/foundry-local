@@ -60,6 +60,14 @@ describe("real-model manager fixture", () => {
   });
 
   it.each([
+    ["chat-completion", "qwen2.5-0.5b-instruct-generic-cpu:4", "qwen2.5-0.5b-instruct-generic-cpu:4"],
+    ["automatic-speech-recognition", "openai-whisper-tiny-generic-cpu", "openai-whisper-tiny-generic-cpu:4"],
+    [
+      "automatic-speech-recognition",
+      "nemotron-speech-streaming-en-0.6b-generic-cpu",
+      "nemotron-speech-streaming-en-0.6b-generic-cpu:3",
+    ],
+    ["embeddings", "qwen3-embedding-0.6b-generic-cpu", "qwen3-embedding-0.6b-generic-cpu:1"],
     ["text-ranking", "clm", "clm-v0.1-8b-mixed-generic-cpu:1"],
     ["typed-decision", "kev", "kev-0.8b-mixed-generic-cpu:1"],
   ])("uses the staged %s package instead of an uncached public model", async (task, namePreference, modelId) => {
@@ -76,8 +84,21 @@ describe("real-model manager fixture", () => {
     expect(mocks.metadata.setStringProperty).toHaveBeenCalledWith("task", task);
     expect(mocks.metadata.dispose).toHaveBeenCalledOnce();
     expect(publicCatalog.getModel).not.toHaveBeenCalled();
+    expect(publicCatalog.getModels).not.toHaveBeenCalled();
     expect(stagedModel.load).not.toHaveBeenCalled();
     expect(manager.dispose).not.toHaveBeenCalled();
+  });
+
+  it("loads the default staged chat model without a public catalog request", async () => {
+    publicCatalog.getModels.mockRejectedValue(new Error("Catalog HTTP 400"));
+    publicCatalog.getModel.mockRejectedValue(new Error("Catalog HTTP 400"));
+    const { setupRealModelManager } = await import("./_fixtures/realModelManager.js");
+    const fixture = await setupRealModelManager();
+
+    expect(fixture.model).toBe(stagedModel);
+    expect(stagedModel.load).toHaveBeenCalledOnce();
+    expect(publicCatalog.getModel).not.toHaveBeenCalled();
+    expect(publicCatalog.getModels).not.toHaveBeenCalled();
   });
 
   it("reuses a registered staged package without registering it again", async () => {
@@ -106,6 +127,7 @@ describe("real-model manager fixture", () => {
     { ci: undefined, loadModel: false },
   ])("skips an uncached model before disposing its diagnostic data (%j)", async ({ ci, loadModel }) => {
     vi.stubEnv("CI", ci);
+    mocks.existsSync.mockImplementation((path: string) => path === "/model-cache");
     const { setupRealModelManager, SkipFixture } = await import("./_fixtures/realModelManager.js");
     const setup = setupRealModelManager({ loadModel });
 
