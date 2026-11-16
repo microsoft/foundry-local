@@ -103,6 +103,8 @@ class NonGenerativeHandler final : public HttpRequestHandler {
       return ErrorResponse(Status::CODE_404, "Model not found", error.what());
     } catch (const RequestError& error) {
       return ErrorResponse(Status::CODE_400, "Invalid request", error.what());
+    } catch (const RuntimeCapacityError& error) {
+      return ErrorResponse(Status::CODE_503, "Runtime busy", error.what());
     } catch (const Exception& error) {
       const auto status = StatusForException(error);
       if (status.code >= Status::CODE_500.code) {
@@ -135,12 +137,12 @@ std::shared_ptr<oatpp::web::server::HttpRequestHandler> CreateSystemOneHandler(
     ServiceContext& ctx) {
   return std::make_shared<
       NonGenerativeHandler<DecisionRuntime, NonGenerativeRequest, false>>(
-      ctx, "systemone", "typed-decision");
+      ctx, "systemone", "decision");
 }
 
 std::shared_ptr<oatpp::web::server::HttpRequestHandler> CreateRankHandler(ServiceContext& ctx) {
   return std::make_shared<NonGenerativeHandler<RankingRuntime, RankingRequest, true>>(
-      ctx, "rank", "text-ranking");
+      ctx, "rank", "ranking");
 }
 
 }  // namespace fl
