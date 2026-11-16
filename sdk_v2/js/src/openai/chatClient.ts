@@ -144,7 +144,9 @@ export class ChatClient {
     if (text === undefined) {
       throw new Error(`Chat completion for model '${this.modelId}' returned no openai-json text item.`);
     }
-    return JSON.parse(text);
+    const completion = JSON.parse(text);
+    dropMalformedToolCalls(completion);
+    return completion;
   }
 
   /**
@@ -197,6 +199,64 @@ export class ChatClient {
       },
     };
   }
+}
+
+function dropMalformedToolCalls(completion: Json): void {
+  if (
+    !completion ||
+    typeof completion !== "object" ||
+    Array.isArray(completion) ||
+    completion.object !== "chat.completion" ||
+    !Array.isArray(completion.choices)
+  ) {
+    return;
+  }
+
+  for (const choice of completion.choices) {
+    const message = choice?.message;
+    if (!message || typeof message !== "object" || Array.isArray(message) || !Array.isArray(message.tool_calls)) {
+      continue;
+    }
+
+    const toolCalls = message.tool_calls;
+    const validCalls = toolCalls.filter(isValidToolCall);
+    if (validCalls.length === toolCalls.length) {
+      continue;
+    }
+
+    for (const call of toolCalls) {
+      if (!isValidToolCall(call)) {
+        console.warn("Dropping malformed tool call from Foundry Local response");
+      }
+    }
+
+    if (validCalls.length > 0) {
+      message.tool_calls = validCalls;
+    } else {
+      choice.message = Object.fromEntries(
+        Object.entries(message).filter(([key]) => key !== "tool_calls"),
+      );
+    }
+  }
+}
+
+function isValidToolCall(toolCall: Json): boolean {
+  if (!toolCall || typeof toolCall !== "object" || Array.isArray(toolCall)) {
+    return false;
+  }
+  if (toolCall.type === "custom") {
+    return Boolean(toolCall.custom && typeof toolCall.custom === "object" && !Array.isArray(toolCall.custom));
+  }
+  return (
+    toolCall.type === "function" &&
+    Boolean(
+      toolCall.function &&
+        typeof toolCall.function === "object" &&
+        !Array.isArray(toolCall.function) &&
+        typeof toolCall.function.name === "string" &&
+        toolCall.function.name.length > 0,
+    )
+  );
 }
 
 function findOpenAiJsonText(output: ReadonlyArray<ItemT>): string | undefined {

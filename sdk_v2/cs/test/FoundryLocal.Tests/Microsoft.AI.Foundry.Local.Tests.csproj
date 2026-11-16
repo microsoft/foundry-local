@@ -17,6 +17,7 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
     <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
     <UseAppHost>false</UseAppHost>
   </PropertyGroup>
 
