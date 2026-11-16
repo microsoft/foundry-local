@@ -94,10 +94,9 @@ class HostedState {
                  .get<bool>();
     });
     if (catalog == CatalogType::kPublic) {
-      const auto context = Connect(false);
-      auto snapshot = context ? DecodeRuntimeDeviceSnapshot(
-                                    context->Call(Operation::RuntimeDevices, {{"include_execution_targets", true}}))
-                              : RuntimeDeviceSnapshot{};
+      const auto context = Connect(true);
+      auto snapshot = DecodeRuntimeDeviceSnapshot(
+          context->Call(Operation::RuntimeDevices, {{"include_execution_targets", true}}));
       metadata->SetCatalogRuntimeDevices(std::move(snapshot.devices), std::move(snapshot.execution_targets));
     }
   }
@@ -250,7 +249,7 @@ class HostedModel final : public ModelBackend {
     {
       std::lock_guard lock(state_.selection_mutex);
       const auto& id = source_.Info().model_id;
-      for (auto* variant : source_.Variants()) {
+      for (auto* variant : source_.Variants(/*include_hidden=*/true)) {
         if (variant->Info().model_id == id) {
           selected = variant;
           break;
@@ -288,12 +287,12 @@ class HostedModel final : public ModelBackend {
     return descriptors->View();
   }
 
-  std::vector<ModelBackend*> Variants() const override {
+  std::vector<ModelBackend*> Variants(bool include_hidden) const override {
     if (owned_) {
       return {const_cast<HostedModel*>(this)};
     }
 
-    return handles_.Get(catalog_, source_.Variants());
+    return handles_.Get(catalog_, source_.Variants(include_hidden));
   }
 
   void SelectVariant(const ModelBackend& variant) override {

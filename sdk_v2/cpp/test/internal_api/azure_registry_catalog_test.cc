@@ -32,6 +32,24 @@
 #include <utility>
 #include <vector>
 
+namespace fl {
+
+class AzureRegistryCatalogTestAccess {
+ public:
+  static auto CaptureAliasOperation(const AzureRegistryCatalog& catalog, Model& model, bool lookup) {
+    return [&catalog, &model, lookup, policy = catalog.CaptureVariantPolicy()]() mutable -> Model* {
+      if (lookup) {
+        return catalog.GetModel(model.Alias(), std::move(policy));
+      }
+
+      catalog.RefreshCachedAlias(model, std::move(policy));
+      return &model;
+    };
+  }
+};
+
+}  // namespace fl
+
 namespace {
 
 using namespace fl;
@@ -122,6 +140,17 @@ class MockRegistryTransport final : public Azure::Core::Http::HttpTransport {
 class FakeCatalogDevices final : public IEpDetector {
  public:
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override { return devices; }
+  std::vector<ExecutionTarget> GetExecutionTargets() const override {
+    ++target_calls;
+    if (before_targets) {
+      before_targets(target_calls);
+    }
+
+    return IEpDetector::GetExecutionTargets();
+  }
+
+  mutable int target_calls = 0;
+  std::function<void(int)> before_targets;
   std::map<std::string, std::vector<std::string>> devices{{"CPU", {"CPUExecutionProvider"}}};
 };
 
@@ -248,6 +277,182 @@ class AzureRegistryCatalogTest : public ::testing::Test {
   std::shared_ptr<FakeCredential> credential_ = std::make_shared<FakeCredential>();
   std::shared_ptr<MockRegistryTransport> transport_ = std::make_shared<MockRegistryTransport>();
 };
+
+TEST_F(AzureRegistryCatalogTest, ListingAndHistoryShareTargetSnapshotPerOperation) {
+  std::vector<Json> models;
+  for (const auto& alias : {"first", "second", "third"}) {
+    auto info = TaggedModel(1, alias);
+    info["properties"]["tags"]["alias"] = alias;
+    models.push_back(std::move(info));
+  }
+
+  Inventory(models);
+  auto catalog = Catalog();
+  const auto listed = catalog->ListModels();
+  EXPECT_EQ(VariantIds(listed), (std::set<std::string>{"first:1", "second:1", "third:1"}));
+  EXPECT_EQ(devices_.target_calls, 1);
+  EXPECT_EQ(catalog->ListModels(), listed);
+  EXPECT_EQ(devices_.target_calls, 2);
+
+  auto newer = models.front();
+  newer["id"] = "azureml://registries/mock-registry/models/first/versions/2";
+  transport_->Queue(kBase + "/models/first/versions" + kApi, {{"value", {newer, models.front()}}});
+  const auto versions = catalog->GetModelVersions("first", "first", 0);
+  EXPECT_EQ(VariantIds(versions), (std::set<std::string>{"first:1", "first:2"}));
+  EXPECT_EQ(devices_.target_calls, 3);
+
+  Inventory(models, false);
+  catalog->InvalidateCache();
+  EXPECT_EQ(catalog->ListModels(), listed);
+  EXPECT_EQ(devices_.target_calls, 4);
+
+  Inventory(models, false);
+  catalog->SetRuntimeDevices({{"CPU", {"CPUExecutionProvider"}}});
+  EXPECT_EQ(catalog->ListModels(), listed);
+  EXPECT_EQ(devices_.target_calls, 4);
+}
+
+TEST_F(AzureRegistryCatalogTest, CachedAliasSharesTargetSnapshotForEligibilityAndVisibility) {
+  Snapshot({CachedInfo(2)});
+  Package(2);
+  config_.additional_options["AzureRegistryModelCacheOnly"] = "true";
+  auto catalog = Catalog(false);
+
+  auto* alias = catalog->GetModel("tiny");
+  ASSERT_NE(alias, nullptr);
+  EXPECT_EQ(alias->Id(), kCpuName + ":2");
+  EXPECT_EQ(devices_.target_calls, 1);
+  EXPECT_EQ(catalog->GetModel("tiny"), alias);
+  EXPECT_EQ(devices_.target_calls, 2);
+}
+
+TEST_F(AzureRegistryCatalogTest, UncachedAliasSharesPolicyThroughFallbackListing) {
+  const std::string gpu_name = "tiny-cuda-gpu";
+  Inventory({LegacyModel(kCpuName), LegacyModel(gpu_name)});
+  devices_.before_targets = [&](int capture) {
+    devices_.devices = {{"CPU", {"CPUExecutionProvider"}}};
+    if (capture == 1) {
+      devices_.devices["GPU"] = {"CUDAExecutionProvider"};
+    }
+  };
+  auto catalog = Catalog();
+  auto* alias = catalog->GetModel("tiny");
+  ASSERT_NE(alias, nullptr);
+  EXPECT_EQ(devices_.target_calls, 1);
+  EXPECT_EQ(alias->Id(), gpu_name + ":1");
+  EXPECT_EQ(VariantIds({alias}), (std::set<std::string>{kCpuName + ":1", gpu_name + ":1"}));
+}
+
+TEST_F(AzureRegistryCatalogTest, IncompatibleCachedAliasFallsBackToCompatibleLiveVariant) {
+  auto gpu = CachedInfo(1);
+  gpu.name = "tiny-cuda-gpu";
+  gpu.model_id = gpu.name + ":1";
+  gpu.device_type = DeviceType::kGPU;
+  gpu.execution_provider = "CUDAExecutionProvider";
+  Snapshot({gpu});
+  const auto gpu_path = CachePath() / (gpu.name + "-1");
+  std::filesystem::create_directories(gpu_path);
+  std::ofstream(gpu_path / "genai_config.json") << "{}";
+  std::ofstream(gpu_path / "inference_model.json") << "{}";
+  Inventory({LegacyModel(kCpuName)});
+  auto catalog = Catalog();
+  auto* alias = catalog->GetModel("tiny");
+  ASSERT_NE(alias, nullptr);
+  EXPECT_EQ(alias->Id(), kCpuName + ":1");
+}
+
+TEST_F(AzureRegistryCatalogTest, RetainedAliasCallbackSharesRefreshPolicyWithReconciliation) {
+  auto gpu = CachedInfo(1);
+  gpu.name = "tiny-cuda-gpu";
+  gpu.model_id = gpu.name + ":1";
+  gpu.device_type = DeviceType::kGPU;
+  gpu.execution_provider = "CUDAExecutionProvider";
+  Snapshot({CachedInfo(2), gpu});
+  Package(2);
+  const auto gpu_path = CachePath() / (gpu.name + "-1");
+  std::filesystem::create_directories(gpu_path);
+  std::ofstream(gpu_path / "genai_config.json") << "{}";
+  std::ofstream(gpu_path / "inference_model.json") << "{}";
+  config_.additional_options["AzureRegistryModelCacheOnly"] = "true";
+  devices_.before_targets = [&](int capture) {
+    devices_.devices = {{"CPU", {"CPUExecutionProvider"}}};
+    if (capture == 2) {
+      devices_.devices["GPU"] = {"CUDAExecutionProvider"};
+    }
+  };
+  auto catalog = Catalog(false);
+  auto* alias = catalog->GetModel("tiny");
+  ASSERT_NE(alias, nullptr);
+  EXPECT_EQ(alias->Id(), kCpuName + ":2");
+  EXPECT_EQ(devices_.target_calls, 1);
+
+  catalog->InvalidateCache();
+  EXPECT_EQ(alias->CaptureExecutionModel().Id(), gpu.model_id);
+  EXPECT_EQ(devices_.target_calls, 2);
+}
+
+TEST_F(AzureRegistryCatalogTest, DelayedAliasPublicationCannotRestorePolicyBeforeCompletedRefresh) {
+  auto gpu = CachedInfo(1);
+  gpu.name = "tiny-cuda-gpu";
+  gpu.model_id = gpu.name + ":1";
+  gpu.device_type = DeviceType::kGPU;
+  gpu.execution_provider = "CUDAExecutionProvider";
+  Snapshot({CachedInfo(2), gpu});
+  Package(2);
+  const auto gpu_path = CachePath() / (gpu.name + "-1");
+  std::filesystem::create_directories(gpu_path);
+  std::ofstream(gpu_path / "genai_config.json") << "{}";
+  std::ofstream(gpu_path / "inference_model.json") << "{}";
+  config_.additional_options["AzureRegistryModelCacheOnly"] = "true";
+
+  for (const bool lookup : {false, true}) {
+    for (const bool invalidate : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "lookup=" << lookup << ", invalidate=" << invalidate);
+      devices_.devices = {{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"CUDAExecutionProvider"}}};
+      auto catalog = Catalog(false);
+      auto* alias = catalog->GetModel("tiny");
+      ASSERT_NE(alias, nullptr);
+      ASSERT_EQ(alias->Id(), gpu.model_id);
+      auto* gpu_leaf = alias->SelectedLeaf();
+      std::promise<void> captured;
+      auto capture_started = captured.get_future();
+      std::promise<void> release;
+      auto released = release.get_future();
+      auto delayed = std::async(std::launch::async, [&] {
+        auto publish = AzureRegistryCatalogTestAccess::CaptureAliasOperation(*catalog, *alias, lookup);
+        captured.set_value();
+        released.wait();
+        return publish();
+      });
+      if (capture_started.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        release.set_value();
+        FAIL() << "Alias operation did not reach its post-capture barrier";
+      }
+
+      auto refresh = std::async(std::launch::async, [&] {
+        devices_.devices = {{"CPU", {"CPUExecutionProvider"}}};
+        if (invalidate) {
+          catalog->InvalidateCache();
+        }
+
+        return catalog->GetModel("tiny");
+      });
+      const auto refreshed = refresh.wait_for(std::chrono::seconds(5));
+      if (refreshed == std::future_status::ready) {
+        EXPECT_EQ(refresh.get(), alias);
+        EXPECT_EQ(alias->Id(), kCpuName + ":2");
+        EXPECT_NE(alias->SelectedLeaf(), gpu_leaf);
+      }
+
+      release.set_value();
+      EXPECT_EQ(refreshed, std::future_status::ready) << "A paused capture must not block a newer publication";
+      EXPECT_EQ(delayed.get(), alias);
+      EXPECT_EQ(alias->Id(), kCpuName + ":2");
+      EXPECT_NE(alias->SelectedLeaf(), gpu_leaf);
+      EXPECT_EQ(alias->CaptureExecutionModel().Id(), kCpuName + ":2");
+    }
+  }
+}
 
 TEST_F(AzureRegistryCatalogTest, LatestDiscoveryUsesNumericVersionsPerHardwareVariant) {
   devices_.devices["GPU"] = {"WebGpuExecutionProvider"};

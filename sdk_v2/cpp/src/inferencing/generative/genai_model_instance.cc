@@ -3,6 +3,7 @@
 #include "inferencing/generative/genai_model_instance.h"
 #include "exception.h"
 #include "inferencing/execution_provider.h"
+#include "inferencing/generative/capacity_routing.h"
 #include "inferencing/generative/chat/onnx_chat_engine.h"
 #include "inferencing/generative/toolcalling/qwen_xml_tool_call_decoder.h"
 #include "util/key_value_pairs.h"
@@ -276,6 +277,10 @@ GenAIModelInstance::GenAIModelInstance(std::string model_id,
       ep_(resolved_ep),
       logger_(logger),
       last_activity_(std::chrono::steady_clock::now()) {
+  if (target) {
+    ValidateGenAICapacityTarget(*target, IsMultiModal());
+  }
+
   // Create OGA Config from the effective model directory
   std::unique_ptr<OgaConfig> oga_config;
   try {
@@ -285,27 +290,15 @@ GenAIModelInstance::GenAIModelInstance(std::string model_id,
                      "failed to create OGA config for model ", model_id_, ": ", e.what());
   }
 
-  // Every explicit EP overrides the main decoder provider from genai_config.json. CPU is OGA's default when the
-  // provider list is empty, and EPtoGenAI intentionally has no CPU name, so CPU clears the list without appending a
-  // provider. DFlash has separate provider options and is not changed by these main decoder overrides.
-  if (ep_ != ExecutionProvider::kDefault) {
+  const auto route = ResolveGenAIProviderRoute(genai_config_, ep_, target);
+  if (route.clear_providers) {
     try {
       logger_.Log(LogLevel::Information,
                   fmt::format("model {} applying explicit main decoder EP override: {}", model_id_,
                               EPUtils::EPtoRegistrationName(ep_)));
       oga_config->ClearProviders();
       if (ep_ != ExecutionProvider::kCPU) {
-        std::string_view provider_str = EPUtils::EPtoGenAI(ep_);
-        oga_config->AppendProvider(provider_str.data());
-      }
-
-      // Preserve existing behavior: an explicit CUDA override disables graph capture for the main decoder only.
-      if (ep_ == ExecutionProvider::kCUDA) {
-        oga_config->SetProviderOption("cuda", "enable_cuda_graph", "0");
-        logger_.Log(LogLevel::Information,
-                    fmt::format("model {} explicit CUDA override set main decoder enable_cuda_graph=0; "
-                                "DFlash provider options are unchanged",
-                                model_id_));
+        oga_config->AppendProvider(route.provider.c_str());
       }
     } catch (const std::runtime_error& e) {
       FL_LOG_AND_THROW(logger, FOUNDRY_LOCAL_ERROR_INTERNAL,
@@ -318,13 +311,10 @@ GenAIModelInstance::GenAIModelInstance(std::string model_id,
                             model_id_, configured_provider.empty() ? "implicit CPU" : configured_provider));
   }
 
-  if (target && !target->options.empty()) {
-    const auto provider = ep_ == ExecutionProvider::kDefault
-                              ? genai_config_.DefaultProvider()
-                              : std::string(EPUtils::EPtoGenAI(ep_));
+  if (!route.options.values.empty()) {
     try {
-      for (const auto& [key, value] : target->options) {
-        oga_config->SetProviderOption(provider.c_str(), key.c_str(), value.c_str());
+      for (const auto& [key, value] : route.options.values) {
+        oga_config->SetProviderOption(route.provider.c_str(), key.c_str(), value.c_str());
       }
     } catch (const std::runtime_error& error) {
       FL_LOG_AND_THROW(logger, FOUNDRY_LOCAL_ERROR_INTERNAL,

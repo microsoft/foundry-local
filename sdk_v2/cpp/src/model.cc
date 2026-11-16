@@ -144,15 +144,17 @@ Model::Model(ModelInfo info,
              DownloadManager& download_manager,
              ModelLoadManager& model_load_manager,
              bool external_registration)
-    : info_(std::make_unique<const ModelInfo>(std::move(info))),
-      cached_(!local_path.empty()),
+    : cached_(!local_path.empty()),
       local_path_(std::move(local_path)),
       external_registration_(external_registration),
       download_manager_(&download_manager),
-      model_load_manager_(&model_load_manager) {}
+      model_load_manager_(&model_load_manager) {
+  published_infos_.push_front(std::move(info));
+  info_.store(&published_infos_.front(), std::memory_order_relaxed);
+}
 
 Model::Model(ContainerTag, Model first_variant) {
-  if (!first_variant.info_) {
+  if (!first_variant.info_.load(std::memory_order_relaxed)) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "MakeContainer requires an initialized leaf Model");
   }
 
@@ -161,7 +163,8 @@ Model::Model(ContainerTag, Model first_variant) {
 }
 
 Model::Model(Model&& other) noexcept
-    : info_(std::move(other.info_)),
+    : info_(other.info_.exchange(nullptr, std::memory_order_relaxed)),
+      published_infos_(std::move(other.published_infos_)),
       cached_(other.cached_.load()),
       active_(other.active_.load()),
       local_path_(std::move(other.local_path_)),
@@ -186,7 +189,8 @@ Model::Model(Model&& other) noexcept
 
 Model& Model::operator=(Model&& other) noexcept {
   if (this != &other) {
-    info_ = std::move(other.info_);
+    published_infos_.splice_after(published_infos_.before_begin(), other.published_infos_);
+    info_.store(other.info_.exchange(nullptr, std::memory_order_relaxed), std::memory_order_relaxed);
     cached_.store(other.cached_.load());
     active_.store(other.active_.load());
     local_path_ = std::move(other.local_path_);
@@ -241,7 +245,7 @@ void Model::AddVariant(Model variant) {
   if (!IsContainer()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "AddVariant called on a non-container Model; use MakeContainer first");
   }
-  if (!variant.info_) {
+  if (!variant.info_.load(std::memory_order_relaxed)) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "AddVariant requires an initialized leaf Model");
   }
 
@@ -328,7 +332,7 @@ bool Model::TryDeactivateForRefresh() {
   if (!lifecycle_lock.owns_lock()) {
     return false;
   }
-  for (const auto* variant : Variants()) {
+  for (const auto* variant : Variants(/*include_hidden=*/true)) {
     if (variant->HasPreservedLoadedSelection() || variant->IsLoaded() || variant->active_downloads_.load() != 0) {
       return false;
     }
@@ -512,11 +516,12 @@ const ModelInfo& Model::Info() const {
     return sv->Info();
   }
 
-  if (!info_) {
+  const auto* info = info_.load(std::memory_order_acquire);
+  if (!info) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "cannot access metadata on a moved-from Model");
   }
 
-  return *info_;
+  return *info;
 }
 
 void Model::UpdateVariantVisibility(const std::function<bool(const Model&)>& is_visible) {
@@ -714,10 +719,11 @@ Model Model::CaptureExecutionModel(std::unique_ptr<LoadedSelectionReservation>* 
   }
 
   std::lock_guard state_lock(state_mutex_);
-  Model snapshot(*info_, local_path_, *download_manager_, *model_load_manager_, external_registration_);
+  const auto& info = Info();
+  Model snapshot(info, local_path_, *download_manager_, *model_load_manager_, external_registration_);
   snapshot.cached_.store(cached_.load(std::memory_order_acquire), std::memory_order_release);
   if (reservation) {
-    *reservation = model_load_manager_->ReserveLoadedSelection(info_->model_id, local_path_);
+    *reservation = model_load_manager_->ReserveLoadedSelection(info.model_id, local_path_);
   }
   return snapshot;
 }
@@ -736,6 +742,35 @@ void Model::UpdateCachedState(std::string local_path) {
 
   local_path_ = std::move(local_path);
   cached_.store(!local_path_.empty(), std::memory_order_release);
+}
+
+void Model::UpdateCapacityRequirement(const ModelInfo& info) {
+  std::lock_guard state_lock(state_mutex_);
+  if (!active_ || external_registration_) {
+    return;
+  }
+
+  const auto& current = Info();
+  if (current.model_id != info.model_id) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "capacity requirement refresh requires the same model ID");
+  }
+
+  const auto* requirement = info.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  const auto* previous = current.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  if ((!requirement && !previous) || (requirement && previous && *requirement == *previous)) {
+    return;
+  }
+
+  auto updated = current;
+  if (requirement) {
+    updated.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = *requirement;
+  } else {
+    updated.int_properties.erase(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  }
+
+  // Readers and active downloads may still borrow an earlier publication; execution captures copy under this lock.
+  published_infos_.push_front(std::move(updated));
+  info_.store(&published_infos_.front(), std::memory_order_release);
 }
 
 void Model::RefreshCachedState() {
@@ -759,7 +794,7 @@ void Model::RefreshCachedState() {
     }
   }
 
-  auto path = download_manager_->GetCompletedModelCachePath(*info_);
+  auto path = download_manager_->GetCompletedModelCachePath(Info());
   std::lock_guard state_lock(state_mutex_);
   local_path_ = std::move(path);
   cached_.store(!local_path_.empty(), std::memory_order_release);
@@ -894,7 +929,7 @@ void Model::RemoveFromCache(std::optional<std::string_view> expected_path) {
 void Model::Deactivate() {
   active_.store(false);
   if (IsContainer()) {
-    for (auto* variant : Variants()) {
+    for (auto* variant : Variants(/*include_hidden=*/true)) {
       variant->Deactivate();
     }
   }

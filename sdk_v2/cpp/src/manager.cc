@@ -624,7 +624,7 @@ ICatalog& Manager::GetCatalog(CatalogType type, const KeyValuePairs& options) {
 }
 
 void Manager::SetCatalogRuntimeDevices(std::map<std::string, std::vector<std::string>> devices,
-                                       std::vector<ExecutionTarget> execution_targets) {
+                                      std::vector<ExecutionTarget> execution_targets) {
   std::lock_guard lock(azure_registry_catalogs_mutex_);
   static_cast<RemoteModelCatalog&>(*public_catalog_).SetRuntimeDevices(devices, execution_targets);
   for (auto& [registry, catalog] : azure_registry_catalogs_) {

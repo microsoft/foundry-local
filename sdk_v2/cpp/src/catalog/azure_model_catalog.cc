@@ -1,14 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 #include "catalog/azure_model_catalog.h"
-#include "catalog/capacity_compatibility.h"
 #include "catalog/azure_catalog_client.h"
 #include "catalog/catalog_cache.h"
 #include "catalog/catalog_client.h"
-#include "catalog/capacity_compatibility.h"
 #include "catalog/local_model_scanner.h"
-#include "inferencing/execution_provider.h"
-#include "inferencing/generative/genai_config.h"
 #include "model.h"
 #include "model_info.h"
 #include "telemetry/telemetry.h"
@@ -18,7 +14,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <filesystem>
 #include <iterator>
 #include <mutex>
 #include <unordered_map>
@@ -164,111 +159,14 @@ AzureModelCatalog::AzureModelCatalog(std::vector<std::pair<std::string, std::opt
 
 AzureModelCatalog::~AzureModelCatalog() = default;
 
-BaseModelCatalog::VariantEligibility AzureModelCatalog::MakeVariantEligibility() const {
-  return MakeCompatibilityPredicate(false);
-}
-
-BaseModelCatalog::VariantEligibility AzureModelCatalog::MakeVariantVisibility() const {
-  return [this, compatible = VariantEligibility{}](const Model& variant) mutable {
-    if (variant.Info().device_type != DeviceType::kGPU ||
-        !variant.Info().GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT)) {
-      return true;
-    }
-    if (!compatible) {
-      compatible = MakeCompatibilityPredicate(true);
-    }
-    return compatible(variant);
-  };
-}
-
-BaseModelCatalog::VariantEligibility AzureModelCatalog::MakeCompatibilityPredicate(bool capacity_only) const {
-  auto targets = CatalogDevices().GetExecutionTargets();
-  std::unordered_set<std::string> providers;
-  for (const auto& target : targets) {
-    providers.insert(ToLower(EPUtils::NormalizeRegistrationName(target.provider)));
-  }
-
-  // Cache config requirements only within this pass so artifact edits and provider changes are seen on refresh.
-  return [this, capacity_only, providers = std::move(providers), targets = std::move(targets),
-          configured_providers = std::unordered_map<std::string, std::optional<std::string>>{}](
-             const Model& variant) mutable {
-    const auto& info = variant.Info();
-    ModelCapacityRequirements requirements;
-    if (const auto* bytes = info.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT); bytes && *bytes >= 0) {
-      requirements.minimum_vram_bytes = static_cast<uint64_t>(*bytes);
-    }
-    if (capacity_only && (info.device_type != DeviceType::kGPU || !requirements.minimum_vram_bytes)) {
-      return true;
-    }
-    const auto meets_capacity = [&](const std::string& provider, bool generic_gpu = false) {
-      return EvaluateProviderCapacity(info.device_type == DeviceType::kGPU, requirements, targets,
-                                      provider, generic_gpu).state != CompatibilityState::kDoesNotFit;
-    };
-    if (info.model_id.find("generic-gpu") != std::string::npos &&
-        (providers.contains("cudaexecutionprovider") || providers.contains("webgpuexecutionprovider"))) {
-      return meets_capacity({}, true);
-    }
-
-    auto provider = info.execution_provider;
-    if (provider.empty()) {
-      const auto local_path = variant.LocalPathSnapshot();
-      if (!local_path.empty()) {
-        auto [entry, inserted] = configured_providers.try_emplace(local_path);
-        if (inserted) {
-          try {
-            const auto config_path = std::filesystem::path(local_path) / "genai_config.json";
-            entry->second = GenAIConfig::LoadFromFile(config_path.string()).DefaultProvider();
-          } catch (const std::exception& ex) {
-            logger_.Log(LogLevel::Warning,
-                        fmt::format("Cannot determine execution provider for model '{}': {}", info.model_id, ex.what()));
-          }
-        }
-
-        if (!entry->second) {
-          return capacity_only;
-        }
-
-        provider = *entry->second;
-      }
-    }
-
-    if (provider.empty()) {
-      provider = EPUtils::RequiredEpForModelId(info.model_id);
-    }
-
-    provider = ToLower(EPUtils::NormalizeRegistrationName(provider));
-    return (capacity_only || provider.empty() || provider == "cpuexecutionprovider" || providers.contains(provider)) &&
-           meets_capacity(provider);
-  };
-}
-
-void AzureModelCatalog::FilterCapacityIncompatibleModels(std::vector<Model>& models) const {
-  const bool has_requirements = std::any_of(models.begin(), models.end(), [](const Model& model) {
-    return model.Info().device_type == DeviceType::kGPU &&
-           model.Info().GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT) != nullptr;
-  });
-  if (!has_requirements) {
-    return;
-  }
-  auto compatible = MakeCompatibilityPredicate(true);
-  std::erase_if(models, [&](const Model& model) {
-    if (compatible(model)) {
-      return false;
-    }
-    logger_.Log(LogLevel::Information,
-                fmt::format("Catalog: filtering variant '{}' because its minimum total GPU VRAM exceeds capacity.",
-                            model.Info().model_id));
-    return true;
-  });
-}
-
 std::unique_ptr<ICatalogClient> AzureModelCatalog::CreateCatalogClient(const std::string& url,
-                                                                       const std::string& filter) const {
-  return MakeCatalogClient(url, filter, CatalogDevices(), logger_, cache_dir_);
+                                                                       const std::string& filter,
+                                                                       const IEpDetector& devices) const {
+  return MakeCatalogClient(url, filter, devices, logger_, cache_dir_);
 }
 
 AzureModelCatalog::CatalogResult AzureModelCatalog::GetLiveCatalogOrLocalSnapshot(
-    const std::vector<std::string>& cached_model_ids) const {
+    const std::vector<std::string>& cached_model_ids, const VariantPolicy& policy) const {
   if (!cache_only_) {
     std::vector<ModelInfo> live_model_infos;
     bool any_url_succeeded = false;
@@ -276,7 +174,7 @@ AzureModelCatalog::CatalogResult AzureModelCatalog::GetLiveCatalogOrLocalSnapsho
 
     for (const auto& [url, filter] : catalog_urls_) {
       try {
-        auto client = CreateCatalogClient(url, filter.value_or(""));
+        auto client = CreateCatalogClient(url, filter.value_or(""), *policy.devices);
         const auto telemetry_info = BuildCatalogFetchInfo(url, correlation_id);
         auto model_infos =
             FetchAllModelInfosWithCachedModels(*client, cached_model_ids, logger_, telemetry_, telemetry_info);
@@ -322,6 +220,10 @@ std::string AzureModelCatalog::GetModelPath(const ModelInfo& info, Query query) 
 }
 
 std::vector<ModelInfo> AzureModelCatalog::FetchModelInfos() const {
+  return FetchModelInfos(MakeVariantPolicy());
+}
+
+std::vector<ModelInfo> AzureModelCatalog::FetchModelInfos(const VariantPolicy& policy) const {
   logger_.Log(LogLevel::Information, "Getting catalog metadata and locally cached models.");
 
   auto local_models = ScanLocalModels(cache_dir_, logger_);
@@ -333,7 +235,7 @@ std::vector<ModelInfo> AzureModelCatalog::FetchModelInfos() const {
 
   logger_.Log(LogLevel::Information, fmt::format("Found {} locally cached models.", cached_model_ids.size()));
 
-  auto catalog_result = GetLiveCatalogOrLocalSnapshot(cached_model_ids);
+  auto catalog_result = GetLiveCatalogOrLocalSnapshot(cached_model_ids, policy);
   std::erase_if(catalog_result.model_infos, [this](const ModelInfo& info) { return !IsModelCompatible(info); });
 
   if (catalog_result.source == CatalogSource::kLive && !catalog_result.model_infos.empty()) {
@@ -356,6 +258,11 @@ std::vector<ModelInfo> AzureModelCatalog::FetchModelVersionInfos(
     const std::string& model_alias,
     const std::string& model_name,
     int max_versions) const {
+  return FetchModelVersionInfos(model_alias, model_name, max_versions, MakeVariantPolicy());
+}
+
+std::vector<ModelInfo> AzureModelCatalog::FetchModelVersionInfos(
+    const std::string& model_alias, const std::string& model_name, int max_versions, const VariantPolicy& policy) const {
   std::vector<ModelInfo> model_infos;
   if (cache_only_) {
     // In cache-only mode we have no remote source to query for older versions.
@@ -366,7 +273,7 @@ std::vector<ModelInfo> AzureModelCatalog::FetchModelVersionInfos(
 
   for (const auto& [url, filter] : catalog_urls_) {
     try {
-      auto client = CreateCatalogClient(url, filter.value_or(""));
+      auto client = CreateCatalogClient(url, filter.value_or(""), *policy.devices);
       auto fetched = client->FetchAllVersionsByAlias(model_alias, model_name, max_versions);
       std::erase_if(fetched, [this](const ModelInfo& info) { return !IsModelCompatible(info); });
       model_infos.insert(model_infos.end(), std::make_move_iterator(fetched.begin()),
@@ -387,6 +294,11 @@ std::vector<ModelInfo> AzureModelCatalog::FetchModelVersionInfos(
 }
 
 std::vector<ModelInfo> AzureModelCatalog::FetchModelInfosByIds(const std::vector<std::string>& model_ids) const {
+  return FetchModelInfosByIds(model_ids, MakeVariantPolicy());
+}
+
+std::vector<ModelInfo> AzureModelCatalog::FetchModelInfosByIds(const std::vector<std::string>& model_ids,
+                                                             const VariantPolicy& policy) const {
   if (model_ids.empty()) {
     return {};
   }
@@ -413,7 +325,7 @@ std::vector<ModelInfo> AzureModelCatalog::FetchModelInfosByIds(const std::vector
     }
 
     try {
-      auto client = CreateCatalogClient(url, filter.value_or(""));
+      auto client = CreateCatalogClient(url, filter.value_or(""), *policy.devices);
       auto model_infos = client->FetchModelsByIds(remaining);
       for (auto& info : model_infos) {
         if (!IsModelCompatible(info)) continue;

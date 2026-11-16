@@ -48,6 +48,45 @@ class TestCatalog : public BaseModelCatalog {
   mutable std::vector<Model> models_;
 };
 
+class CopyCountingTestCatalog : public TestCatalog {
+ public:
+  explicit CopyCountingTestCatalog(ILogger& logger) : TestCatalog(logger) {}
+
+  size_t EligibilityCopies() const { return eligibility_copies_; }
+  size_t EligibilityCacheMisses() const { return eligibility_cache_misses_; }
+
+ protected:
+  VariantEligibility MakeVariantEligibility() const override {
+    return CopyCountingEligibility(eligibility_copies_, eligibility_cache_misses_);
+  }
+
+ private:
+  struct CopyCountingEligibility {
+    CopyCountingEligibility(size_t& copies, size_t& cache_misses) : copies_(copies), cache_misses_(cache_misses) {}
+    CopyCountingEligibility(const CopyCountingEligibility& other)
+        : copies_(other.copies_), cache_misses_(other.cache_misses_), checked_ids_(other.checked_ids_) {
+      ++copies_;
+    }
+
+    CopyCountingEligibility(CopyCountingEligibility&&) = default;
+
+    bool operator()(const Model& model) {
+      if (checked_ids_.insert(model.Id()).second) {
+        ++cache_misses_;
+      }
+
+      return true;
+    }
+
+    size_t& copies_;
+    size_t& cache_misses_;
+    std::unordered_set<std::string> checked_ids_;
+  };
+
+  mutable size_t eligibility_copies_ = 0;
+  mutable size_t eligibility_cache_misses_ = 0;
+};
+
 class QueryingTestCatalog : public BaseModelCatalog {
  public:
   explicit QueryingTestCatalog(ILogger& logger) : BaseModelCatalog("querying-test-catalog", logger) {}
@@ -140,6 +179,54 @@ class BaseModelCatalogTest : public ::testing::Test {
 TEST_F(BaseModelCatalogTest, GetName_ReturnsNameFromConstruction) {
   TestCatalog catalog(logger_);
   EXPECT_EQ(catalog.GetName(), "test-catalog");
+}
+
+TEST_F(BaseModelCatalogTest, SameIdRefreshUpdatesCapacityRequirementAndRetainsBorrowedMetadata) {
+  test::FakeServiceBindings services;
+  TestCatalog catalog(logger_);
+  auto info = MakeModel("refresh-gpu:1", "refresh", 1, "refresh").Info();
+  info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 8;
+  auto publish = [&] {
+    catalog.AddModel(Model::FromModelInfo(info, "", services.download_manager, services.model_load_manager));
+    catalog.InvalidateCache();
+    return catalog.GetModel("refresh");
+  };
+
+  auto* group = publish();
+  auto* leaf = catalog.GetModelVariant(info.model_id);
+  ASSERT_NE(group, nullptr);
+  ASSERT_NE(leaf, nullptr);
+  const auto& original = leaf->Info();
+  const auto* original_id = original.model_id.c_str();
+  for (const int64_t requirement : {16, 4}) {
+    info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = requirement;
+    EXPECT_EQ(publish(), group);
+    EXPECT_EQ(catalog.GetModelVariant(info.model_id), leaf);
+    EXPECT_EQ(leaf->Info().GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}),
+              requirement);
+    EXPECT_EQ(original.GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}), 8);
+    EXPECT_STREQ(original_id, "refresh-gpu:1");
+  }
+}
+
+TEST_F(BaseModelCatalogTest, DefaultSelectionSharesEligibilityWithoutCopyingItsSnapshotAcrossAliases) {
+  CopyCountingTestCatalog catalog(logger_);
+  for (const auto& alias : {"first", "second", "third"}) {
+    catalog.AddModel(MakeModel(std::string(alias) + ":1", alias, 1, alias));
+  }
+
+  EXPECT_EQ(catalog.ListModels().size(), 3u);
+  EXPECT_EQ(catalog.EligibilityCopies(), 0u);
+  EXPECT_EQ(catalog.EligibilityCacheMisses(), 3u);
+  for (const auto& alias : {"first", "second", "third"}) {
+    auto* model = catalog.GetModel(alias);
+    ASSERT_NE(model, nullptr);
+    EXPECT_EQ(model->Id(), std::string(alias) + ":1");
+    EXPECT_EQ(model->CaptureExecutionModel().Id(), std::string(alias) + ":1");
+  }
+
+  EXPECT_EQ(catalog.EligibilityCopies(), 0u);
+  EXPECT_EQ(catalog.EligibilityCacheMisses(), 3u);
 }
 
 TEST_F(BaseModelCatalogTest, GetLoadedModelsReturnsNonSelectedLeafVariants) {

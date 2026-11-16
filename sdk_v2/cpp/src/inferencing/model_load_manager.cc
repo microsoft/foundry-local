@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #include "inferencing/model_load_manager.h"
 #include "catalog/capacity_compatibility.h"
+#include "inferencing/generative/capacity_routing.h"
 #include "inferencing/predictive/non_generative_runtime.h"
 #include "model.h"
 
@@ -540,6 +541,15 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
   }
 
   auto genai_config = GenAIConfig::LoadFromFile(config_path);
+  const bool is_multimodal = genai_config.model && genai_config.model->IsMultiModal();
+
+  ModelCapacityRequirements requirements;
+  if (model_info && model_info->device_type == DeviceType::kGPU && ep_override != ExecutionProvider::kCPU) {
+    if (const auto* bytes = model_info->GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+        bytes && *bytes >= 0) {
+      requirements.minimum_vram_bytes = static_cast<uint64_t>(*bytes);
+    }
+  }
 
   // Determine execution provider
   auto resolved_ep = ep_override;
@@ -548,11 +558,10 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "unknown execution provider override");
   }
 
-  if (resolved_ep == ExecutionProvider::kDefault) {
+  if (resolved_ep == ExecutionProvider::kDefault && !requirements.minimum_vram_bytes) {
     // OGA overrides only the decoder provider, so avoid promoting multimodal models to CUDA while component sessions
     // remain configured for another device. Text-only models retain the CUDA preference.
     if (id_str.find("generic-gpu") != std::string::npos) {
-      const bool is_multimodal = genai_config.model && genai_config.model->IsMultiModal();
       if (!is_multimodal && HasEP("CUDAExecutionProvider")) {
         resolved_ep = ExecutionProvider::kCUDA;
         logger_.Log(LogLevel::Information, fmt::format("using CUDA EP for model: {}", id_str));
@@ -575,31 +584,31 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
   }
 
   std::optional<ExecutionTarget> selected_target;
-  if (model_info && model_info->device_type == DeviceType::kGPU && resolved_ep != ExecutionProvider::kCPU) {
-    ModelCapacityRequirements requirements;
-    if (const auto* bytes = model_info->GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
-        bytes && *bytes >= 0) {
-      requirements.minimum_vram_bytes = static_cast<uint64_t>(*bytes);
+  if (requirements.minimum_vram_bytes) {
+    const auto route = ResolveGenAIProviderRoute(genai_config, resolved_ep);
+    const auto routing_provider = route.provider.empty() ? required_ep : route.provider;
+    const auto targets = ep_detector_.GetExecutionTargets();
+    const bool generic_gpu = ep_override == ExecutionProvider::kDefault &&
+                             id_str.find("generic-gpu") != std::string::npos && !is_multimodal;
+    const auto result = EvaluateGenAICapacity(genai_config, requirements, targets, routing_provider, generic_gpu,
+                         resolved_ep);
+    if (result.state == CompatibilityState::kDoesNotFit) {
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
+               "no execution target has sufficient total GPU memory for model: ", id_str);
     }
-    if (requirements.minimum_vram_bytes) {
-      const auto targets = ep_detector_.GetExecutionTargets();
-      const bool generic_gpu = ep_override == ExecutionProvider::kDefault &&
-                               id_str.find("generic-gpu") != std::string::npos;
-      const auto result = EvaluateProviderCapacity(true, requirements, targets, required_ep, generic_gpu);
-      if (result.state == CompatibilityState::kDoesNotFit) {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-                 "no execution target has sufficient total GPU memory for model: ", id_str);
+
+    selected_target = SelectKnownCapacityTarget(result);
+    if (selected_target) {
+      ValidateGenAICapacityTarget(*selected_target, is_multimodal);
+      const auto selected_provider = EPUtils::NormalizeRegistrationName(selected_target->provider);
+      required_ep = EPUtils::RequiredEpForConfigProvider(selected_provider);
+      if (generic_gpu) {
+        resolved_ep = EPUtils::StringtoEP(selected_provider);
       }
-      if (!result.eligible_targets.empty()) {
-        selected_target = result.eligible_targets.front();
-        required_ep = EPUtils::NormalizeRegistrationName(selected_target->provider);
-        if (generic_gpu) {
-          resolved_ep = EPUtils::StringtoEP(required_ep);
-        }
-        logger_.Log(LogLevel::Information,
-                    fmt::format("model {} selected target {} hardware_id={} options={}", id_str, required_ep,
-                                selected_target->device_id, nlohmann::json(selected_target->options).dump()));
-      }
+
+      logger_.Log(LogLevel::Information,
+                  fmt::format("model {} selected target {} hardware_id={}", id_str, selected_provider,
+                              selected_target->device_id));
     }
   }
 
