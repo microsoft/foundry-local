@@ -52,7 +52,7 @@ size_t ParsePositiveSize(const nlohmann::json& object,
 }  // namespace
 
 bool GenAIConfig::OnnxModel::IsMultiModal() const {
-  return type == "phi3v" || type == "whisper" || type == "phi4mm" || type == "fara" ||
+  return type == "phi3v" || type == "whisper" || type == "parakeet_tdt" || type == "phi4mm" || type == "fara" ||
          type == "qwen2_5_vl" || type == "qwen3_vl" || type == "qwen3_5" || type == "gemma4" ||
          type == "mistral3";
 }
@@ -178,6 +178,14 @@ GenAIConfig GenAIConfig::LoadFromFile(const std::string& path) {
 
     if (js.contains("max_length") && js["max_length"].is_number()) {
       search.max_length = js["max_length"].get<int>();
+    }
+
+    if (js.contains("do_sample")) {
+      if (!js["do_sample"].is_boolean()) {
+        FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "genai_config.json search.do_sample must be a boolean");
+      }
+
+      search.do_sample = js["do_sample"].get<bool>();
     }
 
     config.search = std::move(search);

@@ -17,6 +17,12 @@
 #error "foundry_local_cpp.h requires C++17 or later."
 #endif
 
+#ifdef GetMessage
+// Win32 maps GetMessage to GetMessageA/GetMessageW. The Foundry C++ API owns
+// this name and must remain independent of the consumer's Windows include order.
+#undef GetMessage
+#endif
+
 #include "foundry_local/foundry_local_c.h"
 
 #include <cassert>
@@ -25,6 +31,8 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -58,10 +66,19 @@ inline const char* Version() noexcept;
 
 namespace detail {
 
-/// Get the API function table (cached on first call).
-/// Returns nullptr if the library does not support the requested API version.
+inline uint32_t api_version() {
+  static const uint32_t version = [] {
+    for (uint32_t candidate = FOUNDRY_LOCAL_API_VERSION; candidate >= 2; --candidate) {
+      if (FoundryLocalGetApi(candidate)) return candidate;
+    }
+    throw std::runtime_error("Foundry Local runtime does not support API versions 4, 3 or 2");
+  }();
+  return version;
+}
+
+/// Get the API function table (cached on first call). API v2 remains supported for non-hosted operations.
 inline const flApi* api() {
-  static const flApi* p = FoundryLocalGetApi(FOUNDRY_LOCAL_API_VERSION);
+  static const flApi* p = FoundryLocalGetApi(api_version());
   if (!p) {
     throw std::runtime_error("Foundry Local runtime does not support the API version requested by this header");
   }
@@ -269,6 +286,10 @@ class Configuration {
   /// When set, the catalog reads only from the local disk cache and local-only
   /// operations (StartWebService, session creation) return errors.
   Configuration& SetExternalServiceUrl(const std::string& url);
+
+  /// Optional. Use the packaged native shared host instead of in-process execution. Defaults to false.
+  /// Requires an API v3 runtime when enabled. Cannot be combined with SetExternalServiceUrl.
+  Configuration& SetUseSharedHost(bool enabled);
 
   /// Optional. Azure region for the model registry download endpoint.
   /// Defaults to "centralus" when not set.
@@ -881,6 +902,8 @@ class Manager {
 
   /// Get a manager-owned catalog for querying models.
   ICatalog& GetCatalog(flCatalogType type = FOUNDRY_LOCAL_CATALOG_PUBLIC) const;
+  /// Azure Registry accepts "name" (required) and "credential" (azure_cli or workload_identity).
+  ICatalog& GetCatalog(flCatalogType type, const KeyValuePairs& options) const;
 
   /// Start the embedded web service.
   void StartWebService();
@@ -918,6 +941,11 @@ class Manager {
 
     mutable Catalog public_;
     mutable Catalog local_;
+    struct Configured {
+      std::mutex mutex;
+      std::map<flCatalog*, std::unique_ptr<Catalog>> catalogs;
+    };
+    std::shared_ptr<Configured> configured_ = std::make_shared<Configured>();
   };
 
   detail::Base<flManager> handle_;
@@ -955,7 +983,7 @@ struct ToolDefinition {
 
   /// Convert to the C struct for passing across the ABI boundary.
   flToolDefinition ToC() const {
-    static_assert(FOUNDRY_LOCAL_API_VERSION == 2,
+    static_assert(FOUNDRY_LOCAL_TOOL_DEFINITION_VERSION == 2,
                   "flToolDefinition may have new fields; initialize them here before updating this assertion");
     if (name.find('\0') != std::string::npos || description.find('\0') != std::string::npos ||
         json_schema.find('\0') != std::string::npos) {
@@ -967,7 +995,7 @@ struct ToolDefinition {
     // to flToolDefinition in a future version defaults to zero (the value that preserves the older
     // behavior) instead of being left uninitialized.
     flToolDefinition c_def{};
-    c_def.version = FOUNDRY_LOCAL_API_VERSION;
+    c_def.version = FOUNDRY_LOCAL_TOOL_DEFINITION_VERSION;
     c_def.name = name.c_str();
     c_def.description = description.c_str();
     c_def.json_schema = json_schema.c_str();
@@ -1175,6 +1203,20 @@ class EmbeddingsSession : public Session {
 
   /// Convenience helper: generate L2-normalized embedding vectors for a batch of inputs.
   std::vector<std::vector<float>> Embed(const std::vector<std::string>& inputs);
+};
+
+/// Typed-decision and ranking sessions use the same JSON contracts as the
+/// corresponding Foundry Local HTTP endpoints.
+class RankingSession : public Session {
+ public:
+  explicit RankingSession(IModel& model);
+  std::string RankJson(const std::string& request_json);
+};
+
+class DecisionSession : public Session {
+ public:
+  explicit DecisionSession(IModel& model);
+  std::string DecideJson(const std::string& request_json);
 };
 
 // ===========================================================================

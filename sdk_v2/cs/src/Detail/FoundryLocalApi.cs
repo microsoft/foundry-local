@@ -30,6 +30,8 @@ internal static class Api
     internal static FlItemApi Item;
     internal static FlInferenceApi Inference;
     internal static FlConfigurationApi Config;
+    internal static FlConfig_SetUseSharedHostDelegate? SetUseSharedHost;
+    internal static FlApi_ManagerGetCatalogWithOptionsDelegate? GetCatalogWithOptions;
     internal static FlCatalogApi Catalog;
     internal static FlModelApi Model;
     private static volatile bool _initialized;
@@ -49,7 +51,8 @@ internal static class Api
                 return;
             }
 
-            var apiPtr = NativeMethods.FoundryLocalGetApi(NativeMethods.ApiVersion);
+            var apiPtr = NegotiateApi(NativeMethods.FoundryLocalGetApi, out var version);
+
             if (apiPtr == IntPtr.Zero)
             {
                 var loadedRuntimeVersion = FoundryLocal.GetVersionString();
@@ -57,6 +60,7 @@ internal static class Api
             }
 
             Root = Marshal.PtrToStructure<FlApi>(apiPtr);
+            GetCatalogWithOptions = ReadCatalogWithOptions(apiPtr, version);
 
             var p = Root.GetItemApi();
             if (p != IntPtr.Zero)
@@ -74,6 +78,7 @@ internal static class Api
             if (p != IntPtr.Zero)
             {
                 Config = Marshal.PtrToStructure<FlConfigurationApi>(p);
+                SetUseSharedHost = ReadSharedHostSetting(p, version);
             }
 
             p = Root.GetCatalogApi();
@@ -90,6 +95,52 @@ internal static class Api
 
             _initialized = true;
         }
+    }
+
+    internal static IntPtr NegotiateApi(Func<uint, IntPtr> getApi, out uint version)
+    {
+        for (version = NativeMethods.LatestApiVersion; version >= NativeMethods.ApiVersion; version--)
+        {
+            var ptr = getApi(version);
+            if (ptr != IntPtr.Zero)
+            {
+                return ptr;
+            }
+        }
+
+        return IntPtr.Zero;
+    }
+
+    internal static FlApi_ManagerGetCatalogWithOptionsDelegate? ReadCatalogWithOptions(IntPtr rootApi, uint version)
+    {
+        if (version < 4)
+        {
+            return null;
+        }
+
+        var getter = Marshal.ReadIntPtr(rootApi, Marshal.SizeOf<FlApi>());
+        if (getter == IntPtr.Zero)
+        {
+            throw new InvalidOperationException("The native runtime returned an incomplete v4 catalog API.");
+        }
+
+        return Marshal.GetDelegateForFunctionPointer<FlApi_ManagerGetCatalogWithOptionsDelegate>(getter);
+    }
+
+    internal static FlConfig_SetUseSharedHostDelegate? ReadSharedHostSetting(IntPtr configApi, uint version)
+    {
+        if (version < 3)
+        {
+            return null;
+        }
+
+        var setter = Marshal.ReadIntPtr(configApi, Marshal.SizeOf<FlConfigurationApi>());
+        if (setter == IntPtr.Zero)
+        {
+            throw new InvalidOperationException("The native runtime returned an incomplete v3 configuration API.");
+        }
+
+        return Marshal.GetDelegateForFunctionPointer<FlConfig_SetUseSharedHostDelegate>(setter);
     }
 
     internal static string CreateIncompatibleRuntimeMessage(string loadedRuntimeVersion)
@@ -217,6 +268,24 @@ public sealed class Configuration : IDisposable
         return this;
     }
 
+    public Configuration SetUseSharedHost(bool enabled)
+    {
+        var setter = Api.SetUseSharedHost;
+        if (setter == null)
+        {
+            if (enabled)
+            {
+                throw new FoundryLocalException("Shared hosting requires an API v3 Foundry Local runtime.",
+                                                FoundryLocalErrorCode.NotImplemented);
+            }
+
+            return this;
+        }
+
+        Api.CheckStatus(setter(Ptr, enabled));
+        return this;
+    }
+
     public Configuration SetCatalogRegion(string region)
     {
         Api.CheckStatus(Api.Config.SetCatalogRegion(Ptr, region));
@@ -262,9 +331,68 @@ public sealed class Manager : IDisposable
     }
 
     public Catalog GetCatalog(FlCatalogType catalogType = FlCatalogType.Public)
+        => GetCatalog(catalogType, null);
+
+    public Catalog GetCatalog(FlCatalogType catalogType, IReadOnlyDictionary<string, string>? options)
     {
-        var status = Api.Root.ManagerGetCatalogByType(Ptr, catalogType, out var catalogPtr);
+        if (catalogType is not FlCatalogType.Public and not FlCatalogType.Local and not FlCatalogType.AzureRegistry)
+        {
+            throw new ArgumentOutOfRangeException(nameof(catalogType), catalogType, "Unknown catalog type.");
+        }
+
+        if (options != null)
+        {
+            foreach (var pair in options)
+            {
+                Throw.IfNull(pair.Key);
+                Throw.IfNull(pair.Value);
+                if (pair.Key.Length == 0)
+                {
+                    throw new ArgumentException("Catalog option keys must not be empty.", nameof(options));
+                }
+                Throw.IfContainsEmbeddedNul(pair.Key);
+                Throw.IfContainsEmbeddedNul(pair.Value);
+            }
+        }
+
+        IntPtr status;
+        IntPtr catalogPtr;
+        if (catalogType == FlCatalogType.AzureRegistry || options?.Count > 0)
+        {
+            var getCatalog = Api.GetCatalogWithOptions
+                ?? throw new FoundryLocalException("Catalog options require native API version 4 or newer.");
+            Api.Root.CreateKeyValuePairs(out var pairs);
+            if (pairs == IntPtr.Zero)
+            {
+                throw new FoundryLocalException("Failed to allocate catalog options.");
+            }
+
+            try
+            {
+                if (options != null)
+                {
+                    foreach (var pair in options)
+                    {
+                        Api.Root.AddKeyValuePair(pairs, pair.Key, pair.Value);
+                    }
+                }
+                status = getCatalog(Ptr, catalogType, pairs, out catalogPtr);
+            }
+            finally
+            {
+                Api.Root.KeyValuePairsRelease(pairs);
+            }
+        }
+        else
+        {
+            status = Api.Root.ManagerGetCatalogByType(Ptr, catalogType, out catalogPtr);
+        }
+
         Api.CheckStatus(status);
+        if (catalogPtr == IntPtr.Zero)
+        {
+            throw new FoundryLocalException($"GetCatalog returned no {catalogType} catalog.");
+        }
         return new Catalog(catalogPtr);
     }
 
@@ -878,10 +1006,24 @@ public sealed class Session : IDisposable
     /// <summary>
     /// Process a request. Returns a new Response pointer. Caller owns it.
     /// </summary>
-    internal IntPtr ProcessRequest(IntPtr requestPtr)
+    internal IntPtr ProcessRequest(Microsoft.AI.Foundry.Local.Request request, CancellationToken ct = default)
     {
+        using var lease = request.AcquireProcessingLease();
+        return ProcessRequest(lease, ct);
+    }
+
+    internal IntPtr ProcessRequest(Microsoft.AI.Foundry.Local.Request.Lease requestLease, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var cancellation = ct.CanBeCanceled
+            ? new Microsoft.AI.Foundry.Local.Detail.RequestCancellation(
+                () => Api.CheckStatus(Api.Inference.RequestCancel(requestLease.Ptr)), ct)
+            : null;
+
+        ct.ThrowIfCancellationRequested();
         IntPtr responsePtr = IntPtr.Zero;
-        Api.CheckStatus(Api.Inference.SessionProcessRequest(Ptr, requestPtr, ref responsePtr));
+        Api.CheckStatus(Api.Inference.SessionProcessRequest(Ptr, requestLease.Ptr, ref responsePtr));
+
         return responsePtr;
     }
 

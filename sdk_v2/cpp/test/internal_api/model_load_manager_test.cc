@@ -4,10 +4,12 @@
 
 #include "ep_detection/ep_detector.h"
 #include "exception.h"
+#include "inferencing/generative/chat/onnx_chat_engine.h"
 #include "inferencing/generative/genai_model_instance.h"
 #include "internal_api/test_helpers.h"
 #include "internal_api/test_model_cache.h"
 #include "logger.h"
+#include "util/path_safety.h"
 #include "utils/temp_path.h"
 
 #include <gtest/gtest.h>
@@ -69,18 +71,36 @@ class CpuOnlyDetector : public fl::IEpDetector {
   std::string prepared_ep;
 };
 
+// Stops at preparation so tests do not create an actual GPU session.
+class AmdGpuEpDetector : public fl::IEpDetector {
+ public:
+  std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
+    return {{"GPU", providers}};
+  }
+
+  bool PrepareForModelLoad(std::string_view ep_name) override {
+    prepared_ep = ep_name;
+    return false;
+  }
+
+  std::vector<std::string> providers{"AMDGPUExecutionProvider"};
+  std::string prepared_ep;
+};
+
 /// Creates a minimal model directory with a dummy genai_config.json.
 /// Cleans up on destruction.
 class TempModelDir {
  public:
-  explicit TempModelDir(const std::string& model_name, const std::string& provider = "")
+  explicit TempModelDir(const std::string& model_name,
+                        const std::string& provider = "",
+                        const std::string& model_type = "phi3")
       : root_(fl::test::TempPath::CreateTempDir("fl_model_load_" + model_name + "_")), path_(root_.string()) {
     // Write a minimal genai_config.json
     std::ofstream config(std::filesystem::path(path_) / "genai_config.json");
     if (provider.empty()) {
-      config << R"({"model": {"type": "phi3"}})";
+      config << R"({"model": {"type": ")" << model_type << R"("}})";
     } else {
-      config << R"({"model":{"type":"phi3","decoder":{"session_options":{"provider_options":[{")"
+      config << R"({"model":{"type":")" << model_type << R"(","decoder":{"session_options":{"provider_options":[{")"
              << provider << R"(":{}}]}}}})";
     }
   }
@@ -100,6 +120,28 @@ class TempModelDir {
 // ---------------------------------------------------------------------------
 // EP Guard Tests
 // ---------------------------------------------------------------------------
+
+TEST(ModelPathIdentityTest, MissingPathsNormalizeDotSegmentsAndTrailingSeparatorsWithoutMatchingOtherArtifacts) {
+  auto root = fl::test::TempPath::CreateTempDir("fl_model_path_identity_");
+  const auto model_path = root.path() / "missing model+%2F";
+  const auto alternate = root.path() / "absent" / ".." / model_path.filename() / ".";
+  ASSERT_FALSE(std::filesystem::exists(model_path));
+  EXPECT_TRUE(fl::ModelPathsEqual(model_path.string(), alternate.string()));
+  EXPECT_EQ(fl::NormalizeModelPath(alternate.string()), fl::NormalizeModelPath(model_path.string()));
+  EXPECT_FALSE(fl::ModelPathsEqual(model_path.string(), (model_path / "child").string()));
+  EXPECT_FALSE(fl::ModelPathsEqual(model_path.string(), (root.path() / "other-model").string()));
+}
+
+#ifdef _WIN32
+TEST(ModelPathIdentityTest, MissingWindowsExtendedDrivePathMatchesPlainPath) {
+  auto root = fl::test::TempPath::CreateTempDir("fl_extended_model_path_");
+  const auto model_path = root.path() / "removed-artifact";
+  const auto extended = std::filesystem::path(L"\\\\?\\" + model_path.wstring());
+  ASSERT_FALSE(std::filesystem::exists(model_path));
+  EXPECT_TRUE(fl::ModelPathsEqual(model_path.string(), extended.string()));
+  EXPECT_EQ(fl::NormalizeModelPath(model_path.string()), fl::NormalizeModelPath(extended.string()));
+}
+#endif
 
 TEST(ModelLoadManagerTest, LoadWithCudaOverride_CudaNotAvailable_Throws) {
   CpuOnlyDetector ep;
@@ -198,10 +240,20 @@ TEST(ModelLoadManagerTest, LoadRuntimeIdWithCudaConfig_CudaAvailable_PreparesCud
   EXPECT_EQ(ep.prepared_ep, "CUDAExecutionProvider");
 }
 
+TEST(ModelLoadManagerTest, SharedProviderPreparationHandlesTypedCudaLoad) {
+  GpuEpDetector ep;
+  fl::StderrLogger logger;
+  fl::ModelLoadManager mgr(ep, logger);
+
+  mgr.PrepareProviderForModelLoad("CUDAExecutionProvider", "typed-model:1");
+
+  EXPECT_EQ(ep.prepared_ep, "CUDAExecutionProvider");
+}
+
 TEST(ModelLoadManagerTest, LoadRuntimeIdWithCanonicalWinMlProvider_NotAvailable_Throws) {
   CpuOnlyDetector ep;
   fl::StderrLogger logger;
-  TempModelDir dir("alias-migraphx-config", "MIGraphXExecutionProvider");
+  TempModelDir dir("alias-amdgpu-config", "AMDGPUExecutionProvider");
   fl::ModelLoadManager mgr(ep, logger);
 
   try {
@@ -209,8 +261,114 @@ TEST(ModelLoadManagerTest, LoadRuntimeIdWithCanonicalWinMlProvider_NotAvailable_
     FAIL() << "Expected exception";
   } catch (const fl::Exception& e) {
     EXPECT_EQ(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
-    EXPECT_NE(std::string(e.what()).find("MIGraphXExecutionProvider"), std::string::npos);
+    EXPECT_NE(std::string(e.what()).find("AMDGPUExecutionProvider"), std::string::npos);
   }
+}
+
+TEST(ModelLoadManagerTest, LoadAmdGpuConfigAliases_NotAvailable_ThrowsBeforePreparation) {
+  for (const auto provider : {"AMDGPU", "amdgpu", "AmDgPuExecutionProvider"}) {
+    SCOPED_TRACE(provider);
+    CpuOnlyDetector ep;
+    fl::StderrLogger logger;
+    TempModelDir dir("amdgpu-alias", provider);
+    fl::ModelLoadManager mgr(ep, logger);
+    try {
+      mgr.LoadModel(dir.path(), "local/test-registration");
+      FAIL() << "Expected EP guard failure";
+    } catch (const fl::Exception& e) {
+      EXPECT_EQ(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
+      EXPECT_NE(std::string(e.what()).find("AMDGPUExecutionProvider"), std::string::npos);
+    }
+    EXPECT_TRUE(ep.prepared_ep.empty());
+  }
+}
+
+TEST(ModelLoadManagerTest, LoadAmdGpuOverride_NotAvailable_Throws) {
+  CpuOnlyDetector ep;
+  fl::StderrLogger logger;
+  TempModelDir dir("amdgpu-override");
+  fl::ModelLoadManager mgr(ep, logger);
+  try {
+    mgr.LoadModel(dir.path(), "local/test-registration", fl::ExecutionProvider::kAMDGPU);
+    FAIL() << "Expected EP guard failure";
+  } catch (const fl::Exception& e) {
+    EXPECT_EQ(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
+    EXPECT_NE(std::string(e.what()).find("AMDGPUExecutionProvider"), std::string::npos);
+  }
+}
+
+TEST(ModelLoadManagerTest, LoadAmdGpuConfigOrOverride_PreparesCanonicalProvider) {
+  for (const auto override_ep : {fl::ExecutionProvider::kDefault, fl::ExecutionProvider::kAMDGPU}) {
+    AmdGpuEpDetector ep;
+    fl::StderrLogger logger;
+    TempModelDir dir("amdgpu-available",
+                     override_ep == fl::ExecutionProvider::kDefault ? "AMDGPUExecutionProvider" : "cuda");
+    fl::ModelLoadManager mgr(ep, logger);
+    try {
+      mgr.LoadModel(dir.path(), "local/test-registration", override_ep);
+      FAIL() << "Expected injected preparation failure";
+    } catch (const fl::Exception& e) {
+      EXPECT_EQ(e.code(), FOUNDRY_LOCAL_ERROR_INTERNAL);
+      EXPECT_NE(std::string(e.what()).find("failed to prepare AMDGPUExecutionProvider"), std::string::npos);
+    }
+    EXPECT_EQ(ep.prepared_ep, "AMDGPUExecutionProvider");
+  }
+}
+
+TEST(ModelLoadManagerTest, GenericGpuAutoSelectionDoesNotSelectAmdGpu) {
+  AmdGpuEpDetector ep;
+  fl::StderrLogger logger;
+  TempModelDir dir("generic-gpu-amdgpu-only");
+  fl::ModelLoadManager mgr(ep, logger);
+  try {
+    mgr.LoadModel(dir.path(), "model-generic-gpu:1");
+  } catch (const fl::Exception& e) {
+    EXPECT_NE(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
+  }
+  EXPECT_TRUE(ep.prepared_ep.empty());
+}
+
+TEST(ModelLoadManagerTest, GenericGpuTextModelAutoSelectionPrefersCudaThenWebGpu) {
+  for (const bool cuda_available : {false, true}) {
+    SCOPED_TRACE(cuda_available);
+    AmdGpuEpDetector ep;
+    if (cuda_available) {
+      ep.providers.push_back("CUDAExecutionProvider");
+    }
+    ep.providers.push_back("WebGpuExecutionProvider");
+    fl::StderrLogger logger;
+    TempModelDir dir("generic-gpu-priority");
+    fl::ModelLoadManager mgr(ep, logger);
+    EXPECT_THROW(mgr.LoadModel(dir.path(), "model-generic-gpu:1"), fl::Exception);
+    EXPECT_EQ(ep.prepared_ep, cuda_available ? "CUDAExecutionProvider" : "WebGpuExecutionProvider");
+  }
+}
+
+TEST(ModelLoadManagerTest, GenericGpuMultimodalModelPrefersWebGpuEvenWithCudaAvailable) {
+  for (const bool cuda_available : {false, true}) {
+    SCOPED_TRACE(cuda_available);
+    AmdGpuEpDetector ep;
+    ep.providers.push_back("WebGpuExecutionProvider");
+    if (cuda_available) {
+      ep.providers.push_back("CUDAExecutionProvider");
+    }
+    fl::StderrLogger logger;
+    TempModelDir dir("generic-gpu-priority", "webgpu", "phi3v");
+    fl::ModelLoadManager mgr(ep, logger);
+    EXPECT_THROW(mgr.LoadModel(dir.path(), "model-generic-gpu:1"), fl::Exception);
+    EXPECT_EQ(ep.prepared_ep, "WebGpuExecutionProvider");
+  }
+}
+
+TEST(ModelLoadManagerTest, LoadGenericGpuModel_ExplicitCudaOverride_StillSelectsCuda) {
+  AmdGpuEpDetector ep;
+  ep.providers = {"CUDAExecutionProvider", "WebGpuExecutionProvider"};
+  fl::StderrLogger logger;
+  TempModelDir dir("generic-gpu-explicit-cuda", "webgpu");
+  fl::ModelLoadManager mgr(ep, logger);
+
+  EXPECT_THROW(mgr.LoadModel(dir.path(), "model-generic-gpu:1", fl::ExecutionProvider::kCUDA), fl::Exception);
+  EXPECT_EQ(ep.prepared_ep, "CUDAExecutionProvider");
 }
 
 TEST(ModelLoadManagerTest, LoadRuntimeIdWithFullDmlProviderName_DoesNotRequireDownloadableEp) {
@@ -283,22 +441,28 @@ TEST(ModelLoadManagerTest, LoadCpuModel_AlwaysSucceeds_NoEpGuard) {
   }
 }
 
-TEST(ModelLoadManagerTest, LoadGenericGpuModel_CudaAvailable_AutoSelectsCuda) {
-  GpuEpDetector ep;
-  fl::StderrLogger logger;
-  TempModelDir dir("phi-4-mini-generic-gpu");
-  fl::ModelLoadManager mgr(ep, logger);
+TEST(ModelLoadManagerTest, LoadGenericGpuModel_OnlyCudaAvailable_DoesNotOverrideConfiguredProvider) {
+  for (const auto provider : {"dml", "webgpu"}) {
+    SCOPED_TRACE(provider);
+    GpuEpDetector ep;
+    fl::StderrLogger logger;
+    TempModelDir dir("phi-4-mini-generic-gpu", provider, "phi3v");
+    fl::ModelLoadManager mgr(ep, logger);
 
-  // Will fail at GenAIModelInstance construction, but should NOT fail at EP guard.
-  // The auto-select logic should pick CUDA, and CUDA IS available.
-  try {
-    mgr.LoadModel(dir.path(), "phi-4-mini-generic-gpu");
-  } catch (const fl::Exception& e) {
-    // Should NOT be an EP guard error
-    EXPECT_NE(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
+    try {
+      mgr.LoadModel(dir.path(), "phi-4-mini-generic-gpu");
+      FAIL() << "Expected exception";
+    } catch (const fl::Exception& e) {
+      if (std::string_view(provider) == "webgpu") {
+        EXPECT_EQ(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
+        EXPECT_NE(std::string(e.what()).find("WebGpuExecutionProvider"), std::string::npos);
+      } else {
+        EXPECT_NE(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
+      }
+    }
+
+    EXPECT_TRUE(ep.prepared_ep.empty());
   }
-
-  EXPECT_EQ(ep.prepared_ep, "CUDAExecutionProvider");
 }
 
 TEST(ModelLoadManagerTest, LoadGenericGpuModel_WebGpuAvailable_AutoSelectsWebGpu) {
@@ -370,26 +534,88 @@ TEST_F(ModelLoadManagerUnloadTest, UnloadFailsWhenInUseAndSucceedsAfterSessionsR
   EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias), nullptr);
 }
 
-TEST_F(ModelLoadManagerUnloadTest, SameIdRequiresSameCanonicalPathForLoadLookupAndUnload) {
+TEST_F(ModelLoadManagerUnloadTest, SameIdUsesCanonicalPathForIndependentLoadLookupAndUnload) {
   const auto equivalent_path = std::filesystem::path(model_path_) / ".";
-  const auto different_path = std::filesystem::path(model_path_).parent_path();
+  const auto copy = fl::test::TempPath::CreateTempDir();
+  const auto different_path = copy.path() / "model";
+  std::filesystem::copy(fl::test::GetTestDataPath("tiny-paged-attention"), different_path,
+                        std::filesystem::copy_options::recursive);
 
   const auto idempotent = mgr_->LoadModel(equivalent_path.string(), fl::test::kTestChatModelAlias);
   EXPECT_EQ(idempotent.status, fl::ModelLoadManager::LoadStatus::kModelAlreadyLoaded);
   EXPECT_EQ(idempotent.model, instance_);
 
-  try {
-    mgr_->LoadModel(different_path.string(), fl::test::kTestChatModelAlias);
-    FAIL() << "Expected a same-ID path collision";
-  } catch (const fl::Exception& e) {
-    EXPECT_EQ(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
-    EXPECT_NE(std::string(e.what()).find("different path"), std::string::npos);
+  const auto other = mgr_->LoadModel(different_path.string(), fl::test::kTestChatModelAlias);
+  ASSERT_EQ(other.status, fl::ModelLoadManager::LoadStatus::kSuccess);
+  EXPECT_NE(other.model, instance_);
+  EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias, different_path.string()), other.model);
+  EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias, equivalent_path.string()), instance_);
+  EXPECT_THROW(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias), fl::Exception);
+  EXPECT_THROW(mgr_->UnloadModel(fl::test::kTestChatModelAlias), fl::Exception);
+
+  {
+    auto session = mgr_->AcquireSessionModel(fl::test::kTestChatModelAlias, different_path.string());
+    EXPECT_EQ(other.model->SessionRefCount(), 1);
+    EXPECT_EQ(instance_->SessionRefCount(), 0);
+    EXPECT_TRUE(mgr_->UnloadModel(fl::test::kTestChatModelAlias, equivalent_path.string()));
+    EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias), other.model);
+    EXPECT_THROW(mgr_->UnloadModel(fl::test::kTestChatModelAlias, different_path.string()), fl::Exception);
+  }
+  EXPECT_TRUE(mgr_->UnloadModel(fl::test::kTestChatModelAlias, different_path.string()));
+  EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias), nullptr);
+}
+
+TEST(ModelLoadManagerTest, LoadedConfigSnapshotRequiresMatchingIdAndPathAndSurvivesUnload) {
+  fl::test::FakeServiceBindings bindings;
+  auto& manager = bindings.model_load_manager;
+  const auto model_path = fl::test::GetTestDataPath("tiny-paged-attention");
+  ASSERT_TRUE(std::filesystem::exists(model_path));
+  ASSERT_EQ(manager.LoadModel(model_path.string(), "snapshot-model:1").status,
+            fl::ModelLoadManager::LoadStatus::kSuccess);
+  const auto equivalent_path = model_path / ".";
+  const auto snapshot = manager.GetLoadedModelState("snapshot-model:1", equivalent_path.string());
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_TRUE(snapshot->config.model.has_value());
+  ASSERT_TRUE(snapshot->config.search.has_value());
+  EXPECT_EQ(snapshot->config.model->context_length, 1024);
+  EXPECT_EQ(snapshot->config.search->max_length, 128);
+  EXPECT_EQ(snapshot->config.GetChatBackendKind(), fl::ChatBackendKind::kEngine);
+  ASSERT_TRUE(snapshot->context_length.has_value());
+  EXPECT_EQ(*snapshot->context_length, 1024u);
+  EXPECT_EQ(snapshot->model_path, fl::NormalizeModelPath(model_path.string()));
+  auto* instance = manager.GetLoadedModel("snapshot-model:1");
+  ASSERT_NE(instance, nullptr);
+  EXPECT_EQ(instance->SessionRefCount(), 0);
+  const auto* engine = instance->GetChatEngine();
+  ASSERT_NE(engine, nullptr);
+  EXPECT_EQ(engine->MaxRequestLength(), 1024u);
+  EXPECT_EQ(*snapshot->context_length, engine->MaxRequestLength());
+  EXPECT_FALSE(manager.GetLoadedModelState("unknown-model:1", model_path.string()).has_value());
+  EXPECT_FALSE(manager.GetLoadedModelState("snapshot-model:1", model_path.parent_path().string()).has_value());
+
+  EXPECT_TRUE(manager.UnloadModel("snapshot-model:1"));
+  EXPECT_FALSE(manager.GetLoadedModelState("snapshot-model:1", model_path.string()).has_value());
+  EXPECT_EQ(snapshot->config.model->context_length, 1024);
+  EXPECT_EQ(snapshot->config.search->max_length, 128);
+  EXPECT_EQ(*snapshot->context_length, 1024u);
+  EXPECT_EQ(snapshot->model_path, fl::NormalizeModelPath(model_path.string()));
+}
+
+TEST(ModelLoadManagerTest, SessionConstructionReferenceRejectsUnloadUntilAcquisitionCompletes) {
+  fl::test::FakeServiceBindings bindings;
+  auto& manager = bindings.model_load_manager;
+  const auto path = fl::test::GetTestDataPath("tiny-paged-attention");
+  ASSERT_EQ(manager.LoadModel(path.string(), "session-admission:1").status,
+            fl::ModelLoadManager::LoadStatus::kSuccess);
+  EXPECT_FALSE(manager.AcquireSessionModel("missing:1", path.string()));
+  EXPECT_FALSE(manager.AcquireSessionModel("session-admission:1", (path / "other").string()));
+  {
+    auto admitted = manager.AcquireSessionModel("session-admission:1", path.string());
+    ASSERT_TRUE(admitted);
+    EXPECT_EQ(admitted->SessionRefCount(), 1);
+    EXPECT_THROW(manager.UnloadModel("session-admission:1", path.string()), fl::Exception);
   }
 
-  EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias, different_path.string()), nullptr);
-  EXPECT_FALSE(mgr_->UnloadModel(fl::test::kTestChatModelAlias, different_path.string()));
-  EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias), instance_);
-
-  EXPECT_TRUE(mgr_->UnloadModel(fl::test::kTestChatModelAlias, equivalent_path.string()));
-  EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias), nullptr);
+  EXPECT_TRUE(manager.UnloadModel("session-admission:1", path.string()));
+  EXPECT_FALSE(manager.AcquireSessionModel("session-admission:1", path.string()));
 }

@@ -1,12 +1,14 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 #include "model.h"
+#include "catalog/non_generative_package.h"
 
 #include "download/download_manager.h"
 #include "exception.h"
 #include "inferencing/model_load_manager.h"
 #include "items/item.h"
 #include "items/text_item.h"
+#include "util/path_safety.h"
 #include "util/scope_guard.h"
 #include "util/string_utils.h"
 #include "utils.h"
@@ -17,10 +19,17 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <utility>
 
 namespace fl {
 
 namespace {
+
+void RequireSelectedArtifact(std::string_view path, std::optional<std::string_view> expected) {
+  if (expected && (path.empty() || expected->empty() ? path != *expected : !ModelPathsEqual(path, *expected))) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model artifact changed; refresh the catalog selection");
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Model priority sort — ports C# AzureFoundryService.CompareModelsForSort.
@@ -38,7 +47,7 @@ bool ContainsCaseInsensitive(const std::string& text, const std::string& pattern
 /// Format: <model_name>-<device>:<version>
 /// Returns: 0(NPU) < 1(vendor-GPU) < 2(CUDA-GPU) < 3(generic-GPU)
 ///        < 4(vendor-CPU) < 5(generic-CPU) < 6(unknown)
-int GetModelDevicePriority(const std::string& model_id) {
+int GetModelIdDevicePriority(const std::string& model_id) {
   if (ContainsCaseInsensitive(model_id, "-npu:")) {
     return 0;
   }
@@ -67,6 +76,30 @@ int GetModelDevicePriority(const std::string& model_id) {
   return 6;
 }
 
+/// Uses the ID suffix when it agrees with the device metadata, so public IDs keep their vendor/generic ordering.
+/// Otherwise ranks from metadata, so registry variants with arbitrary names still order by device.
+int GetModelDevicePriority(const ModelInfo& info) {
+  const int from_id = GetModelIdDevicePriority(info.model_id);
+  const auto id_device = from_id == 0 ? DeviceType::kNPU
+                         : from_id <= 3 ? DeviceType::kGPU
+                         : from_id <= 5 ? DeviceType::kCPU
+                                        : DeviceType::kNotSet;
+  if (info.device_type == DeviceType::kNotSet || info.device_type == id_device) {
+    return from_id;
+  }
+
+  const auto& ep = info.execution_provider;
+  switch (info.device_type) {
+    case DeviceType::kNPU:
+      return 0;
+    case DeviceType::kGPU:
+      return ep == "CUDAExecutionProvider" ? 2
+             : ep == "DmlExecutionProvider" || ep == "WebGpuExecutionProvider" ? 3 : 1;
+    default:
+      return ep == "CPUExecutionProvider" ? 5 : 4;
+  }
+}
+
 /// Comparator for sorting variants by priority within a container.
 /// Criteria (matching C# CompareModelsForSort):
 ///   1. Device-type priority (ascending — lower number = better)
@@ -77,8 +110,8 @@ bool CompareModelsForSort(const Model& m1, const Model& m2) {
   const auto& info1 = m1.Info();
   const auto& info2 = m2.Info();
 
-  int p1 = GetModelDevicePriority(info1.model_id);
-  int p2 = GetModelDevicePriority(info2.model_id);
+  int p1 = GetModelDevicePriority(info1);
+  int p2 = GetModelDevicePriority(info2);
 
   if (p1 != p2) {
     return p1 < p2;
@@ -132,13 +165,17 @@ Model::Model(Model&& other) noexcept
       cached_(other.cached_.load()),
       active_(other.active_.load()),
       local_path_(std::move(other.local_path_)),
+      published_paths_(std::move(other.published_paths_)),
       external_registration_(other.external_registration_),
       download_manager_(other.download_manager_),
       model_load_manager_(other.model_load_manager_),
       variants_(std::move(other.variants_)),
       retired_variants_(std::move(other.retired_variants_)),
       selected_variant_(other.selected_variant_.load(std::memory_order_relaxed)),
-      selection_is_explicit_(other.selection_is_explicit_) {
+      selection_is_explicit_(other.selection_is_explicit_),
+      has_eligible_default_variant_(other.has_eligible_default_variant_),
+      default_variant_eligibility_(std::move(other.default_variant_eligibility_)),
+      default_variant_refresh_(std::move(other.default_variant_refresh_)) {
   // The mutex and unregistering state are intentionally not moved; moving while unregistering is invalid.
   // After vector move, selected_variant_ still points into the transferred buffer.
   other.download_manager_ = nullptr;
@@ -152,6 +189,7 @@ Model& Model::operator=(Model&& other) noexcept {
     cached_.store(other.cached_.load());
     active_.store(other.active_.load());
     local_path_ = std::move(other.local_path_);
+    published_paths_.splice_after(published_paths_.before_begin(), other.published_paths_);
     external_registration_ = other.external_registration_;
     download_manager_ = other.download_manager_;
     model_load_manager_ = other.model_load_manager_;
@@ -159,6 +197,9 @@ Model& Model::operator=(Model&& other) noexcept {
     retired_variants_ = std::move(other.retired_variants_);
     selected_variant_.store(other.selected_variant_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     selection_is_explicit_ = other.selection_is_explicit_;
+    has_eligible_default_variant_ = other.has_eligible_default_variant_;
+    default_variant_eligibility_ = std::move(other.default_variant_eligibility_);
+    default_variant_refresh_ = std::move(other.default_variant_refresh_);
     unregistering_ = false;
     other.download_manager_ = nullptr;
     other.model_load_manager_ = nullptr;
@@ -227,15 +268,27 @@ bool Model::TryReconcileVariants(Model& incoming) {
   retired_variants_.reserve(retired_variants_.size() + variants_.size());
 
   auto* previous_selection = selected_variant_.load(std::memory_order_acquire);
-  const auto preserve_selection = selection_is_explicit_;
+  const bool was_explicit = selection_is_explicit_;
+  const bool in_use = previous_selection == loading_variant_ || previous_selection->active_downloads_.load() != 0 ||
+                      previous_selection->HasPreservedLoadedSelection() || previous_selection->IsLoaded();
+  const bool preserve_selection = was_explicit || in_use;
 
   for (auto current = variants_.begin(); current != variants_.end();) {
     const auto match = std::find_if(incoming.variants_.begin(), incoming.variants_.end(), [&](const auto& candidate) {
-      return (*current)->Info().model_id == candidate->Info().model_id &&
-             (*current)->LocalPath() == candidate->LocalPath();
+      return (*current)->Info() == candidate->Info() && (*current)->LocalPath() == candidate->LocalPath();
     });
     if (match != incoming.variants_.end()) {
       incoming.variants_.erase(match);
+      ++current;
+      continue;
+    }
+
+    // A listing that no longer contains the in-use selection must not retarget or deactivate it; a later refresh
+    // retires it once it is idle.
+    if (in_use && current->get() == previous_selection &&
+        std::none_of(incoming.variants_.begin(), incoming.variants_.end(), [&](const auto& candidate) {
+          return candidate->Id() == previous_selection->Id();
+        })) {
       ++current;
       continue;
     }
@@ -263,7 +316,7 @@ bool Model::TryReconcileVariants(Model& incoming) {
   const auto selected = preserve_selection && retained_selection != variants_.end()
                             ? retained_selection
                             : (cached_selection != variants_.end() ? cached_selection : variants_.begin());
-  selection_is_explicit_ = preserve_selection && retained_selection != variants_.end();
+  selection_is_explicit_ = was_explicit && retained_selection != variants_.end();
   selected_variant_.store(selected->get(), std::memory_order_release);
   return true;
 }
@@ -272,6 +325,11 @@ bool Model::TryDeactivateForRefresh() {
   std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_, std::try_to_lock);
   if (!lifecycle_lock.owns_lock()) {
     return false;
+  }
+  for (const auto* variant : Variants()) {
+    if (variant->HasPreservedLoadedSelection() || variant->IsLoaded() || variant->active_downloads_.load() != 0) {
+      return false;
+    }
   }
 
   Deactivate();
@@ -331,24 +389,100 @@ bool Model::CompareBestFirst(const Model& a, const Model& b) {
   return CompareModelsForSort(a, b);
 }
 
-void Model::SelectDefaultVariant() {
+bool Model::SelectDefaultVariant(const std::function<bool(const Model&)>& is_eligible,
+                                 bool preserve_explicit_selection) const {
   if (!IsContainer()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
              "SelectDefaultVariant called on a non-container Model; use MakeContainer first");
   }
 
   std::lock_guard<std::mutex> lock(state_mutex_);
+  default_variant_eligibility_ = is_eligible;
+  return SelectDefaultVariantLocked(default_variant_eligibility_, preserve_explicit_selection);
+}
 
+bool Model::SelectDefaultVariantLocked(const std::function<bool(const Model&)>& is_eligible,
+                                       bool preserve_explicit_selection) const {
+  const auto* selected = selected_variant_.load(std::memory_order_acquire);
+  const bool preserve_selection =
+      preserve_explicit_selection &&
+      (selection_is_explicit_ || selected == loading_variant_ || selected->active_downloads_.load() != 0 ||
+       selected->HasPreservedLoadedSelection() || selected->IsLoaded());
+
+  Model* best_eligible = nullptr;
+  Model* best_cached = nullptr;
   for (auto& v : variants_) {
+    if (is_eligible && !is_eligible(*v)) {
+      continue;
+    }
+
+    if (!best_eligible) {
+      best_eligible = v.get();
+    }
+
     if (v->IsCached()) {
-      selection_is_explicit_ = false;
-      selected_variant_.store(v.get(), std::memory_order_release);
-      return;
+      best_cached = v.get();
+      break;
     }
   }
 
+  has_eligible_default_variant_ = best_eligible != nullptr;
+  if (preserve_selection) {
+    return false;
+  }
+
   selection_is_explicit_ = false;
-  selected_variant_.store(variants_.front().get(), std::memory_order_release);
+  selected_variant_.store(best_cached ? best_cached : (best_eligible ? best_eligible : variants_.front().get()),
+                          std::memory_order_release);
+  return true;
+}
+
+bool Model::HasEligibleDefaultVariant() const {
+  std::lock_guard lock(state_mutex_);
+  return has_eligible_default_variant_;
+}
+
+void Model::SetDefaultVariantRefresh(std::function<void()> refresh) {
+  std::lock_guard lock(state_mutex_);
+  default_variant_refresh_ = std::move(refresh);
+}
+
+bool Model::PreserveLoadedSelection(bool preserve) {
+  if (Model* selected = selected_variant_.load(std::memory_order_acquire)) {
+    return selected->PreserveLoadedSelection(preserve);
+  }
+
+  return model_load_manager_->PreserveLoadedSelection(Id(), LocalPathSnapshot(), preserve);
+}
+
+bool Model::HasPreservedLoadedSelection() const {
+  return model_load_manager_->HasPreservedLoadedSelection(Id(), LocalPathSnapshot());
+}
+
+void Model::RefreshDefaultVariant() const {
+  if (!IsContainer()) {
+    return;
+  }
+
+  std::function<void()> refresh;
+  {
+    std::lock_guard lock(state_mutex_);
+    refresh = default_variant_refresh_;
+  }
+
+  if (refresh) {
+    refresh();
+    std::lock_guard lock(state_mutex_);
+    SelectDefaultVariantLocked(default_variant_eligibility_, true);
+
+    if (!has_eligible_default_variant_ && !selection_is_explicit_ &&
+        selected_variant_.load(std::memory_order_acquire) != loading_variant_ &&
+        !selected_variant_.load(std::memory_order_acquire)->HasPreservedLoadedSelection() &&
+        !selected_variant_.load(std::memory_order_acquire)->IsLoaded()) {
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
+               "model has no variant with an available execution provider; call DownloadAndRegisterEps first");
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -409,7 +543,8 @@ bool Model::IsCached() const {
   if (external_registration_) {
     std::error_code ec;
     return std::filesystem::is_directory(local_path_, ec) &&
-           std::filesystem::is_regular_file(std::filesystem::path(local_path_) / "genai_config.json", ec);
+           (std::filesystem::is_regular_file(std::filesystem::path(local_path_) / "genai_config.json", ec) ||
+            std::filesystem::is_regular_file(std::filesystem::path(local_path_) / "component_manifest.json", ec));
   }
 
   return active_ && cached_;
@@ -420,14 +555,52 @@ bool Model::IsLoaded() const {
     return sv->IsLoaded();
   }
 
-  if (!active_) {
-    return false;
+  return active_ && model_load_manager_->IsModelLoaded(*this);
+}
+
+Model* Model::SelectedLeaf() const {
+  if (Model* sv = selected_variant_.load(std::memory_order_acquire)) {
+    return sv->SelectedLeaf();
+  }
+  return const_cast<Model*>(this);
+}
+
+std::shared_ptr<void> Model::AcquireNonGenerativeRuntime() {
+  if (IsContainer()) {
+    Model* selected;
+    {
+      std::lock_guard lifecycle_lock(lifecycle_mutex_);
+      selected = selected_variant_.load(std::memory_order_acquire);
+    }
+    return selected->AcquireNonGenerativeRuntime();
   }
 
-  // ModelLoadManager owns the authoritative loaded-instance map. The pointer is set at
-  // construction and never reassigned, so querying it here stays in sync with paths that
-  // bypass Model::Load/Unload (e.g., Manager::Shutdown -> ModelLoadManager::UnloadAll).
-  return model_load_manager_->GetLoadedModel(Info().model_id, LocalPathSnapshot()) != nullptr;
+  std::unique_lock lifecycle_lock(lifecycle_mutex_);
+  if (!active_ || unregistering_)
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
+             "model is no longer registered");
+  if (!IsCached())
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
+             "model must be cached before loading");
+  return model_load_manager_->AcquireNonGenerativeRuntime(
+      *this, [&] { lifecycle_lock.unlock(); });
+}
+
+std::shared_ptr<void> Model::AcquireLoadedNonGenerativeRuntime() {
+  if (IsContainer()) {
+    Model* selected;
+    {
+      std::lock_guard lifecycle_lock(lifecycle_mutex_);
+      selected = selected_variant_.load(std::memory_order_acquire);
+    }
+    return selected->AcquireLoadedNonGenerativeRuntime();
+  }
+
+  std::lock_guard lifecycle_lock(lifecycle_mutex_);
+  if (!active_ || unregistering_)
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
+             "model is no longer registered");
+  return model_load_manager_->AcquireLoadedNonGenerativeRuntime(*this);
 }
 
 // ---------------------------------------------------------------------------
@@ -435,6 +608,7 @@ bool Model::IsLoaded() const {
 // ---------------------------------------------------------------------------
 
 void Model::Download(std::function<int(float)> progress_cb) {
+  RefreshDefaultVariant();
   if (Model* sv = selected_variant_.load(std::memory_order_acquire)) {
     sv->Download(std::move(progress_cb));
     return;
@@ -460,12 +634,11 @@ void Model::Download(std::function<int(float)> progress_cb) {
     return;
   }
 
-  // Already cached (scanner found the model on disk during catalog construction).
-  // No need to re-derive the path via DownloadManager — local_path_ is authoritative.
+  RefreshCachedState();
   bool already_cached;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    already_cached = cached_.load() && !local_path_.empty();
+    already_cached = cached_.load();
   }
 
   if (already_cached) {
@@ -482,8 +655,6 @@ void Model::Download(std::function<int(float)> progress_cb) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     local_path_ = std::move(path);
   }
-  // local_path_ must be published before cached_ flips true: readers gate on IsCached()
-  // and this release store guarantees they observe the completed path. Do not reorder.
   cached_.store(true);
 }
 
@@ -492,7 +663,110 @@ const std::string& Model::GetPath() const {
     return sv->GetPath();
   }
 
-  return local_path_;
+  return LocalPath();
+}
+
+const std::string& Model::LocalPath() const {
+  std::lock_guard lock(state_mutex_);
+  if (published_paths_.empty() || published_paths_.front() != local_path_) {
+    published_paths_.push_front(local_path_);
+  }
+  return published_paths_.front();
+}
+
+Model Model::CaptureExecutionModel(std::unique_ptr<LoadedSelectionReservation>* reservation) const {
+  RefreshDefaultVariant();
+  if (IsContainer()) {
+    if (!reservation) {
+      return selected_variant_.load(std::memory_order_acquire)->CaptureExecutionModel();
+    }
+
+    std::lock_guard lifecycle_lock(lifecycle_mutex_);
+    Model* selected;
+    {
+      std::lock_guard state_lock(state_mutex_);
+      selected = selected_variant_.load(std::memory_order_acquire);
+      loading_variant_ = selected;
+    }
+
+    ScopeGuard loading_guard([this]() noexcept {
+      std::lock_guard state_lock(state_mutex_);
+      loading_variant_ = nullptr;
+    });
+    return selected->CaptureExecutionModel(reservation);
+  }
+
+  std::lock_guard lifecycle_lock(lifecycle_mutex_);
+  if (!active_ || unregistering_) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model is no longer registered");
+  }
+
+  std::lock_guard state_lock(state_mutex_);
+  Model snapshot(*info_, local_path_, *download_manager_, *model_load_manager_, external_registration_);
+  snapshot.cached_.store(cached_.load(std::memory_order_acquire), std::memory_order_release);
+  if (reservation) {
+    *reservation = model_load_manager_->ReserveLoadedSelection(info_->model_id, local_path_);
+  }
+  return snapshot;
+}
+
+void Model::UpdateCachedState(std::string local_path) {
+  std::unique_lock lifecycle_lock(lifecycle_mutex_, std::try_to_lock);
+  if (!lifecycle_lock.owns_lock() || !active_ || external_registration_ || active_downloads_.load() != 0 ||
+      HasPreservedLoadedSelection() || IsLoaded()) {
+    return;
+  }
+
+  std::lock_guard state_lock(state_mutex_);
+  if (local_path_ == local_path) {
+    return;
+  }
+
+  local_path_ = std::move(local_path);
+  cached_.store(!local_path_.empty(), std::memory_order_release);
+}
+
+void Model::RefreshCachedState() {
+  if (Model* selected = selected_variant_.load(std::memory_order_acquire)) {
+    selected->RefreshCachedState();
+    return;
+  }
+
+  std::lock_guard lifecycle_lock(lifecycle_mutex_);
+  if (!active_ || unregistering_) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model is no longer registered");
+  }
+  if (external_registration_) {
+    return;
+  }
+
+  if (cached_) {
+    std::lock_guard state_lock(state_mutex_);
+    if (download_manager_->IsCompletedModelPath(local_path_)) {
+      return;
+    }
+  }
+
+  auto path = download_manager_->GetCompletedModelCachePath(*info_);
+  std::lock_guard state_lock(state_mutex_);
+  local_path_ = std::move(path);
+  cached_.store(!local_path_.empty(), std::memory_order_release);
+}
+
+void Model::ForgetCachedState() {
+  if (Model* selected = selected_variant_.load(std::memory_order_acquire)) {
+    selected->ForgetCachedState();
+    return;
+  }
+
+  std::lock_guard lifecycle_lock(lifecycle_mutex_);
+  if (external_registration_) {
+    return;
+  }
+
+  std::lock_guard state_lock(state_mutex_);
+  cached_.store(false, std::memory_order_release);
+  local_path_.clear();
 }
 
 std::string Model::LocalPathSnapshot() const {
@@ -500,13 +774,26 @@ std::string Model::LocalPathSnapshot() const {
   return local_path_;
 }
 
-void Model::Load(ExecutionProvider ep) {
-  if (Model* sv = selected_variant_.load(std::memory_order_acquire)) {
-    sv->Load(ep);
+void Model::Load(ExecutionProvider ep, std::optional<std::string_view> expected_path) {
+  RefreshDefaultVariant();
+  if (IsContainer()) {
+    std::lock_guard lifecycle_lock(lifecycle_mutex_);
+    Model* sv;
+    {
+      std::lock_guard state_lock(state_mutex_);
+      sv = selected_variant_.load(std::memory_order_acquire);
+      loading_variant_ = sv;
+    }
+
+    ScopeGuard loading_guard([this]() noexcept {
+      std::lock_guard state_lock(state_mutex_);
+      loading_variant_ = nullptr;
+    });
+    sv->Load(ep, expected_path);
     return;
   }
 
-  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+  std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
 
   if (!active_ || unregistering_) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model is no longer registered");
@@ -524,6 +811,12 @@ void Model::Load(ExecutionProvider ep) {
   // LoadModel is idempotent — it returns kModelAlreadyLoaded if the id is already
   // in the load manager's map, so no need for a local short-circuit.
   const auto path = LocalPathSnapshot();
+  RequireSelectedArtifact(path, expected_path);
+  if (info.task == "text-ranking" || info.task == "typed-decision") {
+    model_load_manager_->AcquireNonGenerativeRuntime(
+        *this, [&] { lifecycle_lock.unlock(); });
+    return;
+  }
   auto result = model_load_manager_->LoadModel(path, Info().model_id, ep);
 
   if (result.status == ModelLoadManager::LoadStatus::kModelNotFound) {
@@ -532,21 +825,27 @@ void Model::Load(ExecutionProvider ep) {
 }
 
 void Model::Unload() {
-  if (Model* sv = selected_variant_.load(std::memory_order_acquire)) {
+  if (IsContainer()) {
+    std::lock_guard lifecycle_lock(lifecycle_mutex_);
+    auto* sv = selected_variant_.load(std::memory_order_acquire);
     sv->Unload();
     return;
   }
 
   std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+  if (Info().task == "text-ranking" || Info().task == "typed-decision") {
+    model_load_manager_->UnloadNonGenerativeRuntime(*this);
+    return;
+  }
 
   // Path qualification lets a retired handle clean up its own instance without unloading a later registration that
   // reused the same model ID at a different path. UnloadModel is idempotent when no matching instance is loaded.
   model_load_manager_->UnloadModel(Info().model_id, LocalPathSnapshot());
 }
 
-void Model::RemoveFromCache() {
+void Model::RemoveFromCache(std::optional<std::string_view> expected_path) {
   if (Model* sv = selected_variant_.load(std::memory_order_acquire)) {
-    sv->RemoveFromCache();
+    sv->RemoveFromCache(expected_path);
     return;
   }
 
@@ -565,6 +864,7 @@ void Model::RemoveFromCache() {
   }
 
   const auto path = LocalPathSnapshot();
+  RequireSelectedArtifact(path, expected_path);
 
   if (IsLoaded()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "cannot remove a loaded model from cache; unload it first");
@@ -572,7 +872,6 @@ void Model::RemoveFromCache() {
 
   download_manager_->RemoveModelFromCache(Info(), path, *model_load_manager_);
 
-  // Turn off the published state before tearing down the backing string (mirror of Download's ordering).
   cached_.store(false);
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -633,7 +932,11 @@ void Model::BeginUnregister() {
     lifecycle_mutex_.unlock();
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model is no longer registered");
   }
-
+  if (model_load_manager_->IsModelLoading(*this)) {
+    lifecycle_mutex_.unlock();
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
+             "cannot unregister model while it is loading");
+  }
   unregistering_ = true;
 }
 
@@ -708,6 +1011,20 @@ const StaticIOCache& ChatCompletionIO() {
   return cache;
 }
 
+const StaticIOCache& NonGenerativeIO() {
+  static const StaticIOCache cache = [] {
+    StaticIOCache c;
+    c.input_items.push_back(std::make_unique<TextItem>(
+        "", FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON));
+    c.output_items.push_back(std::make_unique<TextItem>(
+        "", FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON));
+    c.input_ptrs.push_back(c.input_items.front().get());
+    c.output_ptrs.push_back(c.output_items.front().get());
+    return c;
+  }();
+  return cache;
+}
+
 const StaticIOCache& VisionLanguageChatIO() {
   static const StaticIOCache cache = [] {
     StaticIOCache c;
@@ -778,6 +1095,10 @@ Model::IOInfo Model::GetInputOutputInfo() const {
 
   if (task == "automatic-speech-recognition") {
     return IOInfoFromCache(AutomaticSpeechRecognitionIO());
+  }
+
+  if (task == "text-ranking" || task == "typed-decision") {
+    return IOInfoFromCache(NonGenerativeIO());
   }
 
   FL_THROW(FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED,

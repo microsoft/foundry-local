@@ -20,12 +20,20 @@ and streaming across languages, see [Inference with the Foundry Local SDK](../IN
 
 ## Features
 
+For Azure ML registries, see the short [registry catalog example](examples/azure_registry_catalog/main.cc).
+Run `az login` first; registry access requires native API v4 or newer and defaults to `azure_cli`
+credentials (`workload_identity` is also supported).
+The example downloads and loads `qwen2.5-0.5b` from `azureml-dev`, sends one chat prompt,
+and unloads it. Review the model license before running; adjust the registry/model names as needed.
+
 - **Model catalog** -- discover model aliases, variants, cached models, and loaded models
 - **Model lifecycle** -- download, load, unload, remove, and register local model assets
 - **Chat** -- stateful chat sessions, including text-only `coding` models, with streaming and per-request settings
 - **Tool calling** -- session-scoped and request-scoped tool definitions, plus typed tool call/result items
 - **Embeddings** -- single and batch `std::vector<float>` helpers
 - **Audio** -- offline and real-time streaming audio transcription
+- **Ranking and typed decisions** -- native `RankingSession` and
+  `DecisionSession` APIs for CLM and KEV packages
 - **Execution providers** -- discover, download, and register hardware acceleration on demand
 - **Embedded web service** -- optionally expose an OpenAI-compatible local endpoint
 - **C API** -- a stable ABI for other language bindings and low-level integrations
@@ -159,6 +167,67 @@ strong/weak archive isolation, private transport symbols in internal tests, and 
 calls through the public fixture API.
 ELF checks inspect external definitions only: local symbols retained in `.dynsym`
 by GCC compatibility objects are not public exports.
+### Native non-generative packages
+
+When the web service is enabled, `POST /catalogs/local/v1/rank` and
+`POST /catalogs/local/v1/systemone`
+resolve the request `model` as a local-catalog ID or alias. Multi-component
+packages use the metadata described in
+[`docs/non-generative-packages.md`](docs/non-generative-packages.md). Runtime
+caches are isolated by canonical model identity and provider; active requests
+hold lifecycle ownership and block unload. Each loaded typed runtime executes
+session construction and requests on one dedicated thread so provider and
+session ownership stay on the same execution thread. Requests resolve a
+registered local-catalog model ID or alias:
+
+```bash
+curl -s http://127.0.0.1:5272/catalogs/local/v1/rank \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"clm","context":{"text":"sample"},"question":"Select","answers":["first","second"],"temperature":1}'
+
+curl -s http://127.0.0.1:5272/catalogs/local/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"kev","state":"sample","questions":{"q":{"type":"noul","instructions":"Is this valid?"}}}'
+```
+
+Missing fallback configuration is reported as HTTP 503. Invalid contracts,
+tasks, criteria, or token bounds are HTTP 400. This bounded integration does
+not add remote catalog submission.
+Until the corresponding ORT GenAI package is published, configure this branch
+with `--ort_genai_home /path/to/onnxruntime-genai` so the native
+`OgaConfig`-based `NonGenerativeSession` API is available.
+
+Cached catalog models can also be used directly without starting the web
+service. The normal lifecycle uses the same model-owned manager as other
+tasks: load the model, create a task session, process requests, destroy the
+session, and unload the model. Session construction requires the selected
+artifact to be loaded and only acquires a lease on that model-owned runtime.
+
+```cpp
+clm_model.Load();
+{
+  foundry_local::RankingSession ranking(clm_model);
+  const auto ranked = ranking.RankJson(R"({
+    "context":{"weather":"heavy rain"},
+    "question":"Which activity is more suitable?",
+    "answers":["Have a picnic outdoors","Visit an indoor museum"]
+  })");
+}
+clm_model.Unload();
+```
+
+The session already selects the model. The JSON `model` field may be omitted;
+a matching bound model ID or alias is accepted, while a different model is
+rejected rather than routed elsewhere. Temperature precedence is JSON value,
+then request options, then session defaults. Ordinary text items containing
+JSON are accepted; responses retain the compatibility OpenAI-JSON text tag.
+These are Foundry task payloads, not standard OpenAI request schemas.
+
+The SDK methods use the same payload and response shapes as
+`POST /catalogs/local/v1/rank` and
+`POST /catalogs/local/v1/systemone`. The C ABI remains unchanged: all language
+bindings use the existing `flSession`, `flRequest`, `flResponse`, and JSON
+text-item contract.
 
 ## Build From Source
 
@@ -263,23 +332,63 @@ of a dependency performance regression.
 
 Structured tool turns on both Engine and Generator use one immutable `ToolCallPlan` for declaration
 admission, call-name selection, original-schema validation, and batch acceptance.
-The model emits a nonempty canonical JSON array inside its published tool
+When the tokenizer's rendered probes qualify a native XML or tagged-JSON tool
+protocol, automatic, required, and named choices retain that protocol on either
+backend without implicit whole-turn guidance. Template-supported reasoning history
+is preserved alongside assistant calls and correlated tool results so serial
+continuations retain their context. Original-schema validation still applies
+before calls are published. Function argument history uses the same 64-level JSON
+nesting limit as generated calls, checked before DOM parsing and prompt projection.
+Native activation also requires the effective opening and closing markers to match
+the qualified tokenizer markers; overriding either boundary retains canonical
+projection. Native history arguments are literal-tokenized, including object keys,
+and their escaping follows the template's actual raw or JSON serialization.
+Raw rendered NUL bytes are rejected before tokenizer entry; JSON-escaped NUL values
+remain lossless.
+User-defined schema dictionary keys are protected as well, while structural fields,
+required-name membership, and rendered schema references retain their meaning.
+Native XML requires representable function and parameter names. Semantic constraints
+such as `minLength` do not change string transport eligibility. The original schema
+validates every decoded batch before publication. Ambiguous string/non-string XML
+values are rejected rather than guessed. Supported schemas or argument values that
+cannot be represented losslessly in XML may use bounded native tagged-JSON recovery.
+Native decoders reuse the request's original plan, including forced names and
+serial-call limits, rather than compiling a separate schema authority.
+Protocol selection uses the loaded Engine's cached guidance capability. If native
+XML cannot represent a schema, a qualified tagged-JSON protocol is preferred;
+otherwise canonical guidance requires reported support before generation starts.
+Unsupported combinations fail before invoking the generator. Older GenAI packages
+without the capability getter cannot enable this native-schema guided fallback;
+ordinary native calls and their bounded native correction remain unguided.
+String-or-container offers such as Copilot's `paths` do not disable otherwise
+representable native calls. An unambiguous XML string remains a string; a body
+valid as both string and container is rejected, not assigned a guessed type.
+Tagged JSON carries either type explicitly for the same original schema.
+
+This is protocol infrastructure, not production coding-agent qualification for every
+model/backend/runtime combination. XML-only backends without guidance reject
+ambiguous string/null offers before generation unless a separately qualified
+tagged-JSON protocol is available. Nullable schema rendering alone does not remove
+that admission limit. Full coding/error/repair qualification and rollout remain
+separate work; deterministic protocol tests do not establish production readiness.
+
+Otherwise, the model emits a nonempty canonical JSON array inside its published tool
 markers, for example:
 
 ```json
 [{"name":"edit","parameters":{"path":"main.py","new_str":"print(\"hello\")\n"}}]
 ```
 
-This replaces the model's native XML argument protocol; callers continue using
+This canonical path replaces the model's native argument protocol; callers continue using
 the ordinary Chat Completions, Responses, or SDK tool APIs. Arguments are never
 coerced, repaired, default-filled, or guessed from XML text.
 
 **Generation and validation have different responsibilities.** Structural Lark
 guidance restricts JSON syntax, the canonical envelope, declared/forced tool names,
 and serial versus parallel calls. It preserves arbitrary argument property order,
-JSON structural whitespace, and standard string escapes, including printable Unicode escapes. It does
-not use the runtime's JSON Schema-to-grammar projection: a mask must not turn a
-valid argument spelling into a different value to satisfy a compiler limitation.
+JSON structural whitespace (bounded formatting runs), and standard string escapes,
+including printable Unicode escapes. It does not use the runtime's JSON Schema-to-grammar
+projection: a mask must not turn a valid argument spelling into a different value to satisfy a compiler limitation.
 The unchanged original parameter schema is validated with jsoncons before any
 call in the batch is published. Structural guidance alone does not guarantee
 schema compliance or that the model chose the user's intended argument value.
@@ -310,7 +419,7 @@ boundary exemplars use their actual token identities. This separation preserves
 multiline code, backslashes, Unicode, bracket-prefixed strings, and literal
 tool/reasoning marker text.
 
-Automatic structured tool turns use whole-turn guidance rather than region guidance, so a
+Non-native automatic structured tool turns use whole-turn guidance rather than region guidance, so a
 marker mentioned in scratchpad text cannot prematurely activate argument decoding.
 Whole-turn guidance disables speculative drafts; qualify its performance as well
 as correctness with the intended model. Region-only masks cannot enforce the
@@ -322,7 +431,7 @@ background coding-agent compaction. The capacity watchdog bounds stalled capacit
 not total queue time; queued requests remain cancelable and do not expire merely
 because another healthy local generation lasts more than 30 seconds.
 
-An invalid uncommitted call gets at most one guided retry with a bounded schema
+An invalid uncommitted call gets at most one retry with a bounded schema
 diagnostic and the remaining output-token budget. Already streamed text/reasoning
 retains its exact token prefix and is not published twice. No retry is allowed
 after a tool call was published, cancellation, truncation, stop-sequence
@@ -330,11 +439,38 @@ interruption, or incompatible explicit/raw guidance. Rejected and interrupted
 argument payloads never become assistant text. Exhaustion is an explicit error,
 not an empty successful response.
 
+Native recovery does not enable guidance. A private retry
+opens a mandatory native tagged-JSON scope using the published tool-opening token.
+Only that trusted scope may finish at a backend-confirmed natural end without a
+generated tool-closing marker; the complete JSON batch must satisfy the original
+schemas, selected tool names, and call count. Ordinary output still requires
+token-owned tool boundaries. Required native turns that omit a tool call can
+retain their entire exact output prefix before this single corrective attempt.
+Private native correction uses Qwen's existing `name`/`arguments` envelope;
+envelopes containing extra members remain invalid. Neither malformed JSON nor
+argument values are repaired or coerced.
+
 Recovery also shares implicit classic Generator output limits; it cannot acquire a
 fresh default allowance or use the retained conversation's full context as an output
 budget. Engine text turns remain uncapped when the caller leaves their limit unset.
 
-Qualification requires both protocol fidelity and the **real Copilot CLI** coding
+General-chat function qualification is separate from coding-agent qualification. With a locally registered model
+already loaded, select the ordinary chat cases explicitly:
+
+```bash
+python sdk_v2/cpp/test/manual/tool_call_gate.py \
+  --endpoint http://127.0.0.1:5273/catalogs/local/v1 --model YOUR_MODEL_ID \
+  --case chat_function_round_trip --case chat_tool_error --case chat_typed_arguments \
+  --case plain_answer_auto --case responses_chat_function_round_trip \
+  --output-dir sdk_v2/cpp/build/chat-function-gate
+```
+
+These cases preserve the caller's tool set and automatic selection, correlate real call IDs with results, and check
+the final answer. Chat Completions runs both streaming modes; the Responses round trip is nonstreaming.
+Also verify retained typed SDK sessions and fresh processes with the intended runtime packages. Passing these
+cases does not certify every schema/control combination, a released package, or coding-agent behavior.
+
+Coding-agent qualification requires both protocol fidelity and the **real Copilot CLI** coding
 workflow, not just an offline harness self-test. With the server already running:
 
 ```powershell
@@ -362,12 +498,55 @@ The protocol gate also checks optional-property ordering through nonstreaming
 `/responses`, requiring a completed response and completed function calls.
 It checks ordinary function calls with a raw patch descriptor enabled in both
 streaming and nonstreaming Chat Completions.
+The `failed_tool_recovery_auto` case executes a genuinely failing `multiply(7,9)`
+callback, retains the identical tools and default automatic selection, and requires
+a Python final response instead of another tool call. It statically checks the
+function and expected test without executing model-generated code. Run it alone
+with `--case failed_tool_recovery_auto`; a short public-prompt pass does not qualify
+the real CLI's system prompt, and removing tools on recovery does not qualify either gate.
 Qualification applies to the model, backend, platform, and exact native binaries
 recorded for the run. Scripted Generator regressions do not substitute for a
 trained Generator model gate, and these text-only workflows do not qualify
 multimodal input. Rebuilt release artifacts must pass the same gates independently.
 
 ## Quick Start
+
+In-process execution is the default. Call `config.SetUseSharedHost(true)` before constructing `Manager` to route
+the same model/session APIs through the native host shipped beside the runtime. Metadata, discovery and model downloads
+do not start it; execution, cache removal, EP download/registration or `StartWebService()` starts or joins a compatible host.
+Cache removal always runs in the host so it cannot race a newly started host loading the same weights.
+Compatible applications must use the same Foundry native build and IPC protocol, platform, and effective catalog,
+data/cache, provider and web configuration. Logs directory/level, effective telemetry settings and additional settings
+other than `UserAgent` also separate hosts. Dependency file hashes and packaging differences do not separate clients
+into different hosts.
+The first starter selects the host's runtime; its files are verified at launch, and that runtime serves all attached
+clients. Joining a host does not replace its runtime with the joining client's local dependencies.
+
+The host inherits the first starter's environment, working directory and application identity; later clients do not
+reconfigure them. Environment-derived settings resolved into the compatibility profile, including telemetry, still
+affect sharing. Linux shared hosting requires kernel 5.3+ with `pidfd_open` permitted by the container/seccomp policy,
+and GNU build IDs in the Foundry, ORT and GenAI runtime modules.
+
+Destroying or shutting down a hosted manager releases only that client. The host drains admitted work and exits after
+the final owner and a five-second reconnect grace. Keep a manager alive while using its HTTP endpoint: HTTP connections
+are not owners. Explicit model unload remains shared and rejects in-use models; web-service Stop rejects other owners
+or active HTTP work. Hosted mode never silently falls back to in-process execution.
+
+The host admits up to 64 connected clients and 64 concurrent IPC operations across clients. Excess operations return
+an error without replay; callers may retry after work completes. Each connection allows 128 outstanding calls and
+256 MiB per encoded message and across pending initial requests. Exceeding an inbound transport limit closes that
+connection, not the host. Large live inputs should be split into streaming messages. These are admission and wire
+limits, not quotas on loaded models, decoded items or session history.
+Session and preflight disposal bypass the execution-worker limit and use a serialized reserved call slot with
+small, independently bounded requests, so saturation cannot silently orphan a client's native resources.
+
+Model selection checks the model ID, catalog metadata and canonical path, not the contents of every model file.
+Keep model files immutable while loaded. To replace weights, unload and register the replacement at a new path;
+overwriting files in place is not a supported revision mechanism.
+
+An embedded HTTP `/shutdown` request signals shutdown and returns before service teardown. Its SDK owner must
+observe `IsShutdownRequested()` and call `Shutdown()` or destroy the manager to finish releasing the service.
+Shared hosts reject this endpoint; their teardown follows SDK ownership instead.
 
 Include the C++ wrapper and link the `foundry_local` shared library. The example below
 uses a catalog model, downloading it on first use:
@@ -597,6 +776,50 @@ for (const std::string& endpoint : manager.GetWebServiceEndpoints()) {
 manager.StopWebService();
 ```
 
+Model management accepts exact versioned model IDs as well as legacy aliases:
+`GET /models/load/{name}` and `GET /models/unload/{name}` use the public catalog;
+`GET /catalogs/local/models/load/{name}` and `GET /catalogs/local/models/unload/{name}` use the local catalog.
+Encode the entire name as one URL path segment (for example, `publisher/model:2` becomes `publisher%2Fmodel%3A2`).
+The service percent-decodes once, preserves literal `+`, and resolves an exact ID before falling back to an alias.
+Loading an exact variant does not change its alias group's selected variant. Unload still refuses models held by
+live native sessions.
+`GET /models/loaded` and `GET /catalogs/local/models/loaded` list loaded variant IDs from their respective catalogs,
+including loaded non-selected variants. A matching ID at a different artifact path is not considered loaded.
+Adding `?details=true` to either loaded-model route instead returns an array of authoritative
+`{"model_id": "...", "model_path": "...", "context_length": 1024}` states, qualified by the selected catalog
+and artifact path. It only observes loaded instances: it does not load weights, create sessions, or fetch metadata.
+Unknown context limits are omitted. Without `details=true`, the legacy array of ID strings is unchanged.
+`GET /status` advertises `"artifact_qualified_model_management": true` when these native path-qualified management
+semantics are available. HTTP model-management clients should check this capability before relying on path-qualified
+readiness or management requests against an older native library.
+
+Load and unload requests optionally accept the `expected_model_path` query parameter. Encode the filesystem path as a
+query value (spaces may be `%20` or `+`; encode literal `+`, `%`, `&`, and `#`). The service decodes exactly once,
+canonicalizes the expected and host-resolved cached/BYOM paths, and compares them using native model-loader identity
+rules before loading, reusing, or unloading weights. Weak canonicalization permits unloading after artifact files
+or their directory have been removed. A mismatch returns HTTP 409 without changing an existing load; a malformed value
+returns HTTP 400. Callers omitting this parameter retain the legacy behavior.
+Shared-serving clients should always supply their selected native `Model::GetPath()` / SDK `Model::path()` value:
+another metadata client can unregister/re-register an ID while a running host still holds its old catalog snapshot.
+This is a path precondition, not detection of weight-file changes at the same path.
+
+Successful load responses retain `status` (`loaded` or `already_loaded`) and also return the resolved `model_id`
+and authoritative filesystem `model_path` from the loaded instance. Clients should verify both ID and path before
+binding to that host; registration metadata URI is not an artifact-path contract.
+For Generator backends, `context_length` reports the configured total input-plus-output token window used by
+inference (`model.context_length`, falling back to legacy `search.max_length`). Generator explicitly overrides
+native `max_length` per request, so a lower artifact `search.max_length` is not an additional ceiling.
+This is read from the loaded instance, qualified by model ID and artifact path, without creating a session.
+It is not a catalog maximum or an independent input/output cap: clients must reserve their requested output tokens
+within that window. For Engine backends, `context_length` comes from the existing loaded Engine's native
+`MaxRequestLength` capability, also used by session preflight. Observing this cached value creates no request or
+session. Unknown limits are omitted rather than guessed; the response does not negotiate profiles or verify changes
+to files at the same artifact path.
+
+`POST /shutdown` returns `{"status":"shutting_down"}`, rejects new loads, and cancels tracked sessions.
+The HTTP worker only requests shutdown: a standalone host must observe `Manager::IsShutdownRequested()` and release
+the manager on its owner thread, which stops the service, drains sessions, and unloads models.
+
 Streaming chat completions, Responses, and audio transcriptions cancel their active inference when the SSE client
 disconnects. The service sends SSE keepalive comments during token silence so a dropped connection can be detected
 without waiting for the next token. Undrained streams are limited to 1 MiB of buffered events; exceeding the limit
@@ -620,6 +843,7 @@ The build produces these example executables in the build output directory:
 | `tool_calling_example` | Tool definitions, tool-result turns, and streaming tool calls |
 | `embeddings_example` | Single and batch embeddings with cosine similarity |
 | `realtime_audio_example <audio_file_path>` | PCM streaming input and streaming transcription output |
+| `kev_decision_example <package_path>` | Run a typed KEV decision package through Foundry Local Core |
 
 The source for each is under [examples/](examples/). `basic_chat_example` honors
 `FOUNDRY_LOCAL_SAMPLE_CACHE_DIR` to use an existing model-cache location.
@@ -663,6 +887,18 @@ sdk_v2/cpp/
 - [Runtime loading behavior](docs/OrtRuntimeLoading.md)
 - [Item data ownership](docs/ItemDataOwnershipDesign.md)
 - [C++ port guide](docs/CppPortGuide.md)
+
+## Non-generative ranking and decisions
+
+The CLM ranking and KEV decision routes translate their existing JSON contracts
+to the public ORT GenAI `NonGenerativeSession` JSON boundary. Rendering,
+tokenization, tensor preparation, pooling, scoring, and typed result
+construction are owned by ORT GenAI; Foundry only performs contract
+translation. Runtime provider selection and provider options come from each
+package's `genai_config.json`. Package runtimes are cached per canonical
+catalog identity and evicted by model unload; bounded model-specific caches
+remain private to ORT GenAI.
+The HTTP request and response schemas are unchanged.
 
 ## License
 

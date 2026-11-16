@@ -8,7 +8,6 @@
 #include "model.h"
 #include "model_info.h"
 #include "telemetry/telemetry.h"
-#include "version.h"
 
 #include <foundry_local/foundry_local_c.h>
 #include <fmt/format.h>
@@ -16,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -132,15 +132,6 @@ void RemoveLegacyLocalEntries(std::vector<ModelInfo>& model_infos) {
   });
 }
 
-void RemoveIncompatibleModels(std::vector<ModelInfo>& model_infos) {
-  std::erase_if(model_infos, [](const ModelInfo& info) {
-    const auto* minimum_version =
-        info.GetPropertyStr(FOUNDRY_LOCAL_MODEL_PROP_MIN_FL_VERSION_STR);
-    return minimum_version && !minimum_version->empty() &&
-           !IsFoundryLocalVersionCompatible(FOUNDRY_LOCAL_VERSION, *minimum_version);
-  });
-}
-
 }  // namespace
 
 AzureModelCatalog::AzureModelCatalog(std::vector<std::pair<std::string, std::optional<std::string>>> catalog_urls,
@@ -150,11 +141,10 @@ AzureModelCatalog::AzureModelCatalog(std::vector<std::pair<std::string, std::opt
                                      ILogger& logger,
                                      bool cache_only,
                                      ITelemetry& telemetry)
-    : BaseModelCatalog(catalog_urls.empty() ? kDefaultCatalogUrl : catalog_urls.front().first, logger),
+    : RemoteModelCatalog(catalog_urls.empty() ? kDefaultCatalogUrl : catalog_urls.front().first,
+                         CatalogType::kPublic, std::move(model_factory), ep_detector, logger),
       catalog_urls_(std::move(catalog_urls)),
       cache_dir_(std::move(cache_dir)),
-      model_factory_(std::move(model_factory)),
-      ep_detector_(ep_detector),
       logger_(logger),
       cache_only_(cache_only),
       telemetry_(telemetry) {
@@ -171,7 +161,7 @@ AzureModelCatalog::~AzureModelCatalog() = default;
 
 std::unique_ptr<ICatalogClient> AzureModelCatalog::CreateCatalogClient(const std::string& url,
                                                                        const std::string& filter) const {
-  return MakeCatalogClient(url, filter, ep_detector_, logger_, cache_dir_);
+  return MakeCatalogClient(url, filter, CatalogDevices(), logger_, cache_dir_);
 }
 
 AzureModelCatalog::CatalogResult AzureModelCatalog::GetLiveCatalogOrLocalSnapshot(
@@ -218,21 +208,14 @@ AzureModelCatalog::CatalogResult AzureModelCatalog::GetLiveCatalogOrLocalSnapsho
   };
 }
 
-std::vector<Model> AzureModelCatalog::CreateModelsWithLocalPaths(const std::vector<ModelInfo>& model_infos,
-                                                                 const LocalModels& local_models) const {
-  std::vector<Model> models;
-  models.reserve(model_infos.size());
-
-  for (const auto& info : model_infos) {
-    auto local_model = local_models.find(info.model_id);
-    auto local_path = local_model != local_models.end() ? local_model->second : std::string{};
-    models.push_back(model_factory_(ModelInfo(info), std::move(local_path)));
-  }
-
-  return models;
+std::string AzureModelCatalog::GetModelPath(const ModelInfo& info, Query query) const {
+  if (query == Query::History) return {};
+  std::lock_guard lock(paths_mutex_);
+  const auto found = scanned_local_models_.find(info.model_id);
+  return found == scanned_local_models_.end() ? std::string{} : found->second;
 }
 
-std::vector<Model> AzureModelCatalog::FetchModels() const {
+std::vector<ModelInfo> AzureModelCatalog::FetchModelInfos() const {
   logger_.Log(LogLevel::Information, "Getting catalog metadata and locally cached models.");
 
   auto local_models = ScanLocalModels(cache_dir_, logger_);
@@ -245,20 +228,25 @@ std::vector<Model> AzureModelCatalog::FetchModels() const {
   logger_.Log(LogLevel::Information, fmt::format("Found {} locally cached models.", cached_model_ids.size()));
 
   auto catalog_result = GetLiveCatalogOrLocalSnapshot(cached_model_ids);
-  RemoveIncompatibleModels(catalog_result.model_infos);
-  auto models = CreateModelsWithLocalPaths(catalog_result.model_infos, local_models);
-
-  logger_.Log(LogLevel::Information, fmt::format("Populated model info for {} models.", models.size()));
+  std::erase_if(catalog_result.model_infos, [this](const ModelInfo& info) { return !IsModelCompatible(info); });
 
   if (catalog_result.source == CatalogSource::kLive && !catalog_result.model_infos.empty()) {
     CatalogCache cache(cache_dir_, logger_);
     cache.Save(catalog_result.model_infos);
   }
 
-  return models;
+  {
+    std::lock_guard lock(paths_mutex_);
+    scanned_local_models_ = std::move(local_models);
+  }
+  return catalog_result.model_infos;
 }
 
-std::vector<Model> AzureModelCatalog::FetchModelVersions(
+void AzureModelCatalog::RefreshRetainedVariantCache(Model& model) const {
+  model.UpdateCachedState(GetModelPath(model.Info(), Query::Lookup));
+}
+
+std::vector<ModelInfo> AzureModelCatalog::FetchModelVersionInfos(
     const std::string& model_alias,
     const std::string& model_name,
     int max_versions) const {
@@ -274,7 +262,7 @@ std::vector<Model> AzureModelCatalog::FetchModelVersions(
     try {
       auto client = CreateCatalogClient(url, filter.value_or(""));
       auto fetched = client->FetchAllVersionsByAlias(model_alias, model_name, max_versions);
-      RemoveIncompatibleModels(fetched);
+      std::erase_if(fetched, [this](const ModelInfo& info) { return !IsModelCompatible(info); });
       model_infos.insert(model_infos.end(), std::make_move_iterator(fetched.begin()),
                          std::make_move_iterator(fetched.end()));
     } catch (const std::exception& ex) {
@@ -285,20 +273,14 @@ std::vector<Model> AzureModelCatalog::FetchModelVersions(
 
   model_infos = DeduplicateByModelId(std::move(model_infos));
   model_infos = LimitVersionsPerName(std::move(model_infos), max_versions);
-  std::vector<Model> out;
-  out.reserve(model_infos.size());
-  for (auto& info : model_infos) {
-    out.push_back(model_factory_(std::move(info), /*local_path=*/""));
-  }
-
   logger_.Log(LogLevel::Information,
               fmt::format("FetchModelVersions('{}') returned {} variant(s).",
-                          model_alias, out.size()));
+                          model_alias, model_infos.size()));
 
-  return out;
+  return model_infos;
 }
 
-std::vector<Model> AzureModelCatalog::FetchModelsByIds(const std::vector<std::string>& model_ids) const {
+std::vector<ModelInfo> AzureModelCatalog::FetchModelInfosByIds(const std::vector<std::string>& model_ids) const {
   if (model_ids.empty()) {
     return {};
   }
@@ -310,8 +292,11 @@ std::vector<Model> AzureModelCatalog::FetchModelsByIds(const std::vector<std::st
   }
 
   auto local_models = ScanLocalModels(cache_dir_, logger_);
-
-  std::vector<Model> models;
+  {
+    std::lock_guard lock(paths_mutex_);
+    scanned_local_models_ = std::move(local_models);
+  }
+  std::vector<ModelInfo> models;
   // Track which IDs are still unresolved so we can stop calling further
   // endpoints once everything has been found.
   std::vector<std::string> remaining(model_ids);
@@ -324,14 +309,8 @@ std::vector<Model> AzureModelCatalog::FetchModelsByIds(const std::vector<std::st
     try {
       auto client = CreateCatalogClient(url, filter.value_or(""));
       auto model_infos = client->FetchModelsByIds(remaining);
-      RemoveIncompatibleModels(model_infos);
-
       for (auto& info : model_infos) {
-        std::string local_path;
-        auto it = local_models.find(info.model_id);
-        if (it != local_models.end()) {
-          local_path = it->second;
-        }
+        if (!IsModelCompatible(info)) continue;
 
         // Drop this id from the remaining list now that it's resolved.
         auto rit = std::find(remaining.begin(), remaining.end(), info.model_id);
@@ -339,7 +318,7 @@ std::vector<Model> AzureModelCatalog::FetchModelsByIds(const std::vector<std::st
           remaining.erase(rit);
         }
 
-        models.push_back(model_factory_(std::move(info), std::move(local_path)));
+        models.push_back(std::move(info));
       }
     } catch (const std::exception& ex) {
       logger_.Log(LogLevel::Error,

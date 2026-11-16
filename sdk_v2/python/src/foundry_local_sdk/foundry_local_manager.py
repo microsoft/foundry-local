@@ -10,10 +10,42 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 from foundry_local_sdk.catalog import Catalog, CatalogType
+from foundry_local_sdk.model_info import _validate_native_string
 from foundry_local_sdk.configuration import Configuration
 from foundry_local_sdk.ep_types import EpDownloadResult, EpInfo
 from foundry_local_sdk.exception import FoundryLocalException
 from foundry_local_sdk.logging_helper import set_default_logger_severity
+
+
+def _build_ep_download_result(
+    before_eps: list[EpInfo],
+    after_eps: list[EpInfo],
+    requested_names: list[str] | None,
+) -> EpDownloadResult:
+    before_by_name = {ep.name: ep.is_registered for ep in before_eps}
+    after_by_name = {ep.name: ep for ep in after_eps}
+    requested = list(
+        dict.fromkeys(
+            requested_names if requested_names is not None else (ep.name for ep in before_eps)
+        )
+    )
+    registered = [
+        ep.name
+        for ep in after_eps
+        if ep.is_registered and not before_by_name.get(ep.name, False)
+    ]
+    failed = [
+        name
+        for name in requested
+        if name not in after_by_name or not after_by_name[name].is_registered
+    ]
+
+    return EpDownloadResult(
+        success=len(failed) == 0,
+        status="All EPs registered" if not failed else "Some EPs failed",
+        registered_eps=registered,
+        failed_eps=failed,
+    )
 
 
 class FoundryLocalManager:
@@ -25,7 +57,7 @@ class FoundryLocalManager:
     Attributes:
         instance: The singleton ``FoundryLocalManager`` instance.
         catalog: The model ``Catalog`` for discovering and managing models.
-        urls: Bound URL(s) after ``start_web_service()`` is called, or ``None``.
+        urls: Current native listening URL(s), or ``None`` when not running.
     """
 
     _lock = threading.RLock()
@@ -46,14 +78,13 @@ class FoundryLocalManager:
         # Declared up front so close() / __del__ can run safely even if
         # _initialize() raises before the native handle is assigned.
         self._native_manager: object | None = None
-        self._catalogs: dict[CatalogType, Catalog] = {}
+        self._catalogs: dict[tuple[CatalogType, tuple[tuple[str, str], ...]], Catalog] = {}
         self._native_call_state = threading.local()
         self._lifetime_changed = threading.Condition(FoundryLocalManager._lock)
         self._active_native_calls = 0
         self._sessions: weakref.WeakSet[object] = weakref.WeakSet()
         self._close_started = threading.Event()
         self._close_started_lock = threading.Lock()
-        self.urls: list[str] | None = None
 
         with FoundryLocalManager._lock:
             if FoundryLocalManager.instance is not None:
@@ -107,12 +138,17 @@ class FoundryLocalManager:
                 self._catalogs.clear()
             raise
 
-    def get_catalog(self, catalog_type: CatalogType = CatalogType.PUBLIC) -> Catalog:
-        """Get the public or local model catalog.
+    def get_catalog(
+        self, catalog_type: CatalogType = CatalogType.PUBLIC, options: dict[str, str] | None = None
+    ) -> Catalog:
+        """Get the public, local, or Azure Registry model catalog.
 
         Args:
             catalog_type: Catalog to return. Defaults to :attr:`CatalogType.PUBLIC`
                 for backward compatibility with ``manager.catalog``.
+            options: Source-specific string settings. AZURE_REGISTRY requires ``name``
+                and accepts ``credential`` (``azure_cli`` or ``workload_identity``).
+                Public and local catalogs do not accept settings.
 
         Returns:
             A stable catalog wrapper owned by this manager.
@@ -120,22 +156,49 @@ class FoundryLocalManager:
         with FoundryLocalManager._lock:
             if not isinstance(catalog_type, CatalogType):
                 raise TypeError("catalog_type must be a CatalogType")
+            settings = dict(options) if options is not None else {}
+            for name, value in settings.items():
+                if not isinstance(name, str) or not isinstance(value, str):
+                    raise TypeError("catalog option keys and values must be strings")
+                if not name:
+                    raise ValueError("catalog option keys must not be empty")
+                _validate_native_string(name, "catalog option key")
+                _validate_native_string(value, "catalog option value")
             if self._native_manager is None or self._close_started.is_set():
                 raise RuntimeError("FoundryLocalManager is closed")
 
-            cached = self._catalogs.get(catalog_type)
+            key = (catalog_type, tuple(sorted(settings.items())))
+            cached = self._catalogs.get(key)
             if cached is not None:
                 return cached
 
             from foundry_local_sdk._native.api import api, ffi
 
             out = ffi.new("flCatalog**")
-            api.check_status(api.root.Manager_GetCatalogByType(self._native_manager, int(catalog_type), out))
+            if settings or catalog_type is CatalogType.AZURE_REGISTRY:
+                if api.api_version < 4:
+                    raise FoundryLocalException("Catalog options require native API version 4 or newer.")
+                pairs = ffi.new("flKeyValuePairs**")
+                api.root.CreateKeyValuePairs(pairs)
+                if pairs[0] == ffi.NULL:
+                    raise FoundryLocalException("Failed to allocate catalog options.")
+                try:
+                    for name, value in settings.items():
+                        api.root.AddKeyValuePair(pairs[0], name.encode("utf-8"), value.encode("utf-8"))
+                    api.check_status(api.root.Manager_GetCatalogWithOptions(
+                        self._native_manager, int(catalog_type), pairs[0], out
+                    ))
+                finally:
+                    api.root.KeyValuePairs_Release(pairs[0])
+            else:
+                api.check_status(api.root.Manager_GetCatalogByType(self._native_manager, int(catalog_type), out))
             if out[0] == ffi.NULL:
-                raise FoundryLocalException(f"GetCatalogByType returned no {catalog_type.name.lower()} catalog.")
+                raise FoundryLocalException(f"GetCatalog returned no {catalog_type.name.lower()} catalog.")
 
-            catalog = Catalog(out[0], catalog_type=catalog_type, parent=self)
-            self._catalogs[catalog_type] = catalog
+            catalog = next((c for c in self._catalogs.values() if c._ptr == out[0]), None)
+            if catalog is None:
+                catalog = Catalog(out[0], catalog_type=catalog_type, parent=self)
+            self._catalogs[key] = catalog
             return catalog
 
     @contextmanager
@@ -271,30 +334,34 @@ class FoundryLocalManager:
                 )
             )
 
-        # Determine which EPs were newly registered.
         after_eps = self.discover_eps()
-        registered = [
-            ep.name
-            for ep in after_eps
-            if ep.is_registered and not before_eps.get(ep.name, False)
-        ]
-        failed = [
-            ep.name
-            for ep in after_eps
-            if not ep.is_registered and ep.name in (names or [])
-        ]
 
         # Native owns catalog cache invalidation after EP registration; no Python-side action needed.
-        return EpDownloadResult(
-            success=len(failed) == 0,
-            status="Completed",
-            registered_eps=registered,
-            failed_eps=failed,
+        return _build_ep_download_result(
+            [EpInfo(name=name, is_registered=is_registered) for name, is_registered in before_eps.items()],
+            after_eps,
+            names,
         )
 
     # ------------------------------------------------------------------
     # Web service lifecycle
     # ------------------------------------------------------------------
+
+    @property
+    def urls(self) -> list[str] | None:
+        """Observe native URLs without starting the service or owning the shared host."""
+        from foundry_local_sdk._native.api import api, ffi
+
+        with self._native_call() as native_manager:
+            urls_out = ffi.new("char***")
+            count_out = ffi.new("size_t*")
+            api.check_status(
+                api.root.Manager_WebServiceUrls(native_manager, urls_out, count_out)
+            )
+            urls = [
+                ffi.string(urls_out[0][i]).decode("utf-8") for i in range(int(count_out[0]))
+            ]
+            return urls or None
 
     def start_web_service(self) -> None:
         """Start the optional built-in web service.
@@ -303,19 +370,10 @@ class FoundryLocalManager:
         or ``http://127.0.0.1:0`` (a random ephemeral port) if not specified.
         ``FoundryLocalManager.urls`` is updated with the actual bound URL(s).
         """
-        from foundry_local_sdk._native.api import api, ffi
+        from foundry_local_sdk._native.api import api
 
         with self._native_call() as native_manager:
             api.check_status(api.root.Manager_WebServiceStart(native_manager))
-
-            urls_out = ffi.new("char***")
-            count_out = ffi.new("size_t*")
-            api.check_status(
-                api.root.Manager_WebServiceUrls(native_manager, urls_out, count_out)
-            )
-            self.urls = [
-                ffi.string(urls_out[0][i]).decode("utf-8") for i in range(int(count_out[0]))
-            ]
 
     def stop_web_service(self) -> None:
         """Stop the optional built-in web service.
@@ -330,7 +388,6 @@ class FoundryLocalManager:
                 raise FoundryLocalException("Web service is not running.")
 
             api.check_status(api.root.Manager_WebServiceStop(native_manager))
-            self.urls = None
 
     # ------------------------------------------------------------------
     # Shutdown

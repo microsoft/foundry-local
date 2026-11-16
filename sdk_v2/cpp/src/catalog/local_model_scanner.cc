@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 #include "catalog/local_model_scanner.h"
+#include "catalog/non_generative_package.h"
+#include "util/sha256.h"
+#include "util/string_utils.h"
 
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
@@ -18,6 +21,14 @@ namespace {
 const char* kGenAIConfigFileName = "genai_config.json";
 const char* kDownloadSignalFileName = "download.tmp";
 const char* kInferenceModelFileName = "inference_model.json";
+
+bool IsTestRegistryDirectory(const fs::path& dir) {
+  const auto name = ToLower(dir.filename().string());
+  const auto separator = name.rfind('-');
+  if (separator == std::string::npos || name.size() - separator - 1 != 64) return false;
+  const auto registry = name.substr(0, separator);
+  return name.substr(separator + 1) == ToLower(Sha256String("azureml://registries/" + registry));
+}
 
 /// Try to read the model name from inference_model.json in the given directory.
 /// Returns the model name string, or empty string on failure.
@@ -62,17 +73,24 @@ bool IsValidModelDirectory(const fs::path& dir) {
   return true;
 }
 
+bool IsValidBundleDirectory(const fs::path& dir) {
+  return ReadNonGenerativePackage(dir).has_value();
+}
+
 /// Recursively scan a directory for valid model directories.
 void ScanDirectory(const fs::path& dir,
                    std::map<std::string, std::string>& results,
                    ILogger& logger) {
   try {
-    if (!fs::exists(dir) || !fs::is_directory(dir)) {
+    if (!fs::exists(dir) || !fs::is_directory(dir) || fs::exists(dir / kDownloadSignalFileName)) {
       return;
     }
 
-    // Check if this directory itself is a valid model directory.
-    if (IsValidModelDirectory(dir)) {
+    // Package-shaped directories must pass strict bundle validation and may
+    // never fall back to the more permissive generative leaf check.
+    const bool declares_bundle = DeclaresNonGenerativePackage(dir);
+    if ((declares_bundle && IsValidBundleDirectory(dir)) ||
+        (!declares_bundle && IsValidModelDirectory(dir))) {
       auto model_name = ReadModelNameFromInferenceModel(dir);
       if (!model_name.empty()) {
         // If the model name doesn't contain a ':' version separator, append ":0".
@@ -86,10 +104,11 @@ void ScanDirectory(const fs::path& dir,
       // Don't recurse into a valid model directory — it's a leaf.
       return;
     }
+    if (declares_bundle) return;
 
     // Recurse into subdirectories.
     for (const auto& entry : fs::directory_iterator(dir)) {
-      if (entry.is_directory()) {
+      if (entry.is_directory() && !IsTestRegistryDirectory(entry.path())) {
         ScanDirectory(entry.path(), results, logger);
       }
     }
@@ -120,7 +139,7 @@ std::map<std::string, std::string> ScanLocalModels(const std::string& cache_dire
   // Scan each top-level subdirectory (publisher directories).
   try {
     for (const auto& entry : fs::directory_iterator(cache_path)) {
-      if (entry.is_directory()) {
+      if (entry.is_directory() && !IsTestRegistryDirectory(entry.path())) {
         ScanDirectory(entry.path(), results, logger);
       }
     }

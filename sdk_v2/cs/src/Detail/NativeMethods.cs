@@ -33,12 +33,9 @@ using System.Runtime.InteropServices;
 // -----------------------------------------------------------------------
 public static partial class NativeMethods
 {
-    // The API version this binding is built against. It is both the version requested from
-    // FoundryLocalGetApi and the version stamped on every versioned struct handed to the native
-    // library, so the two can never disagree. A runtime that does not provide this API table returns
-    // null from FoundryLocalGetApi, and the binding fails at initialization rather than silently
-    // downgrading to a table that does not understand the structs it will be given.
+    // Baseline table and payload layouts. New table-only features negotiate separately.
     public const uint ApiVersion = 2;
+    public const uint LatestApiVersion = 4;
     public const string LibraryName = "foundry_local";
 
     // The first P/Invoke through this class can come from any of several entry
@@ -99,6 +96,7 @@ public enum FlCatalogType
 {
     Public = 0,
     Local = 1,
+    AzureRegistry = 2,
 }
 
 public enum FlTensorDataType
@@ -545,6 +543,10 @@ public delegate bool FlApi_ManagerIsShutdownRequestedDelegate(IntPtr manager);
 public delegate IntPtr FlApi_ManagerGetCatalogByTypeDelegate(
     IntPtr manager, FlCatalogType catalogType, out IntPtr outCatalog);
 
+[UnmanagedFunctionPointer(CallingConvention.Winapi)]
+public delegate IntPtr FlApi_ManagerGetCatalogWithOptionsDelegate(
+    IntPtr manager, FlCatalogType catalogType, IntPtr options, out IntPtr outCatalog);
+
 // --- Item API (flItemApi) delegates ---
 
 [UnmanagedFunctionPointer(CallingConvention.Winapi)]
@@ -756,6 +758,9 @@ public delegate IntPtr FlConfig_SetAdditionalOptionsDelegate(IntPtr config, IntP
 public delegate IntPtr FlConfig_SetExternalServiceUrlDelegate(IntPtr config,
     [MarshalAs((UnmanagedType)48 /* LPUTF8Str */)] string url);
 
+[UnmanagedFunctionPointer(CallingConvention.Winapi)]
+public delegate IntPtr FlConfig_SetUseSharedHostDelegate(IntPtr config, [MarshalAs(UnmanagedType.I1)] bool enabled);
+
 // --- Catalog API (flCatalogApi) delegates ---
 
 [UnmanagedFunctionPointer(CallingConvention.Winapi)]
@@ -922,6 +927,8 @@ public struct FlApi
 
     // V2
     public FlApi_ManagerGetCatalogByTypeDelegate ManagerGetCatalogByType;
+    // V3 does not extend this table. The appended V4 slot is read separately
+    // so marshalling this baseline struct remains safe on V2/V3 runtimes.
 }
 
 /// <summary>Item API table — field order MUST match flItemApi in foundry_local_c.h.</summary>

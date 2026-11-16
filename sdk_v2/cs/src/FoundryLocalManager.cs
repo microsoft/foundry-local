@@ -34,8 +34,7 @@ public class FoundryLocalManager : IDisposable
     private NativeConfig _nativeConfig = default!;
     private NativeManager _nativeManager = default!;
     private readonly ManagerLifetime _nativeLifetime = new();
-    private Catalog? _publicCatalog;
-    private Catalog? _localCatalog;
+    private readonly Dictionary<IntPtr, Catalog> _catalogs = new();
     private readonly AsyncLock _lock = new();
     private readonly ILogger _logger;
 
@@ -71,10 +70,17 @@ public class FoundryLocalManager : IDisposable
     }
 
     /// <summary>
-    /// Bound Urls if the web service has been started. Null otherwise.
-    /// See <see cref="StartWebServiceAsync"/>.
+    /// Observe native listening Urls without starting the service or acquiring shared-host ownership.
+    /// Null when no listener is running.
     /// </summary>
-    public string[]? Urls { get; private set; }
+    public string[]? Urls
+    {
+        get
+        {
+            var urls = WithNativeManager(manager => manager.GetServiceUrls());
+            return urls.Length == 0 ? null : urls;
+        }
+    }
 
     /// <summary>
     /// Create the <see cref="FoundryLocalManager"/> singleton instance.
@@ -140,7 +146,23 @@ public class FoundryLocalManager : IDisposable
     /// <returns>The requested model catalog.</returns>
     public async Task<ICatalog> GetCatalogAsync(CatalogType catalogType, CancellationToken? ct = null)
     {
-        return await Utils.CallWithExceptionHandlingAsync(() => GetCatalogImplAsync(catalogType, ct),
+        return await Utils.CallWithExceptionHandlingAsync(() => GetCatalogImplAsync(catalogType, null, ct),
+                                                          "Error getting Catalog.", _logger).ConfigureAwait(false);
+    }
+
+    /// <summary>Get a catalog with source-specific string settings.</summary>
+    /// <param name="catalogType">Catalog type to retrieve.</param>
+    /// <param name="options">AzureRegistry requires "name" and accepts "credential"
+    /// ("azure_cli" or "workload_identity"). Public and local catalogs do not accept settings.</param>
+    /// <param name="ct">Optional cancellation token.</param>
+    /// <returns>A stable catalog wrapper owned by this manager.</returns>
+    public async Task<ICatalog> GetCatalogAsync(CatalogType catalogType,
+                                               IReadOnlyDictionary<string, string> options,
+                                               CancellationToken? ct = null)
+    {
+        Throw.IfNull(options);
+        var snapshot = options.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+        return await Utils.CallWithExceptionHandlingAsync(() => GetCatalogImplAsync(catalogType, snapshot, ct),
                                                           "Error getting Catalog.", _logger).ConfigureAwait(false);
     }
 
@@ -331,6 +353,8 @@ public class FoundryLocalManager : IDisposable
                 }
             }
 
+            _nativeConfig.SetUseSharedHost(_config.UseSharedHost);
+
             // Create the native manager
             _nativeManager = new NativeManager(_nativeConfig);
 #pragma warning restore IDISP003
@@ -350,9 +374,11 @@ public class FoundryLocalManager : IDisposable
         _ => FlLogLevel.Warning,
     };
 
-    private async Task<ICatalog> GetCatalogImplAsync(CatalogType catalogType, CancellationToken? ct = null)
+    private async Task<ICatalog> GetCatalogImplAsync(CatalogType catalogType,
+                                                    IReadOnlyDictionary<string, string>? options,
+                                                    CancellationToken? ct = null)
     {
-        if (catalogType is not CatalogType.Public and not CatalogType.Local)
+        if (catalogType is not CatalogType.Public and not CatalogType.Local and not CatalogType.AzureRegistry)
         {
             throw new ArgumentOutOfRangeException(nameof(catalogType), catalogType, "Unknown catalog type.");
         }
@@ -361,38 +387,20 @@ public class FoundryLocalManager : IDisposable
         {
         }
 
-        var catalog = catalogType == CatalogType.Public ? _publicCatalog : _localCatalog;
-        if (catalog != null)
-        {
-            return catalog;
-        }
-
         using var disposable = await _lock.LockAsync().ConfigureAwait(false);
-
-        catalog = catalogType == CatalogType.Public ? _publicCatalog : _localCatalog;
-        if (catalog == null)
+        return await Task.Run(() =>
         {
-            catalog = await Task.Run(() =>
+            return WithNativeManager(manager =>
             {
-                return WithNativeManager(manager =>
+                var nativeCatalog = manager.GetCatalog((FlCatalogType)catalogType, options);
+                if (!_catalogs.TryGetValue(nativeCatalog.Ptr, out var catalog))
                 {
-                    var nativeType = catalogType == CatalogType.Public ? FlCatalogType.Public : FlCatalogType.Local;
-                    var nativeCatalog = manager.GetCatalog(nativeType);
-                    return new Catalog(nativeCatalog, _logger, _nativeLifetime);
-                });
-            }, ct ?? CancellationToken.None).ConfigureAwait(false);
-
-            if (catalogType == CatalogType.Public)
-            {
-                _publicCatalog = catalog;
-            }
-            else
-            {
-                _localCatalog = catalog;
-            }
-        }
-
-        return catalog;
+                    catalog = new Catalog(nativeCatalog, _logger, _nativeLifetime);
+                    _catalogs.Add(nativeCatalog.Ptr, catalog);
+                }
+                return catalog;
+            });
+        }, ct ?? CancellationToken.None).ConfigureAwait(false);
     }
 
     private async Task<EpDownloadResult> DownloadAndRegisterEpsAsyncImpl(
@@ -427,6 +435,10 @@ public class FoundryLocalManager : IDisposable
         }
 
         var nameArray = names?.ToArray();
+        if (nameArray is { Length: 0 })
+        {
+            nameArray = null;
+        }
 
         await Task.Run(() =>
         {
@@ -446,12 +458,30 @@ public class FoundryLocalManager : IDisposable
 
         var afterEps = DiscoverEps();
 
-        var registered = afterEps.Where(e => e.IsRegistered && !beforeEps.Any(b => b.Name == e.Name && b.IsRegistered))
-                                  .Select(e => e.Name).ToArray();
-        var failed = afterEps.Where(e => !e.IsRegistered && (nameArray == null || nameArray.Contains(e.Name)))
-                              .Select(e => e.Name)
-                              .Except(beforeEps.Where(b => !b.IsRegistered).Select(b => b.Name))
-                              .ToArray();
+        return BuildEpDownloadResult(beforeEps, afterEps, nameArray);
+    }
+
+    internal static EpDownloadResult BuildEpDownloadResult(
+        IReadOnlyCollection<EpInfo> beforeEps,
+        IReadOnlyCollection<EpInfo> afterEps,
+        IReadOnlyCollection<string>? requestedNames)
+    {
+        var beforeByName = beforeEps.ToDictionary(ep => ep.Name, StringComparer.Ordinal);
+        var afterByName = afterEps.ToDictionary(ep => ep.Name, StringComparer.Ordinal);
+        var requested = (requestedNames == null || requestedNames.Count == 0
+                             ? beforeEps.Select(ep => ep.Name)
+                             : requestedNames)
+                        .Distinct(StringComparer.Ordinal)
+                        .ToArray();
+
+        var registered = afterEps
+            .Where(ep => ep.IsRegistered &&
+                         (!beforeByName.TryGetValue(ep.Name, out var before) || !before.IsRegistered))
+            .Select(ep => ep.Name)
+            .ToArray();
+        var failed = requested
+            .Where(name => !afterByName.TryGetValue(name, out var ep) || !ep.IsRegistered)
+            .ToArray();
 
         return new EpDownloadResult
         {
@@ -469,7 +499,6 @@ public class FoundryLocalManager : IDisposable
         await Task.Run(() => WithNativeManager(manager => manager.StartService()),
                    ct ?? CancellationToken.None).ConfigureAwait(false);
 
-        Urls = WithNativeManager(manager => manager.GetServiceUrls());
     }
 
     private async Task StopWebServiceImplAsync(CancellationToken? ct = null)
@@ -484,7 +513,6 @@ public class FoundryLocalManager : IDisposable
 
         await Task.Run(() => _nativeManager.StopService(), ct ?? CancellationToken.None).ConfigureAwait(false);
 
-        Urls = null;
     }
 
     protected virtual void Dispose(bool disposing)
@@ -511,7 +539,6 @@ public class FoundryLocalManager : IDisposable
                 }
             }
 
-            Urls = null;
             _nativeLifetime.DisposeSessions();
             _nativeLifetime.WaitForLeases();
             _nativeManager?.Dispose();

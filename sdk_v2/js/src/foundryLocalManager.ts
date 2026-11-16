@@ -59,8 +59,7 @@ function installExitHandlersOnce(): void {
 
 export class FoundryLocalManager {
   readonly #native: NativeManager;
-  readonly #catalogs = new Map<CatalogType, Catalog>();
-  #urls: string[] = [];
+  readonly #catalogs = new Map<string, Catalog>();
 
   constructor(config: FoundryLocalConfig) {
     if (config === null || config === undefined) {
@@ -140,42 +139,54 @@ export class FoundryLocalManager {
     return this.getCatalog();
   }
 
-  /** Return the selected manager-owned catalog. Omitting `type` preserves the public-catalog default. */
-  getCatalog(type: CatalogType = CatalogType.Public): Catalog {
-    if (type !== CatalogType.Public && type !== CatalogType.Local) {
-      throw new TypeError("Catalog type must be CatalogType.Public or CatalogType.Local.");
+  /** Select a catalog. AzureRegistry requires a `name` and optionally a `credential` option. */
+  getCatalog(type: CatalogType = CatalogType.Public, options?: Readonly<Record<string, string>>): Catalog {
+    if (type !== CatalogType.Public && type !== CatalogType.Local && type !== CatalogType.AzureRegistry) {
+      throw new TypeError("Catalog type must be CatalogType.Public, CatalogType.Local, or CatalogType.AzureRegistry.");
     }
-    let catalog = this.#catalogs.get(type);
+    if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
+      throw new TypeError("Catalog options must be an object of strings.");
+    }
+    const entries = Object.entries(options ?? {}).sort(([a], [b]) => a.localeCompare(b));
+    for (const [key, value] of entries) {
+      if (key.length === 0 || key.includes("\0") || typeof value !== "string" || value.includes("\0")) {
+        throw new TypeError("Catalog options must have nonempty keys and string values without null characters.");
+      }
+    }
+    const key = JSON.stringify([type, entries]);
+    let catalog = this.#catalogs.get(key);
     if (catalog === undefined) {
-      catalog = wrapNativeCatalog(this.#native.getCatalog(type));
-      this.#catalogs.set(type, catalog);
+      catalog = wrapNativeCatalog(
+        entries.length === 0 && type !== CatalogType.AzureRegistry
+          ? this.#native.getCatalog(type)
+          : this.#native.getCatalog(type, Object.fromEntries(entries)),
+      );
+      this.#catalogs.set(key, catalog);
     }
     return catalog;
   }
 
-  /** URLs the embedded web service is bound to. Empty when not running. */
+  /** Observe native listening URLs without starting the service or acquiring shared-host ownership. */
   get urls(): string[] {
-    return this.#urls;
+    return this.disposed ? [] : this.#native.getWebServiceEndpoints();
   }
 
-  /** True when the embedded web service is currently running. */
+  /** True when the native web service is currently running. */
   get isWebServiceRunning(): boolean {
-    return this.#urls.length > 0;
+    return this.urls.length > 0;
   }
 
   /** Start the embedded web service. Updates `urls`. */
   startWebService(): void {
     this.#native.startWebService();
-    this.#urls = this.#native.getWebServiceEndpoints();
   }
 
   /** Stop the embedded web service. Clears `urls`. */
   stopWebService(): void {
-    if (this.#urls.length === 0) {
+    if (this.urls.length === 0) {
       return;
     }
     this.#native.stopWebService();
-    this.#urls = [];
   }
 
   /** Discover available execution providers and their registration status. */
@@ -253,7 +264,6 @@ export class FoundryLocalManager {
     }
     this.#native.dispose();
     this.#catalogs.clear();
-    this.#urls = [];
   }
 
   [Symbol.dispose](): void {

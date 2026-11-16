@@ -34,13 +34,14 @@ struct GenAIConfig {
     };
     std::optional<Decoder> decoder;
 
-    /// Returns true if the model type is multimodal (phi3v, whisper, phi4mm, fara,
+    /// Returns true if the model type is multimodal (phi3v, whisper, parakeet_tdt, phi4mm, fara,
     /// qwen2_5_vl, qwen3_vl, qwen3_5, gemma4, mistral3).
     bool IsMultiModal() const;
   };
 
   struct Search {
     int max_length = 0;
+    std::optional<bool> do_sample;
   };
 
   struct Engine {

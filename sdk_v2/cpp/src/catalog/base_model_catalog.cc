@@ -21,7 +21,45 @@ BaseModelCatalog::BaseModelCatalog(std::string name, CatalogType type, ILogger& 
     : name_(std::move(name)), type_(type), logger_(logger) {}
 BaseModelCatalog::~BaseModelCatalog() = default;
 
+void BaseModelCatalog::SelectDefaultVariant(Model& model, const VariantEligibility& is_eligible,
+                                            bool preserve_explicit_selection) const {
+  if (type_ != CatalogType::kLocal) {
+    model.SetDefaultVariantRefresh([this] { EnsurePopulated(); });
+  }
+
+  const bool selected_default = model.SelectDefaultVariant(
+      [this, is_eligible](const Model& variant) {
+        if (!is_eligible || is_eligible(variant)) {
+          return true;
+        }
+
+        logger_.Log(LogLevel::Information,
+                    fmt::format("Catalog '{}': skipping variant '{}' for default selection because "
+                                "execution provider '{}' is unavailable.",
+                                name_, variant.Id(), variant.Info().execution_provider));
+        return false;
+      },
+      preserve_explicit_selection);
+
+  if (!selected_default) {
+    logger_.Log(LogLevel::Debug,
+                fmt::format("Catalog '{}': preserving explicit or loaded variant '{}' for alias '{}'.",
+                            name_, model.Id(), model.Alias()));
+  } else if (model.HasEligibleDefaultVariant()) {
+    logger_.Log(LogLevel::Information,
+                fmt::format("Catalog '{}': selected default variant '{}' for alias '{}'.",
+                            name_, model.Id(), model.Alias()));
+  } else {
+    logger_.Log(LogLevel::Information,
+                fmt::format("Catalog '{}': no variant for alias '{}' has an available execution provider; "
+                            "variants remain visible for inspection and explicit selection.",
+                            name_, model.Alias()));
+  }
+}
+
 void BaseModelCatalog::PopulateModels(std::vector<Model> variants) const {
+  const auto is_eligible = MakeVariantEligibility();
+
   // Group variants by alias into Model containers.
   // Matches C# Catalog.UpdateModels() pattern:
   //   foreach (modelInfo) { find or create Model by alias, add variant }
@@ -43,10 +81,6 @@ void BaseModelCatalog::PopulateModels(std::vector<Model> variants) const {
     } else {
       alias_to_model.emplace(std::move(alias), Model::MakeContainer(std::move(v)));
     }
-  }
-
-  for (auto& [alias, model] : alias_to_model) {
-    model.SelectDefaultVariant();
   }
 
   // On refresh: merge new models into stable storage. Existing models keep their addresses.
@@ -80,11 +114,52 @@ void BaseModelCatalog::PopulateModels(std::vector<Model> variants) const {
         }
         alias_to_model.erase(incoming);
       }
+    } else {
+      for (auto& [alias, incoming] : alias_to_model) {
+        const auto existing = existing_aliases.find(alias);
+        if (existing == existing_aliases.end()) {
+          continue;
+        }
+
+        std::unordered_map<std::string, Model*> existing_variants;
+        for (auto* variant : existing->second->Variants()) {
+          existing_variants.emplace(variant->Id(), variant);
+        }
+
+        for (auto* variant : incoming.Variants()) {
+          const auto known = existing_variants.find(variant->Id());
+          if (known == existing_variants.end()) {
+            existing->second->AddVariant(std::move(*variant));
+          } else {
+            known->second->UpdateCachedState(variant->LocalPathSnapshot());
+            existing_variants.erase(known);
+          }
+        }
+
+        for (const auto& [id, variant] : existing_variants) {
+          RefreshRetainedVariantCache(*variant);
+        }
+      }
+
+      for (const auto& [alias, existing] : existing_aliases) {
+        if (!alias_to_model.contains(alias)) {
+          for (auto* variant : existing->Variants()) {
+            RefreshRetainedVariantCache(*variant);
+          }
+        }
+      }
+    }
+
+    for (auto& stored : models_) {
+      if (stored.active) {
+        SelectDefaultVariant(*stored.model, is_eligible, /*preserve_explicit_selection=*/true);
+      }
     }
 
     size_t new_count = 0;
     for (auto& [alias, model] : alias_to_model) {
       if (!existing_aliases.contains(alias)) {
+        SelectDefaultVariant(model, is_eligible);
         models_.push_back({std::make_unique<Model>(std::move(model)), true});
         ++new_count;
       }
@@ -103,6 +178,7 @@ void BaseModelCatalog::PopulateModels(std::vector<Model> variants) const {
     // Initial population: move all models into stable storage.
     models_.reserve(alias_to_model.size());
     for (auto& [alias, model] : alias_to_model) {
+      SelectDefaultVariant(model, is_eligible);
       models_.push_back({std::make_unique<Model>(std::move(model)), true});
     }
 
@@ -120,6 +196,8 @@ void BaseModelCatalog::IntegrateVariants(std::vector<Model> variants) const {
   if (variants.empty()) {
     return;
   }
+
+  const auto is_eligible = MakeVariantEligibility();
 
   // Build a lookup of existing aliases -> containers so we can merge new
   // variants in O(1) per incoming variant.
@@ -172,6 +250,8 @@ void BaseModelCatalog::IntegrateVariants(std::vector<Model> variants) const {
         it->second->AddVariant(std::move(v));
         ++added_variants;
       }
+
+      SelectDefaultVariant(*it->second, is_eligible, /*preserve_explicit_selection=*/true);
     } else {
       // New alias: build a container and choose default after all variants are added.
       auto first = std::move(alias_variants.front());
@@ -180,7 +260,7 @@ void BaseModelCatalog::IntegrateVariants(std::vector<Model> variants) const {
         container.AddVariant(std::move(alias_variants[i]));
       }
 
-      container.SelectDefaultVariant();
+      SelectDefaultVariant(container, is_eligible);
 
       models_.push_back({std::make_unique<Model>(std::move(container)), true});
       ++added_aliases;
@@ -270,8 +350,8 @@ void BaseModelCatalog::EnsurePopulated(bool allow_refresh) const {
   // not worth the complexity to optimise.)
   std::lock_guard<std::mutex> lock(mutex_);
 
-  const bool needs_refresh = IsAuthoritativeSnapshot() ||
-                             (allow_refresh && std::chrono::steady_clock::now() >= next_refresh_at_);
+  const bool needs_refresh = RefreshOnEveryAccess() || next_refresh_at_ == std::chrono::steady_clock::time_point{} ||
+                             (allow_refresh && (lookup_only_ || std::chrono::steady_clock::now() >= next_refresh_at_));
 
   if (populated_ && !needs_refresh) {
     return;
@@ -282,8 +362,10 @@ void BaseModelCatalog::EnsurePopulated(bool allow_refresh) const {
                 fmt::format("Catalog '{}' refreshing (cache expired).", name_));
   }
 
-  auto variants = FetchModels();
-  PopulateModels(std::move(variants));
+  auto cached = !allow_refresh ? FetchLookupModels() : std::nullopt;
+  const bool lookup_only = cached.has_value();
+  PopulateModels(cached ? std::move(*cached) : FetchModels());
+  lookup_only_ = lookup_only;
   next_refresh_at_ = std::chrono::steady_clock::now() + kCacheDuration;
 }
 
@@ -304,13 +386,26 @@ std::vector<Model*> BaseModelCatalog::ListModels() const {
   return result;
 }
 
+std::optional<ModelInfo> BaseModelCatalog::FindIndexedModelInfo(const std::string& model_id) const {
+  const auto index = GetIndex();
+  if (!index) return std::nullopt;
+  const auto found = index->id_index.find(model_id);
+  return found == index->id_index.end() ? std::nullopt : std::optional<ModelInfo>(found->second->Info());
+}
+
 Model* BaseModelCatalog::GetModel(const std::string& alias) const {
   EnsurePopulated();
 
   auto idx = GetIndex();
   auto alias_it = idx->alias_index.find(alias);
   if (alias_it != idx->alias_index.end()) {
-    return alias_it->second;
+    if (alias_it->second->HasEligibleDefaultVariant()) {
+      return alias_it->second;
+    }
+
+    logger_.Log(LogLevel::Information,
+                fmt::format("GetModel: '{}' has no variant with an available execution provider.", alias));
+    return nullptr;
   }
 
   logger_.Log(LogLevel::Information,
@@ -341,11 +436,13 @@ Model* BaseModelCatalog::GetModelVariant(const std::string& model_id) const {
     try {
       fetched = FetchModelsByIds({model_id});
     } catch (const std::exception& ex) {
+      if (ShouldRethrowFetchErrors()) throw;
       logger_.Log(LogLevel::Warning,
                   fmt::format("GetModelVariant: direct fetch for '{}' failed — {}",
                               model_id, ex.what()));
       return nullptr;
     } catch (...) {
+      if (ShouldRethrowFetchErrors()) throw;
       logger_.Log(LogLevel::Warning,
                   fmt::format("GetModelVariant: direct fetch for '{}' failed — unknown error",
                               model_id));
@@ -397,13 +494,22 @@ std::vector<Model*> BaseModelCatalog::GetCachedModels() const {
 
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Model*> result;
+  std::unordered_set<std::string> seen_ids;
   for (auto& stored : models_) {
     if (!stored.active) {
       continue;
     }
 
     for (auto* variant : stored.model->Variants()) {
-      if (variant->IsCached()) {
+      if (variant->IsCached() && seen_ids.insert(variant->Id()).second) {
+        result.push_back(variant);
+      }
+    }
+  }
+
+  for (auto& container : version_query_models_) {
+    for (auto* variant : container->Variants()) {
+      if (variant->IsCached() && seen_ids.insert(variant->Id()).second) {
         result.push_back(variant);
       }
     }
@@ -417,13 +523,22 @@ std::vector<Model*> BaseModelCatalog::GetLoadedModels() const {
 
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Model*> result;
+  std::unordered_set<std::string> seen_ids;
   for (auto& stored : models_) {
     if (!stored.active) {
       continue;
     }
 
     for (auto* variant : stored.model->Variants()) {
-      if (variant->IsLoaded()) {
+      if (variant->IsLoaded() && seen_ids.insert(variant->Id()).second) {
+        result.push_back(variant);
+      }
+    }
+  }
+
+  for (auto& container : version_query_models_) {
+    for (auto* variant : container->Variants()) {
+      if (variant->IsLoaded() && seen_ids.insert(variant->Id()).second) {
         result.push_back(variant);
       }
     }
@@ -436,7 +551,7 @@ Model* BaseModelCatalog::AppendActiveModel(Model model) {
   EnsurePopulated();
   std::lock_guard<std::mutex> lock(mutex_);
   auto container = std::make_unique<Model>(Model::MakeContainer(std::move(model)));
-  container->SelectDefaultVariant();
+  SelectDefaultVariant(*container, MakeVariantEligibility());
   auto* result = container.get();
   models_.push_back({std::move(container), true});
   RebuildIndex();
@@ -503,11 +618,13 @@ std::vector<Model*> BaseModelCatalog::GetModelVersions(const std::string& model_
   try {
     fetched = FetchModelVersions(model_alias, variant_name, max_versions);
   } catch (const std::exception& ex) {
+    if (ShouldRethrowFetchErrors()) throw;
     logger_.Log(LogLevel::Warning,
                 fmt::format("GetModelVersions: fetch for alias '{}' failed — {}",
                             model_alias, ex.what()));
     return {};
   } catch (...) {
+    if (ShouldRethrowFetchErrors()) throw;
     logger_.Log(LogLevel::Warning,
                 fmt::format("GetModelVersions: fetch for alias '{}' failed — unknown error",
                             model_alias));
@@ -531,7 +648,7 @@ std::vector<Model*> BaseModelCatalog::GetModelVersions(const std::string& model_
       container.AddVariant(std::move(fetched[i]));
     }
 
-    container.SelectDefaultVariant();
+    SelectDefaultVariant(container, MakeVariantEligibility());
     version_query_models_.push_back(std::make_unique<Model>(std::move(container)));
 
     // Return variant pointers from the container (like Model_GetVariantsImpl).
