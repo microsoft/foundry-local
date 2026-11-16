@@ -109,18 +109,44 @@ class ManagedTypedRuntime final
 };
 
 std::pair<std::string, std::string> SelectionIdentity(std::string_view model_id, std::string_view model_path) {
-  auto path = NormalizeModelPath(model_path);
-#ifdef _WIN32
-  std::transform(path.begin(), path.end(), path.begin(), [](char c) {
-    return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-  });
-#endif
-  return {std::string(model_id), std::move(path)};
+  return {std::string(model_id), NormalizeModelPath(model_path)};
 }
 
-std::string GenerativeRuntimeKey(std::string_view model_id, std::string_view model_path) {
-  const auto [id, path] = SelectionIdentity(model_id, model_path);
-  return "generative|" + std::to_string(id.size()) + "|" + id + "|" + path;
+bool SameArtifactPath(std::string_view left, std::string_view right) {
+  if (left == right) {
+    return true;
+  }
+  if (!ModelPathsEqual(left, right)) {
+    return false;
+  }
+#ifdef _WIN32
+  // Missing case variants cannot prove that they represented the same artifact in a case-sensitive directory.
+  std::error_code ec;
+  if (!std::filesystem::exists(PathFromUtf8(left), ec) || ec) {
+    return false;
+  }
+  if (!std::filesystem::exists(PathFromUtf8(right), ec) || ec) {
+    return false;
+  }
+#endif
+  return true;
+}
+
+template <typename Map>
+auto FindArtifact(Map& entries, const std::pair<std::string, std::string>& identity) {
+  const auto exact = entries.find(identity);
+  if (exact != entries.end()) {
+    return exact;
+  }
+
+  return std::find_if(entries.begin(), entries.end(), [&](const auto& entry) {
+    return entry.first.first == identity.first && SameArtifactPath(entry.first.second, identity.second);
+  });
+}
+
+std::string GenerativeRuntimeKey(std::string_view model_id, std::string_view normalized_path) {
+  return "generative|" + std::to_string(model_id.size()) + "|" + std::string(model_id) + "|" +
+         std::string(normalized_path);
 }
 
 }  // namespace
@@ -333,7 +359,7 @@ ModelLoadManager::AcquireLoadedNonGenerativeRuntime(Model& model) {
       [&](const auto& entry) {
         return !entry.second->GenAI() &&
                entry.second->ModelId() == model.Id() &&
-               ModelPathsEqual(entry.second->ModelPath(), model_path);
+               SameArtifactPath(entry.second->ModelPath(), model_path);
       });
   if (found == loaded_runtimes_.end())
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
@@ -352,16 +378,16 @@ ModelLoadManager::InspectNonGenerativePackage(Model& model) {
             loaded_runtimes_.begin(), loaded_runtimes_.end(),
             [&](const auto& entry) {
               return entry.second->ModelId() == model.Id() &&
-                     ModelPathsEqual(entry.second->ModelPath(), path);
+                     SameArtifactPath(entry.second->ModelPath(), path);
             }) ||
         std::any_of(
             loading_runtimes_.begin(), loading_runtimes_.end(),
             [&](const auto& entry) {
               return entry.second.model_id == model.Id() &&
-                     ModelPathsEqual(entry.second.model_path, path);
+                     SameArtifactPath(entry.second.model_path, path);
             });
     if (warm) {
-      if (const auto cached = non_generative_packages_.find(identity);
+      if (const auto cached = FindArtifact(non_generative_packages_, identity);
           cached != non_generative_packages_.end())
         return cached->second;
     }
@@ -459,7 +485,7 @@ bool ModelLoadManager::IsModelLoading(const Model& model) const {
       loading_runtimes_.begin(), loading_runtimes_.end(),
       [&](const auto& entry) {
         return entry.second.model_id == model.Id() &&
-               ModelPathsEqual(entry.second.model_path, model_path);
+               SameArtifactPath(entry.second.model_path, model_path);
       });
 }
 
@@ -471,7 +497,7 @@ bool ModelLoadManager::IsModelArtifactLoaded(
       loaded_runtimes_.begin(), loaded_runtimes_.end(),
       [&](const auto& entry) {
         return entry.second->ModelId() == model_id &&
-               ModelPathsEqual(entry.second->ModelPath(), normalized_path);
+               SameArtifactPath(entry.second->ModelPath(), normalized_path);
       });
 }
 
@@ -488,13 +514,13 @@ bool ModelLoadManager::UnloadModelArtifact(
             loading_runtimes_.begin(), loading_runtimes_.end(),
             [&](const auto& entry) {
               return entry.second.model_id == model_id &&
-                     ModelPathsEqual(entry.second.model_path, normalized_path);
+                     SameArtifactPath(entry.second.model_path, normalized_path);
             }))
       FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
                "cannot unload model '", model_id, "' while it is loading");
     for (auto it = loaded_runtimes_.begin(); it != loaded_runtimes_.end();) {
       if (it->second->GenAI() || it->second->ModelId() != model_id ||
-          !ModelPathsEqual(it->second->ModelPath(), normalized_path)) {
+          !SameArtifactPath(it->second->ModelPath(), normalized_path)) {
         ++it;
         continue;
       }
@@ -506,9 +532,12 @@ bool ModelLoadManager::UnloadModelArtifact(
       removed.push_back(std::move(it->second));
       it = loaded_runtimes_.erase(it);
     }
-    if (!removed.empty())
-      non_generative_packages_.erase(
-          SelectionIdentity(model_id, normalized_path));
+    if (!removed.empty()) {
+      const auto cached = FindArtifact(non_generative_packages_, SelectionIdentity(model_id, normalized_path));
+      if (cached != non_generative_packages_.end()) {
+        non_generative_packages_.erase(cached);
+      }
+    }
   }
   return !removed.empty();
 }
@@ -530,9 +559,8 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
   const auto runtime_key = GenerativeRuntimeKey(id_str, path_str);
   std::lock_guard<std::mutex> lock(mutex_);
 
-  auto it = loaded_runtimes_.find(runtime_key);
-  if (it != loaded_runtimes_.end()) {
-    return {LoadStatus::kModelAlreadyLoaded, it->second->GenAI()};
+  if (auto* existing = FindLoadedModelLocked(id_str, &path_str)) {
+    return {LoadStatus::kModelAlreadyLoaded, existing};
   }
 
   // Validate model directory exists
@@ -641,7 +669,8 @@ bool ModelLoadManager::UnloadModel(std::string_view model_id, const std::string*
     return false;
   }
 
-  auto it = loaded_runtimes_.find(GenerativeRuntimeKey(model_id, loaded->ModelPath()));
+  const auto it = std::find_if(loaded_runtimes_.begin(), loaded_runtimes_.end(),
+                               [loaded](const auto& entry) { return entry.second->GenAI() == loaded; });
 
   // Refuse to unload while sessions hold the instance — the OGA objects must outlive
   // every session that referenced them. Asking to unload an in-use model is a caller
@@ -759,13 +788,16 @@ GenAIModelInstance* ModelLoadManager::GetLoadedModel(std::string_view model_id, 
 bool ModelLoadManager::PreserveLoadedSelection(std::string_view model_id, std::string_view model_path, bool preserve) {
   const auto identity = SelectionIdentity(model_id, model_path);
   std::lock_guard lock(mutex_);
+  auto found = FindArtifact(preserved_selections_, identity);
   if (preserve) {
-    auto& state = preserved_selections_[identity];
+    if (found == preserved_selections_.end()) {
+      found = preserved_selections_.try_emplace(identity).first;
+    }
+    auto& state = found->second;
     state.generation = ++selection_generation_;
     return std::exchange(state.preserved, true);
   }
 
-  const auto found = preserved_selections_.find(identity);
   if (found == preserved_selections_.end()) {
     return false;
   }
@@ -780,14 +812,16 @@ bool ModelLoadManager::PreserveLoadedSelection(std::string_view model_id, std::s
 bool ModelLoadManager::HasPreservedLoadedSelection(std::string_view model_id, std::string_view model_path) const {
   const auto identity = SelectionIdentity(model_id, model_path);
   std::lock_guard lock(mutex_);
-  return preserved_selections_.contains(identity);
+  return FindArtifact(preserved_selections_, identity) != preserved_selections_.end();
 }
 
 std::unique_ptr<LoadedSelectionReservation> ModelLoadManager::ReserveLoadedSelection(std::string_view model_id,
                                                                                      std::string_view model_path) {
-  auto reservation = std::unique_ptr<LoadedSelectionReservation>(
-      new LoadedSelectionReservation(*this, SelectionIdentity(model_id, model_path)));
+  const auto identity = SelectionIdentity(model_id, model_path);
   std::lock_guard lock(mutex_);
+  const auto found = FindArtifact(preserved_selections_, identity);
+  auto reservation = std::unique_ptr<LoadedSelectionReservation>(
+      new LoadedSelectionReservation(*this, found == preserved_selections_.end() ? identity : found->first));
   ++preserved_selections_[reservation->identity_].reservations;
   reservation->active_ = true;
   return reservation;
@@ -844,8 +878,11 @@ GenAIModelInstance* ModelLoadManager::GetLoadedModel(std::string_view model_id,
 GenAIModelInstance* ModelLoadManager::FindLoadedModelLocked(std::string_view model_id,
                                                             const std::string* normalized_model_path) {
   if (normalized_model_path) {
-    const auto it = loaded_runtimes_.find(GenerativeRuntimeKey(model_id, *normalized_model_path));
-    return it == loaded_runtimes_.end() ? nullptr : it->second->GenAI();
+    const auto found = std::find_if(loaded_runtimes_.begin(), loaded_runtimes_.end(), [&](const auto& entry) {
+      return entry.second->GenAI() && entry.second->ModelId() == model_id &&
+             SameArtifactPath(entry.second->ModelPath(), *normalized_model_path);
+    });
+    return found == loaded_runtimes_.end() ? nullptr : found->second->GenAI();
   }
   GenAIModelInstance* found = nullptr;
   for (const auto& [key, runtime] : loaded_runtimes_) {
@@ -875,8 +912,8 @@ std::optional<ModelLoadManager::LoadedModelState> ModelLoadManager::GetLoadedMod
         [&](const auto& entry) {
           return !entry.second->GenAI() &&
                  entry.second->ModelId() == model_id &&
-                 ModelPathsEqual(entry.second->ModelPath(),
-                                 normalized_model_path);
+                 SameArtifactPath(entry.second->ModelPath(),
+                                  normalized_model_path);
         });
     if (found == loaded_runtimes_.end()) return std::nullopt;
     const auto* config = found->second->Config();
