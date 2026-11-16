@@ -94,15 +94,8 @@ TEST(UtilsTest, UnicodeHomeUsesNativeDirectoriesAndWritesDailyLog) {
 
 #ifdef _WIN32
 TEST(UtilsTest, NativeDailyLogRotatesAtLocalMidnightAcrossDaylightSavingTransitions) {
-  const auto original_timezone = (fl::test::GetEnvironmentVariable)("TZ");
-  ScopeGuard restore([&]() noexcept {
-    try {
-      (fl::test::SetEnvironmentVariable)("TZ", original_timezone);
-      _tzset();
-    } catch (...) {
-    }
-  });
-  (fl::test::SetEnvironmentVariable)("TZ", "PST8PDT");
+  ScopeGuard restore_timezone([]() noexcept { _tzset(); });
+  fl::test::ScopedEnvironmentVariable timezone("TZ", "PST8PDT");
   _tzset();
 
   const auto local_time = [](int year, int month, int day, int hour, int minute) {
