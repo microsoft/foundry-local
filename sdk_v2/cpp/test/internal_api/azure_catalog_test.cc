@@ -74,6 +74,10 @@ class CpuOnlyEpDetector final : public IEpDetector {
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
     return {{"CPU", {"CPUExecutionProvider"}}};
   }
+
+  std::vector<ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}};
+  }
 };
 
 class AllDevicesEpDetector final : public IEpDetector {
@@ -84,6 +88,12 @@ class AllDevicesEpDetector final : public IEpDetector {
         {"GPU", {"CUDAExecutionProvider"}},
         {"NPU", {"QNNExecutionProvider"}},
     };
+  }
+
+  std::vector<ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}},
+            {"CUDAExecutionProvider", 0, "GPU", {}},
+            {"QNNExecutionProvider", 0, "NPU", {}}};
   }
 };
 
@@ -150,6 +160,7 @@ TEST(AzureCatalogClientTest, UnknownHardwareMakesScopedDiscoveryAndHistoryReques
   class UnknownEpDetector final : public IEpDetector {
    public:
     std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override { return {}; }
+    std::vector<ExecutionTarget> GetExecutionTargets() const override { return {}; }
   } detector;
   StderrLogger logger;
   std::vector<nlohmann::json> requests;

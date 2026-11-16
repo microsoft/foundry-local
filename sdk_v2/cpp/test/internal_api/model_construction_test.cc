@@ -60,30 +60,38 @@ TEST(ModelConstructionTest, CapacityRefreshPreservesBorrowedMetadataAndExecution
   updated.execution_provider = "ignored-provider";
   updated.task = "ignored-task";
   model.UpdateCapacityRequirement(updated);
-  const auto& first = model.Info();
+  const auto first = model.CapacityInfoSnapshot();
   const auto* requirement = first.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
   ASSERT_NE(requirement, nullptr);
   EXPECT_EQ(*requirement, 8);
   auto expected = original;
   expected.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 8;
   EXPECT_EQ(first, expected);
+  EXPECT_EQ(&model.Info(), &original);
+  EXPECT_EQ(model.MinimumVramBytes(), std::optional<uint64_t>{8});
   EXPECT_EQ(captured_before.Info(), original);
+  EXPECT_EQ(captured_before.CapacityInfoSnapshot(), original);
   auto captured_after = model.CaptureExecutionModel();
   EXPECT_EQ(captured_after.Info(), first);
 
   model.UpdateCapacityRequirement(updated);
-  EXPECT_EQ(&model.Info(), &first);
+  EXPECT_EQ(&model.Info(), &original);
+  EXPECT_EQ(model.CapacityInfoSnapshot(), first);
   updated.int_properties.erase(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
   model.UpdateCapacityRequirement(updated);
-  EXPECT_EQ(model.Info(), original);
+  EXPECT_EQ(&model.Info(), &original);
+  EXPECT_EQ(model.CapacityInfoSnapshot(), original);
+  EXPECT_EQ(model.MinimumVramBytes(), std::nullopt);
   EXPECT_EQ(first, expected);
   EXPECT_EQ(*requirement, 8);
   EXPECT_EQ(captured_after.Info(), expected);
+  EXPECT_EQ(captured_after.CapacityInfoSnapshot(), expected);
   EXPECT_EQ(original.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT), nullptr);
 
   updated.model_id = "different-id";
   EXPECT_THROW(model.UpdateCapacityRequirement(updated), Exception);
-  EXPECT_EQ(model.Info(), original);
+  EXPECT_EQ(&model.Info(), &original);
+  EXPECT_EQ(model.CapacityInfoSnapshot(), original);
 }
 
 TEST(ModelConstructionTest, CapacityAccessorsTreatMissingAndNegativeRequirementsAsUnknown) {
@@ -100,6 +108,8 @@ TEST(ModelConstructionTest, CapacityAccessorsTreatMissingAndNegativeRequirements
     EXPECT_EQ(leaf->MinimumVramBytes(), expected);
     EXPECT_EQ(container.MinimumVramBytes(), expected);
     EXPECT_EQ(container.CapacityInfoSnapshot(), info);
+    EXPECT_EQ(&container.Info(), &leaf->Info());
+    EXPECT_EQ(container.Info(), original);
     EXPECT_EQ(container.CaptureExecutionModel().MinimumVramBytes(), expected);
   }
 
@@ -120,8 +130,14 @@ TEST(ModelConstructionTest, BorrowedMetadataRemainsImmutableDuringConcurrentCapa
   std::thread reader([&] {
     do {
       const auto& info = model.Info();
-      const auto* requirement = info.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
-      if (!requirement || (*requirement != 8 && *requirement != 16) || info.model_id != "test-model") {
+      if (&info != &original || info.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT) ||
+          info.model_id != "test-model") {
+        valid.store(false);
+      }
+
+      const auto snapshot = model.CapacityInfoSnapshot();
+      const auto* requirement = snapshot.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+      if (!requirement || (*requirement != 8 && *requirement != 16) || snapshot.model_id != "test-model") {
         valid.store(false);
       }
 
@@ -140,24 +156,26 @@ TEST(ModelConstructionTest, BorrowedMetadataRemainsImmutableDuringConcurrentCapa
   done.store(true);
   reader.join();
   EXPECT_TRUE(valid.load());
-  EXPECT_EQ(original.GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}), 8);
+  EXPECT_EQ(original.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT), nullptr);
+  EXPECT_EQ(model.MinimumVramBytes(), std::optional<uint64_t>{8});
 }
 
-TEST(ModelConstructionTest, MovesRetainBorrowedMetadataFromBothModelsAndEarlierPublications) {
+TEST(ModelConstructionTest, MovesPreserveMetadataAndCapacitySnapshots) {
   auto source = MakeLeaf("source");
   auto destination = MakeLeaf("destination");
-  const auto& source_original = source.Info();
-  const auto& destination_original = destination.Info();
+  const auto source_original = source.Info();
   auto updated = source_original;
   updated.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
   source.UpdateCapacityRequirement(updated);
-  const auto& source_updated = source.Info();
+  const auto source_updated = source.CapacityInfoSnapshot();
   Model moved(std::move(source));
-  EXPECT_EQ(&moved.Info(), &source_updated);
+  EXPECT_EQ(moved.Info(), source_original);
+  EXPECT_EQ(moved.CapacityInfoSnapshot(), source_updated);
+  EXPECT_EQ(moved.MinimumVramBytes(), std::optional<uint64_t>{16});
   destination = std::move(moved);
-  EXPECT_EQ(&destination.Info(), &source_updated);
-  EXPECT_EQ(source_original.model_id, "source");
-  EXPECT_EQ(destination_original.model_id, "destination");
+  EXPECT_EQ(destination.Info(), source_original);
+  EXPECT_EQ(destination.CapacityInfoSnapshot(), source_updated);
+  EXPECT_EQ(destination.MinimumVramBytes(), std::optional<uint64_t>{16});
   EXPECT_EQ(source_updated.GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}), 16);
 }
 
@@ -347,17 +365,14 @@ TEST(ModelConstructionTest, BorrowedPathsRemainImmutableDuringConcurrentCacheRef
   EXPECT_STREQ(original, first.c_str());
 }
 
-TEST(ModelConstructionTest, MoveAssignmentRetainsBorrowedPathsFromBothModels) {
+TEST(ModelConstructionTest, MoveAssignmentPreservesCachedPath) {
   auto source = MakeLeaf("source");
   auto destination = MakeLeaf("destination");
   source.UpdateCachedState(std::string(100, 's'));
   destination.UpdateCachedState(std::string(100, 'd'));
-  const auto* source_path = source.GetPath().c_str();
-  const auto* destination_path = destination.GetPath().c_str();
+  const auto source_path = source.GetPath();
   destination = std::move(source);
-  EXPECT_STREQ(source_path, std::string(100, 's').c_str());
-  EXPECT_STREQ(destination_path, std::string(100, 'd').c_str());
-  EXPECT_EQ(destination.GetPath().c_str(), source_path);
+  EXPECT_EQ(destination.GetPath(), source_path);
 }
 
 TEST(ModelConstructionTest, ConcurrentSelectionReservationsRollbackWithoutReleasingAnotherLoad) {

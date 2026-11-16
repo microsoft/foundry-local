@@ -51,15 +51,6 @@ struct RemoteModelCatalog::CompatibilitySnapshot final : IEpDetector {
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override { return devices; }
   std::vector<ExecutionTarget> GetExecutionTargets() const override { return targets; }
 
-  std::map<std::string, std::vector<DeviceCapacity>> GetDeviceCapacities() const override {
-    std::map<std::string, std::vector<DeviceCapacity>> capacities;
-    for (const auto& target : targets) {
-      capacities[target.provider].push_back(target.capacity);
-    }
-
-    return capacities;
-  }
-
   static std::map<std::string, std::vector<std::string>> DeviceTypes(const std::vector<ExecutionTarget>& targets) {
     std::map<std::string, std::vector<std::string>> devices;
     for (const auto& target : targets) {
@@ -91,33 +82,9 @@ struct RemoteModelCatalog::CompatibilitySnapshot final : IEpDetector {
   mutable std::unordered_map<std::string, std::optional<GenAIConfig>> configured_models;
 };
 
-class RemoteModelCatalog::Devices final : public IEpDetector {
+class RemoteModelCatalog::Devices final {
  public:
   explicit Devices(const IEpDetector& local) : local_(local) {}
-
-  std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-    std::lock_guard lock(mutex_);
-    return hosted_ ? *hosted_ : local_.GetAvailableDevicesToEPs();
-  }
-
-  std::map<std::string, std::vector<DeviceCapacity>> GetDeviceCapacities() const override {
-    std::lock_guard lock(mutex_);
-    if (!hosted_) {
-      return local_.GetDeviceCapacities();
-    }
-
-    std::map<std::string, std::vector<DeviceCapacity>> capacities;
-    for (const auto& target : execution_targets_) {
-      capacities[target.provider].push_back(target.capacity);
-    }
-
-    return capacities;
-  }
-
-  std::vector<ExecutionTarget> GetExecutionTargets() const override {
-    std::lock_guard lock(mutex_);
-    return ExecutionTargetsLocked();
-  }
 
   std::shared_ptr<const CompatibilitySnapshot> Capture(bool include_device_types) const {
     std::lock_guard lock(mutex_);
@@ -184,8 +151,6 @@ void RemoteModelCatalog::SetRuntimeDevices(std::map<std::string, std::vector<std
   }
 }
 
-const IEpDetector& RemoteModelCatalog::CatalogDevices() const { return *devices_; }
-
 bool RemoteModelCatalog::IsModelCompatible(const ModelInfo& info) const {
   const auto* minimum = info.GetPropertyStr(FOUNDRY_LOCAL_MODEL_PROP_MIN_FL_VERSION_STR);
   if (minimum && !minimum->empty() && !IsFoundryLocalVersionCompatible(FOUNDRY_LOCAL_VERSION, *minimum)) return false;
@@ -195,20 +160,14 @@ bool RemoteModelCatalog::IsModelCompatible(const ModelInfo& info) const {
 }
 
 std::vector<Model> RemoteModelCatalog::CreateModels(const std::vector<ModelInfo>& infos, Query query,
-                                                   const VariantPolicy* policy) const {
+                                                   const VariantPolicy& policy) const {
   std::vector<Model> models;
   models.reserve(infos.size());
   const bool needs_eligibility = GetType() == CatalogType::kAzureRegistry &&
                                 (query == Query::Listing || query == Query::History);
-  std::optional<VariantPolicy> owned_policy;
-  if (!policy && (needs_eligibility || query == Query::History)) {
-    owned_policy = MakeVariantPolicy();
-    policy = &*owned_policy;
-  }
-
   const auto* eligible = needs_eligibility
-      ? (query == Query::Listing ? &policy->admission : &policy->eligibility) : nullptr;
-  const auto* visible = query == Query::History ? &policy->visibility : nullptr;
+      ? (query == Query::Listing ? &policy.admission : &policy.eligibility) : nullptr;
+  const auto* visible = query == Query::History ? &policy.visibility : nullptr;
   for (const auto& info : infos) {
     if (!IsModelCompatible(info)) continue;
 
@@ -222,12 +181,8 @@ std::vector<Model> RemoteModelCatalog::CreateModels(const std::vector<ModelInfo>
   return models;
 }
 
-std::vector<Model> RemoteModelCatalog::FetchModels() const {
-  return FetchModels(MakeVariantPolicy());
-}
-
 std::vector<Model> RemoteModelCatalog::FetchModels(const VariantPolicy& policy) const {
-  auto models = CreateModels(FetchModelInfos(policy), Query::Listing, &policy);
+  auto models = CreateModels(FetchModelInfos(policy), Query::Listing, policy);
   if (GetType() == CatalogType::kAzureRegistry) {
     std::map<std::string, int> latest;
     for (const auto& model : models) latest[model.Info().name] = std::max(latest[model.Info().name], model.Info().version);
@@ -236,28 +191,19 @@ std::vector<Model> RemoteModelCatalog::FetchModels(const VariantPolicy& policy) 
   return models;
 }
 
-std::optional<std::vector<Model>> RemoteModelCatalog::FetchLookupModels() const {
-  const auto infos = FetchLookupModelInfos();
-  return infos ? std::optional(CreateModels(*infos, Query::Lookup)) : std::nullopt;
-}
-
-std::vector<Model> RemoteModelCatalog::FetchModelsByIds(const std::vector<std::string>& ids) const {
-  return CreateModels(FetchModelInfosByIds(ids), Query::Exact);
+std::optional<std::vector<Model>> RemoteModelCatalog::FetchLookupModels(const VariantPolicy& policy) const {
+  const auto infos = FetchLookupModelInfos(policy);
+  return infos ? std::optional(CreateModels(*infos, Query::Lookup, policy)) : std::nullopt;
 }
 
 std::vector<Model> RemoteModelCatalog::FetchModelsByIds(const std::vector<std::string>& ids,
                                                        const VariantPolicy& policy) const {
-  return CreateModels(FetchModelInfosByIds(ids, policy), Query::Exact, &policy);
-}
-
-std::vector<Model> RemoteModelCatalog::FetchModelVersions(const std::string& alias, const std::string& name,
-                                                         int max_versions) const {
-  return FetchModelVersions(alias, name, max_versions, MakeVariantPolicy());
+  return CreateModels(FetchModelInfosByIds(ids, policy), Query::Exact, policy);
 }
 
 std::vector<Model> RemoteModelCatalog::FetchModelVersions(const std::string& alias, const std::string& name,
                                                          int max_versions, const VariantPolicy& policy) const {
-  auto models = CreateModels(FetchModelVersionInfos(alias, name, max_versions, policy), Query::History, &policy);
+  auto models = CreateModels(FetchModelVersionInfos(alias, name, max_versions, policy), Query::History, policy);
   if (GetType() == CatalogType::kAzureRegistry) {
     std::sort(models.begin(), models.end(), Model::CompareBestFirst);
     std::map<std::string, int> counts;
@@ -266,14 +212,6 @@ std::vector<Model> RemoteModelCatalog::FetchModelVersions(const std::string& ali
     }
   }
   return models;
-}
-
-BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeVariantEligibility() const {
-  return MakeVariantPolicy().eligibility;
-}
-
-BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeVariantVisibility() const {
-  return MakeVariantPolicy().visibility;
 }
 
 BaseModelCatalog::VariantPolicy RemoteModelCatalog::MakeVariantPolicy() const {
@@ -300,16 +238,13 @@ BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeCompatibilityPredic
       return true;
     }
 
-    ModelCapacityRequirements requirements;
-    if (const auto* bytes = info.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT); bytes && *bytes >= 0) {
-      requirements.minimum_vram_bytes = static_cast<uint64_t>(*bytes);
-    }
+    ModelCapacityRequirements requirements{variant.MinimumVramBytes()};
 
     if (capacity_only && (info.device_type != DeviceType::kGPU || !requirements.minimum_vram_bytes)) {
       return true;
     }
 
-    bool generic_gpu = info.model_id.find("generic-gpu") != std::string::npos;
+    const bool generic_gpu = info.model_id.find("generic-gpu") != std::string::npos;
     bool is_multimodal = HasNonTextModalities(info);
     auto provider = info.execution_provider;
     const GenAIConfig* configured_model = nullptr;
@@ -331,14 +266,8 @@ BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeCompatibilityPredic
           configured_model = &*entry->second;
           is_multimodal = is_multimodal || (configured_model->model && configured_model->model->IsMultiModal());
           const auto configured_provider = configured_model->DefaultProvider();
-          const bool constrained = configured_model->ProviderDeviceSelection(configured_provider).IsConstrained();
-          if (provider.empty() ||
-              (!configured_provider.empty() && (!generic_gpu || is_multimodal || constrained))) {
+          if (provider.empty() || !configured_provider.empty()) {
             provider = configured_provider;
-          }
-
-          if (constrained) {
-            generic_gpu = false;
           }
         } else if (provider.empty() && !generic_gpu) {
           return capacity_only;
@@ -352,13 +281,24 @@ BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeCompatibilityPredic
 
     provider = ToLower(EPUtils::NormalizeRegistrationName(provider));
 
-    const auto meets_capacity = [&](const std::string& required_provider, bool select_provider = false) {
+    bool promoted = false;
+    if (generic_gpu) {
+      if (!is_multimodal && snapshot->providers.contains("cudaexecutionprovider")) {
+        provider = "cudaexecutionprovider";
+        promoted = true;
+      } else if (snapshot->providers.contains("webgpuexecutionprovider")) {
+        provider = "webgpuexecutionprovider";
+        promoted = true;
+      }
+    }
+
+    const auto meets_capacity = [&] {
       return !check_capacity ||
              EvaluateProviderCapacity(info.device_type == DeviceType::kGPU, requirements,
                                       ConfiguredCapacityTargets(snapshot->targets,
-                                                                select_provider ? nullptr : configured_model,
+                                                                promoted ? nullptr : configured_model,
                                                                 requirements.minimum_vram_bytes),
-                                      required_provider, select_provider, is_multimodal)
+                                      provider, false, is_multimodal)
                      .state != CompatibilityState::kDoesNotFit;
     };
 
@@ -370,20 +310,13 @@ BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeCompatibilityPredic
 
       return std::any_of(device->second.begin(), device->second.end(), [&](const std::string& ep) {
                const auto available = ToLower(EPUtils::NormalizeRegistrationName(ep));
-               return available == provider ||
-                      (generic_gpu && (available == "webgpuexecutionprovider" ||
-                                       (!is_multimodal && available == "cudaexecutionprovider")));
-             }) && meets_capacity(provider, generic_gpu);
-    }
-
-    if (generic_gpu && (snapshot->providers.contains("webgpuexecutionprovider") ||
-                        (!is_multimodal && snapshot->providers.contains("cudaexecutionprovider")))) {
-      return meets_capacity(provider, true);
+               return available == provider;
+             }) && meets_capacity();
     }
 
     return (capacity_only || provider.empty() || provider == "cpuexecutionprovider" ||
             snapshot->providers.contains(provider)) &&
-           meets_capacity(provider);
+           meets_capacity();
   };
 }
 

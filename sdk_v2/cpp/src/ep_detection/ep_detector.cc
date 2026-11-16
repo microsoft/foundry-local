@@ -35,34 +35,6 @@ bool IsTrtRtxEp(std::string_view name) {
 
 }  // namespace
 
-std::vector<ExecutionTarget> IEpDetector::GetExecutionTargets() const {
-  const auto capacities = GetDeviceCapacities();
-  std::map<std::string, std::string> provider_types;
-  for (const auto& [device_type, providers] : GetAvailableDevicesToEPs()) {
-    for (const auto& provider : providers) {
-      provider_types.emplace(provider, device_type);
-    }
-  }
-
-  std::vector<ExecutionTarget> targets;
-  for (const auto& [provider, device_capacities] : capacities) {
-    const auto type = provider_types.find(provider);
-    for (size_t index = 0; index < device_capacities.size(); ++index) {
-      targets.push_back({provider, static_cast<uint32_t>(index),
-                         type == provider_types.end() ? std::string{} : type->second, device_capacities[index]});
-    }
-  }
-
-  for (const auto& [provider, device_type] : provider_types) {
-    const auto found = capacities.find(provider);
-    if (found == capacities.end() || found->second.empty()) {
-      targets.push_back({provider, 0, device_type, {}});
-    }
-  }
-
-  return targets;
-}
-
 EpDetector::EpDetector(const OrtApi& ort_api, OrtEnv& ort_env,
                        std::vector<std::unique_ptr<IEpBootstrapper>> bootstrappers,
                        ILogger& logger,
@@ -155,17 +127,6 @@ std::map<std::string, std::vector<std::string>> EpDetector::GetAvailableDevicesT
   }
 
   return devices;
-}
-
-std::map<std::string, std::vector<DeviceCapacity>> EpDetector::GetDeviceCapacities() const {
-  std::map<std::string, std::vector<DeviceCapacity>> capacities;
-  for (const auto& target : GetExecutionTargets()) {
-    if (target.device_type == "GPU") {
-      capacities[target.provider].push_back(target.capacity);
-    }
-  }
-
-  return capacities;
 }
 
 std::vector<ExecutionTarget> EpDetector::GetExecutionTargets() const {

@@ -32,11 +32,12 @@ class AzureRegistryCatalog final : public RemoteModelCatalog {
   std::vector<Model*> GetLoadedModels() const override;
 
  protected:
-  std::vector<ModelInfo> FetchModelInfos() const override;
-  std::optional<std::vector<ModelInfo>> FetchLookupModelInfos() const override;
+  std::vector<ModelInfo> FetchModelInfos(const VariantPolicy& policy) const override;
+  std::optional<std::vector<ModelInfo>> FetchLookupModelInfos(const VariantPolicy& policy) const override;
   std::vector<ModelInfo> FetchModelVersionInfos(const std::string& alias, const std::string& name,
-                                       int max_versions) const override;
-  std::vector<ModelInfo> FetchModelInfosByIds(const std::vector<std::string>& ids) const override;
+                                               int max_versions, const VariantPolicy& policy) const override;
+  std::vector<ModelInfo> FetchModelInfosByIds(const std::vector<std::string>& ids,
+                                            const VariantPolicy& policy) const override;
   bool IsAuthoritativeSnapshot() const override { return true; }
   bool RefreshOnEveryAccess() const override { return false; }
   bool ShouldRethrowFetchErrors() const override { return true; }
@@ -50,7 +51,7 @@ class AzureRegistryCatalog final : public RemoteModelCatalog {
   std::optional<ModelInfo> Adapt(const nlohmann::json& model) const;
   std::vector<ModelInfo> AdaptModels(const std::vector<nlohmann::json>& models) const;
   std::vector<Model*> RetainedVariants() const;
-  std::vector<Model> CachedVariants(const std::string& alias) const;
+  std::vector<Model> CachedVariants(const std::string& alias, const VariantPolicy& policy) const;
   Model* GetModel(const std::string& alias, VariantPolicy policy) const;
   void PublishAliasPolicy(VariantPolicy& policy,
                           const std::function<void(const VariantPolicy&)>& publish) const;

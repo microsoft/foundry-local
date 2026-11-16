@@ -25,6 +25,10 @@ class CpuCudaEpDetector : public fl::IEpDetector {
     };
   }
 
+  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}, {"CUDAExecutionProvider", 0, "GPU", {}}};
+  }
+
   bool PrepareForModelLoad(std::string_view) override { return true; }
 };
 

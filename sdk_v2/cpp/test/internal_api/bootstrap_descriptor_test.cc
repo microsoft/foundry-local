@@ -795,13 +795,15 @@ TEST_F(BootstrapDescriptorTest, PublicConfigurationLazilyRoutesExistingApisThrou
     EXPECT_FALSE(coordinator.Store().Read());
     ASSERT_FL_OK(native, native->GetCatalogApi()->GetModelVariant(public_catalog, "tiny-cache:1", &cached_model));
     ASSERT_NE(cached_model, nullptr);
-    const auto record = coordinator.Store().Read();
-    ASSERT_TRUE(record && record->process);
-    ProcessWatch process(*record->process);
+    EXPECT_FALSE(coordinator.Store().Read());
     int cached = 0;
     ASSERT_FL_OK(native, model_api->IsCached(cached_model, &cached));
     ASSERT_EQ(cached, 1);
+    EXPECT_FALSE(coordinator.Store().Read());
     ASSERT_FL_OK(native, model_api->Load(cached_model));
+    const auto record = coordinator.Store().Read();
+    ASSERT_TRUE(record && record->process);
+    ProcessWatch process(*record->process);
     ASSERT_FL_OK(native, inference->Session_Create(cached_model, &first));
     inference->Session_Release(first);
     first = nullptr;

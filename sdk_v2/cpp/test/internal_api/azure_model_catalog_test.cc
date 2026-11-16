@@ -26,7 +26,6 @@
 #include <fstream>
 #include <future>
 #include <memory>
-#include <limits>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -169,9 +168,25 @@ class CountingCatalogEpDetector final : public IEpDetector {
 
   mutable int calls = 0;
   mutable int capacity_calls = 0;
-  std::map<std::string, std::vector<DeviceCapacity>> GetDeviceCapacities() const override {
+  std::vector<ExecutionTarget> GetExecutionTargets() const override {
+    ++calls;
     ++capacity_calls;
-    return capacities;
+    std::vector<ExecutionTarget> targets;
+    for (const auto& [type, providers] : devices) {
+      for (const auto& provider : providers) {
+        const auto found = capacities.find(provider);
+        if (found == capacities.end() || found->second.empty()) {
+          targets.push_back({provider, 0, type, {}});
+          continue;
+        }
+
+        for (const auto& capacity : found->second) {
+          targets.push_back({provider, 0, type, capacity});
+        }
+      }
+    }
+
+    return targets;
   }
   std::map<std::string, std::vector<DeviceCapacity>> capacities;
   std::map<std::string, std::vector<std::string>> devices{{"CPU", {"CPUExecutionProvider"}}};
@@ -332,143 +347,6 @@ class AzureModelCatalogTest : public ::testing::Test {
   int model_handle_factory_calls_ = 0;
   std::atomic<int> config_read_calls_{0};
 };
-
-TEST(AzureModelCatalogCapacityEndToEndTest, RealCudaCapacityFiltersParsedCatalogAndOfflineSnapshot) {
-#if !defined(FOUNDRY_LOCAL_HAS_EP_DEVICE_MEMORY_CAPACITY)
-  GTEST_SKIP() << "Requires ORT with EpDevice_GetMemoryCapacity (PR #33447)";
-#else
-  const auto provider_library = Utils::GetEnv("FOUNDRY_LOCAL_TEST_CUDA_EP_LIBRARY");
-  if (!provider_library || provider_library->empty()) {
-    GTEST_SKIP() << "Set FOUNDRY_LOCAL_TEST_CUDA_EP_LIBRARY to the matching CUDA provider library";
-  }
-  const auto* api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
-  ASSERT_NE(api, nullptr);
-  const auto check_status = [api](OrtStatus* status) {
-    if (!status) {
-      return ::testing::AssertionSuccess();
-    }
-    const std::string message = api->GetErrorMessage(status);
-    api->ReleaseStatus(status);
-    return ::testing::AssertionFailure() << message;
-  };
-  OrtEnv* env = nullptr;
-  ASSERT_TRUE(check_status(api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "catalog-capacity-e2e", &env)));
-  ScopeGuard release_env([&]() noexcept { api->ReleaseEnv(env); });
-  const auto library_path = fs::path(*provider_library);
-  ASSERT_TRUE(check_status(api->RegisterExecutionProviderLibrary(env, "catalog-capacity-cuda", library_path.c_str())));
-  ScopeGuard unregister_provider([&]() noexcept {
-    if (auto* status = api->UnregisterExecutionProviderLibrary(env, "catalog-capacity-cuda")) {
-      api->ReleaseStatus(status);
-    }
-  });
-
-  fl::test::FakeServiceBindings services;
-  EpDetector detector(*api, *env, {}, services.logger, services.telemetry);
-  const auto capacities = detector.GetDeviceCapacities();
-  const auto cuda = capacities.find("CUDAExecutionProvider");
-  ASSERT_NE(cuda, capacities.end()) << "Configured CUDA provider must expose at least one visible GPU";
-  ASSERT_FALSE(cuda->second.empty());
-  const OrtEpDevice* const* ort_devices = nullptr;
-  size_t device_count = 0;
-  ASSERT_TRUE(check_status(api->GetEpDevices(env, &ort_devices, &device_count)));
-  uint64_t largest_total = 0;
-  size_t cuda_index = 0;
-  for (size_t index = 0; index < device_count; ++index) {
-    const auto* device = ort_devices[index];
-    const char* provider = api->EpDevice_EpName(device);
-    if (!provider || std::string_view(provider) != "CUDAExecutionProvider" ||
-        api->HardwareDevice_Type(api->EpDevice_Device(device)) != OrtHardwareDeviceType_GPU) {
-      continue;
-    }
-    uint64_t total = 0;
-    ASSERT_TRUE(check_status(api->EpDevice_GetMemoryCapacity(device, OrtDeviceMemoryType_DEFAULT, &total, nullptr)));
-    ASSERT_LT(cuda_index, cuda->second.size());
-    const auto& capacity = cuda->second[cuda_index++];
-    ASSERT_TRUE(capacity.total_vram_bytes.has_value()) << "Configured CUDA provider must support total capacity";
-    EXPECT_EQ(*capacity.total_vram_bytes, total);
-    largest_total = std::max(largest_total, total);
-  }
-  ASSERT_EQ(cuda_index, cuda->second.size());
-  ASSERT_GT(largest_total, 0u);
-  ASSERT_LT(largest_total, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
-  const auto oversized = static_cast<int64_t>(largest_total + 1);
-
-  nlohmann::json summaries = nlohmann::json::array();
-  const auto add_variant = [&](const std::string& name, const std::string& alias, const std::string& device,
-                               const std::string& provider, std::optional<int64_t> required) {
-    nlohmann::json metadata = {{"device", device}, {"executionProvider", provider}, {"modelType", "ONNX"}};
-    if (required) {
-      metadata["vRamFootprintBytes"] = *required;
-    }
-    summaries.push_back({
-        {"assetId", "azureml://registries/azureml/models/" + name + "/versions/1"},
-        {"name", name},
-        {"alias", alias},
-        {"version", "1"},
-        {"foundryLocal", ""},
-        {"deploymentOptions", {"Foundry Local on Devices"}},
-        {"variantInformation", {{"variantMetadata", std::move(metadata)}}},
-    });
-  };
-  add_variant("exact-cuda-gpu", "exact", "gpu", "CUDAExecutionProvider", static_cast<int64_t>(largest_total));
-  add_variant("mixed-cuda-gpu", "mixed", "gpu", "CUDAExecutionProvider", oversized);
-  add_variant("mixed-generic-cpu", "mixed", "cpu", "CPUExecutionProvider", oversized);
-  add_variant("hidden-cuda-gpu", "hidden", "gpu", "CUDAExecutionProvider", oversized);
-  add_variant("unknown-cuda-gpu", "unknown", "gpu", "CUDAExecutionProvider", std::nullopt);
-  add_variant("zero-cuda-gpu", "zero", "gpu", "CUDAExecutionProvider", 0);
-  const auto body = nlohmann::json({{"summaries", summaries}}).dump();
-  int requests = 0;
-  const auto client_factory = [&](const std::string& url, const std::string& filter, const IEpDetector& devices) {
-    return std::make_unique<AzureCatalogClient>(url, filter, devices, services.logger,
-                                                [&](const std::string&, const std::string&) {
-                                                  ++requests;
-                                                  http::HttpResponse response;
-                                                  response.status = 200;
-                                                  response.body = body;
-                                                  return response;
-                                                });
-  };
-  const auto model_factory = [&](ModelInfo info, std::string local_path) {
-    return Model::FromModelInfo(std::move(info), std::move(local_path), services.download_manager,
-                                services.model_load_manager);
-  };
-  const auto cache = fl::test::TempPath::CreateTempDir("fl_capacity_e2e_");
-  const std::vector<std::pair<std::string, std::optional<std::string>>> urls{{"https://catalog.test", std::nullopt}};
-  const auto verify = [&](AzureModelCatalog& catalog) {
-    const auto models = catalog.ListModels();
-    ASSERT_EQ(models.size(), 4u);
-    EXPECT_EQ(FindVariant(models, "mixed-cuda-gpu:1"), nullptr);
-    EXPECT_EQ(FindVariant(models, "hidden-cuda-gpu:1"), nullptr);
-    EXPECT_EQ(catalog.GetModel("hidden"), nullptr);
-    auto* exact = catalog.GetModel("exact");
-    ASSERT_NE(exact, nullptr);
-    EXPECT_EQ(exact->Id(), "exact-cuda-gpu:1");
-    const auto* requirement = exact->Info().GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
-    ASSERT_NE(requirement, nullptr);
-    EXPECT_EQ(*requirement, static_cast<int64_t>(largest_total));
-    auto* mixed = catalog.GetModel("mixed");
-    ASSERT_NE(mixed, nullptr);
-    EXPECT_EQ(mixed->Id(), "mixed-generic-cpu:1");
-    EXPECT_NE(catalog.GetModel("unknown"), nullptr);
-    EXPECT_NE(catalog.GetModel("zero"), nullptr);
-  };
-  TestAzureModelCatalog live(urls, cache.string(), model_factory, detector, services.logger, false,
-                             services.telemetry, client_factory);
-  ASSERT_NO_FATAL_FAILURE(verify(live));
-  EXPECT_GT(requests, 0);
-
-  CatalogCache snapshot(cache.string(), services.logger);
-  snapshot.Load();
-  const auto persisted = snapshot.GetCachedModels();
-  ASSERT_TRUE(persisted.has_value());
-  EXPECT_EQ(persisted->size(), summaries.size());
-  const int live_requests = requests;
-  TestAzureModelCatalog offline(urls, cache.string(), model_factory, detector, services.logger, true,
-                                services.telemetry, client_factory);
-  ASSERT_NO_FATAL_FAILURE(verify(offline));
-  EXPECT_EQ(requests, live_requests) << "Offline filtering must not fetch catalog metadata";
-#endif
-}
 
 TEST(AzureModelCatalogRuntimeTest, HostedDeviceChangesInvalidateMetadataWithoutChangingLocalProviderAvailability) {
   static std::atomic<uint64_t> sequence{0};
@@ -893,53 +771,6 @@ TEST_F(AzureModelCatalogTest, GpuCapacityFiltersDefaultWithoutHidingCpuFallback)
   EXPECT_EQ(catalog->GetModel("model")->Id(), cpu.model_id);
 }
 
-TEST_F(AzureModelCatalogTest, SameIdRequirementCorrectionsRefreshDefaultAndVisibilityWithoutReplacingHandles) {
-  const std::string url = "https://catalog.test";
-  auto gpu = MakeModelInfo("model-cuda-gpu:1", "model-cuda-gpu", 1, "model", "Azure");
-  gpu.device_type = DeviceType::kGPU;
-  gpu.execution_provider = "CUDAExecutionProvider";
-  gpu.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 8;
-  auto cpu = MakeModelInfo("model-generic-cpu:1", "model-generic-cpu", 1, "model", "Azure");
-  cpu.device_type = DeviceType::kCPU;
-  cpu.execution_provider = "CPUExecutionProvider";
-  auto behavior = AddBehavior(url);
-  behavior->all_models = {gpu, cpu};
-  CountingCatalogEpDetector detector;
-  detector.devices["GPU"] = {"CUDAExecutionProvider"};
-  detector.capacities["CUDAExecutionProvider"] = {{8}};
-  auto catalog = CreateCatalog({{url, std::nullopt}}, false, &detector);
-  auto* group = catalog->GetModel("model");
-  ASSERT_NE(group, nullptr);
-  auto* retained_gpu = catalog->GetModelVariant(gpu.model_id);
-  auto* retained_cpu = catalog->GetModelVariant(cpu.model_id);
-  ASSERT_NE(retained_gpu, nullptr);
-  ASSERT_NE(retained_cpu, nullptr);
-  ASSERT_EQ(group->SelectedLeaf(), retained_gpu);
-  const auto& original = retained_gpu->Info();
-  const auto original_metadata = gpu;
-  const auto* original_requirement = original.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
-  ASSERT_NE(original_requirement, nullptr);
-
-  for (const int64_t requirement : {16, 4}) {
-    SCOPED_TRACE(requirement);
-    gpu.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = requirement;
-    behavior->all_models = {gpu, cpu};
-    catalog->InvalidateCache();
-    EXPECT_EQ(catalog->GetModel("model"), group);
-    EXPECT_EQ(catalog->GetModelVariant(gpu.model_id), retained_gpu);
-    EXPECT_EQ(catalog->GetModelVariant(cpu.model_id), retained_cpu);
-    EXPECT_EQ(retained_gpu->Info().GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}),
-              requirement);
-    const bool fits = requirement <= 8;
-    EXPECT_EQ(group->SelectedLeaf(), fits ? retained_gpu : retained_cpu);
-    EXPECT_EQ(group->Variants().size(), fits ? 2u : 1u);
-    EXPECT_EQ(FindVariant(catalog->ListModels(), gpu.model_id), fits ? retained_gpu : nullptr);
-    EXPECT_EQ(group->CaptureExecutionModel().Id(), fits ? gpu.model_id : cpu.model_id);
-    EXPECT_EQ(original, original_metadata);
-    EXPECT_EQ(*original_requirement, 8);
-  }
-}
-
 TEST_F(AzureModelCatalogTest, InitialPopulationRetainsCapacityHiddenCachedVariants) {
   const std::string url = "https://catalog.test";
   auto gpu = MakeModelInfo("model-cuda-gpu:1", "model-cuda-gpu", 1, "model", "Azure");
@@ -1095,12 +926,17 @@ TEST_F(AzureModelCatalogTest, CorrectedSameIdVramRequirementChangesVisibilityWit
   ASSERT_NE(alias, nullptr);
   ASSERT_NE(leaf, nullptr);
   const auto* borrowed_info = &leaf->Info();
+  const auto original_info = *borrowed_info;
+  auto* cpu_leaf = catalog->GetModelVariant(cpu.model_id);
+  ASSERT_NE(cpu_leaf, nullptr);
+  EXPECT_EQ(alias->SelectedLeaf(), leaf);
+  const auto original_capture = leaf->CaptureExecutionModel();
   const int capacity_calls = detector.capacity_calls;
   const int fetch_all_calls = behavior->fetch_all_calls;
   catalog->ListModels();
   EXPECT_EQ(detector.capacity_calls, capacity_calls + 1);
   EXPECT_EQ(behavior->fetch_all_calls, fetch_all_calls);
-  for (const auto bytes : {std::optional<int64_t>(16), std::optional<int64_t>(8), std::optional<int64_t>{}}) {
+  for (const auto bytes : {std::optional<int64_t>(16), std::optional<int64_t>(4), std::optional<int64_t>{}}) {
     SCOPED_TRACE(bytes.value_or(-1));
     if (bytes) {
       gpu.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = *bytes;
@@ -1112,11 +948,18 @@ TEST_F(AzureModelCatalogTest, CorrectedSameIdVramRequirementChangesVisibilityWit
     catalog->InvalidateCache();
     EXPECT_EQ(catalog->GetModel("model"), alias);
     EXPECT_EQ(catalog->GetModelVariant(gpu.model_id), leaf);
+    EXPECT_EQ(catalog->GetModelVariant(cpu.model_id), cpu_leaf);
+    EXPECT_EQ(&leaf->Info(), borrowed_info);
+    EXPECT_EQ(*borrowed_info, original_info);
     EXPECT_EQ(borrowed_info->model_id, gpu.model_id);
     EXPECT_EQ(borrowed_info->int_properties.at(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT), 8);
-    EXPECT_EQ(leaf->Info().int_properties, gpu.int_properties);
+    EXPECT_EQ(leaf->CapacityInfoSnapshot().int_properties, gpu.int_properties);
     EXPECT_EQ(alias->Id(), bytes == 16 ? cpu.model_id : gpu.model_id);
+    EXPECT_EQ(alias->SelectedLeaf(), bytes == 16 ? cpu_leaf : leaf);
     EXPECT_EQ(alias->Variants().size(), bytes == 16 ? 1u : 2u);
+    EXPECT_EQ(FindVariant(catalog->ListModels(), gpu.model_id), bytes == 16 ? nullptr : leaf);
+    EXPECT_EQ(alias->CaptureExecutionModel().Id(), bytes == 16 ? cpu.model_id : gpu.model_id);
+    EXPECT_EQ(original_capture.MinimumVramBytes(), std::optional<uint64_t>{8});
     const auto captured = leaf->CaptureExecutionModel();
     EXPECT_EQ(captured.MinimumVramBytes(),
           bytes ? std::optional<uint64_t>(static_cast<uint64_t>(*bytes)) : std::nullopt);
@@ -1137,7 +980,7 @@ TEST_F(AzureModelCatalogTest, CatalogCapacityUsesConfiguredDeviceRatherThanAnoth
     std::optional<uint64_t> second_capacity = 8;
   } detector;
   const std::string url = "https://catalog.test";
-  auto gpu = MakeModelInfo("model-generic-gpu:1", "model-generic-gpu", 1, "model", "Azure");
+  auto gpu = MakeModelInfo("model-cuda-gpu:1", "model-cuda-gpu", 1, "model", "Azure");
   gpu.device_type = DeviceType::kGPU;
   gpu.execution_provider = "CUDAExecutionProvider";
   gpu.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
@@ -1208,7 +1051,7 @@ TEST_F(AzureModelCatalogTest, GpuCapacityDoesNotUseOtherProviderOrFilterMissingR
   CountingCatalogEpDetector detector;
   detector.devices["GPU"] = {"CUDAExecutionProvider", "WebGpuExecutionProvider"};
   detector.devices["NPU"] = {"QNNExecutionProvider"};
-  detector.capacities["CUDAExecutionProvider"] = {{8}, {8}};
+  detector.capacities["CUDAExecutionProvider"] = {{8}};
   detector.capacities["WebGpuExecutionProvider"] = {{64}};
   auto catalog = CreateCatalog({{url, std::nullopt}}, false, &detector);
 
@@ -1217,7 +1060,7 @@ TEST_F(AzureModelCatalogTest, GpuCapacityDoesNotUseOtherProviderOrFilterMissingR
   EXPECT_NE(catalog->GetModel("npu"), nullptr);
 }
 
-TEST_F(AzureModelCatalogTest, GenericGpuCapacityChecksEachEligibleProvider) {
+TEST_F(AzureModelCatalogTest, GenericGpuCapacityChecksExistingPreferredProviderRoute) {
   const std::string url = "https://catalog.test";
   auto gpu = MakeModelInfo("model-generic-gpu:1", "model-generic-gpu", 1, "model", "Azure");
   gpu.device_type = DeviceType::kGPU;
@@ -1232,6 +1075,11 @@ TEST_F(AzureModelCatalogTest, GenericGpuCapacityChecksEachEligibleProvider) {
   EXPECT_EQ(catalog->GetModel("model"), nullptr);
 
   detector.capacities["WebGpuExecutionProvider"] = {{16}};
+  catalog->InvalidateCache();
+  EXPECT_EQ(catalog->GetModel("model"), nullptr);
+
+  detector.devices["GPU"] = {"WebGpuExecutionProvider"};
+  detector.capacities.erase("CUDAExecutionProvider");
   catalog->InvalidateCache();
   EXPECT_NE(catalog->GetModel("model"), nullptr);
 }

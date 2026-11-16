@@ -9,7 +9,6 @@
 #include "internal_api/test_helpers.h"
 #include "internal_api/test_model_cache.h"
 #include "logger.h"
-#include "model_info.h"
 #include "util/path_safety.h"
 #include "utils/temp_path.h"
 
@@ -17,7 +16,6 @@
 
 #include <filesystem>
 #include <fstream>
-#include <optional>
 #include <string>
 #include <utility>
 
@@ -27,10 +25,11 @@ namespace {
 class GpuEpDetector : public fl::IEpDetector {
  public:
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-    return {
-        {"CPU", {"CPUExecutionProvider"}},
-        {"GPU", {"CUDAExecutionProvider"}},
-    };
+    return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"CUDAExecutionProvider"}}};
+  }
+
+  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}, {"CUDAExecutionProvider", 0, "GPU", {}}};
   }
 
   bool PrepareForModelLoad(std::string_view ep_name) override {
@@ -44,10 +43,11 @@ class GpuEpDetector : public fl::IEpDetector {
 class WebGpuEpDetector : public fl::IEpDetector {
  public:
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-    return {
-        {"CPU", {"CPUExecutionProvider"}},
-        {"GPU", {"WebGpuExecutionProvider"}},
-    };
+    return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"WebGpuExecutionProvider"}}};
+  }
+
+  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}, {"WebGpuExecutionProvider", 0, "GPU", {}}};
   }
 
   bool PrepareForModelLoad(std::string_view ep_name) override {
@@ -65,6 +65,10 @@ class CpuOnlyDetector : public fl::IEpDetector {
     return {{"CPU", {"CPUExecutionProvider"}}};
   }
 
+  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}};
+  }
+
   bool PrepareForModelLoad(std::string_view ep_name) override {
     prepared_ep = ep_name;
     return true;
@@ -77,7 +81,16 @@ class CpuOnlyDetector : public fl::IEpDetector {
 class AmdGpuEpDetector : public fl::IEpDetector {
  public:
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-    return {{"GPU", providers}};
+    return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", providers}};
+  }
+
+  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
+    std::vector<fl::ExecutionTarget> targets;
+    for (const auto& provider : providers) {
+      targets.push_back({provider, 0, "GPU", {}});
+    }
+
+    return targets;
   }
 
   bool PrepareForModelLoad(std::string_view ep_name) override {
@@ -89,63 +102,13 @@ class AmdGpuEpDetector : public fl::IEpDetector {
   std::string prepared_ep;
 };
 
-class CapacityGpuEpDetector final : public fl::IEpDetector {
- public:
-  std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-    return {{"GPU", {"CUDAExecutionProvider", "WebGpuExecutionProvider"}}};
-  }
-
-  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
-    return {{"CUDAExecutionProvider", 99, "GPU", {cuda_fits ? 24u : 8u}},
-            {"WebGpuExecutionProvider", 77, "GPU", {webgpu_fits ? 24u : 8u}}};
-  }
-
-  bool PrepareForModelLoad(std::string_view provider) override {
-    prepared = provider;
-    return false;
-  }
-
-  bool cuda_fits = true;
-  bool webgpu_fits = true;
-  std::string prepared;
-};
-
-class RoutingEpDetector final : public fl::IEpDetector {
- public:
-  std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-    std::map<std::string, std::vector<std::string>> providers;
-    for (const auto& target : targets) {
-      providers[target.device_type].push_back(target.provider);
-    }
-
-    return providers;
-  }
-
-  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override { return targets; }
-
-  bool PrepareForModelLoad(std::string_view provider) override {
-    prepared = provider;
-    return false;
-  }
-
-  std::vector<fl::ExecutionTarget> targets;
-  std::string prepared;
-};
-
-class RoutingLogger final : public fl::ILogger {
- public:
-  void Log(fl::LogLevel, std::string_view message) override { messages.append(message).append("\n"); }
-  std::string messages;
-};
-
 /// Creates a minimal model directory with a dummy genai_config.json.
 /// Cleans up on destruction.
 class TempModelDir {
  public:
   explicit TempModelDir(const std::string& model_name,
                         const std::string& provider = "",
-                        const std::string& model_type = "phi3",
-                        const std::string& provider_options = "{}")
+                        const std::string& model_type = "phi3")
       : root_(fl::test::TempPath::CreateTempDir("fl_model_load_" + model_name + "_")), path_(root_.string()) {
     // Write a minimal genai_config.json
     std::ofstream config(std::filesystem::path(path_) / "genai_config.json");
@@ -153,7 +116,7 @@ class TempModelDir {
       config << R"({"model": {"type": ")" << model_type << R"("}})";
     } else {
       config << R"({"model":{"type":")" << model_type << R"(","decoder":{"session_options":{"provider_options":[{")"
-              << provider << R"(":)" << provider_options << R"(}]}}}})";
+             << provider << R"(":{}}]}}}})";
     }
   }
 
@@ -421,406 +384,6 @@ TEST(ModelLoadManagerTest, LoadGenericGpuModel_ExplicitCudaOverride_StillSelects
 
   EXPECT_THROW(mgr.LoadModel(dir.path(), "model-generic-gpu:1", fl::ExecutionProvider::kCUDA), fl::Exception);
   EXPECT_EQ(ep.prepared_ep, "CUDAExecutionProvider");
-}
-
-TEST(ModelLoadManagerTest, CapacityAwareGenericGpuLoadPreparesFittingProvider) {
-  CapacityGpuEpDetector detector;
-  fl::ModelInfo info;
-  info.model_id = "model-generic-gpu:1";
-  info.device_type = fl::DeviceType::kGPU;
-  info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
-  TempModelDir directory("capacity-generic", "dml");
-  fl::StderrLogger logger;
-  fl::ModelLoadManager manager(detector, logger);
-  for (const bool cuda_fits : {false, true}) {
-    SCOPED_TRACE(cuda_fits);
-    detector.cuda_fits = cuda_fits;
-    for (const auto override_ep : {fl::ExecutionProvider::kDefault, fl::ExecutionProvider::kCUDA}) {
-      SCOPED_TRACE(static_cast<int>(override_ep));
-      detector.prepared.clear();
-      const bool insufficient_capacity = !cuda_fits && override_ep == fl::ExecutionProvider::kCUDA;
-      const auto* expected_provider = cuda_fits ? "CUDAExecutionProvider" : "WebGpuExecutionProvider";
-      try {
-        manager.LoadModel(directory.path(), info.model_id, override_ep, &info);
-        FAIL() << "Expected capacity rejection or injected preparation failure";
-      } catch (const fl::Exception& error) {
-        EXPECT_EQ(error.code(),
-                  insufficient_capacity ? FOUNDRY_LOCAL_ERROR_INVALID_USAGE : FOUNDRY_LOCAL_ERROR_INTERNAL);
-        EXPECT_NE(std::string(error.what()).find(insufficient_capacity ? "sufficient total GPU memory"
-                                                                       : "failed to prepare"),
-                  std::string::npos);
-      }
-
-      EXPECT_EQ(detector.prepared, insufficient_capacity ? "" : expected_provider);
-    }
-  }
-}
-
-TEST(ModelLoadManagerTest, CapacityAwareGenericGpuMultimodalLoadPreservesWebGpuRestrictionAndCudaOverride) {
-  CapacityGpuEpDetector detector;
-  fl::ModelInfo info;
-  info.model_id = "model-generic-gpu:1";
-  info.device_type = fl::DeviceType::kGPU;
-  info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
-  TempModelDir directory("capacity-generic-multimodal", "webgpu", "phi3v");
-  fl::StderrLogger logger;
-  fl::ModelLoadManager manager(detector, logger);
-  for (const bool webgpu_fits : {false, true}) {
-    SCOPED_TRACE(webgpu_fits);
-    detector.webgpu_fits = webgpu_fits;
-    for (const auto override_ep : {fl::ExecutionProvider::kDefault, fl::ExecutionProvider::kCUDA}) {
-      SCOPED_TRACE(static_cast<int>(override_ep));
-      detector.prepared.clear();
-      const bool insufficient_capacity = !webgpu_fits && override_ep == fl::ExecutionProvider::kDefault;
-      try {
-        manager.LoadModel(directory.path(), info.model_id, override_ep, &info);
-        FAIL() << "Expected capacity rejection or injected preparation failure";
-      } catch (const fl::Exception& error) {
-        EXPECT_EQ(error.code(),
-                  insufficient_capacity ? FOUNDRY_LOCAL_ERROR_INVALID_USAGE : FOUNDRY_LOCAL_ERROR_INTERNAL);
-        EXPECT_NE(std::string(error.what()).find(insufficient_capacity ? "sufficient total GPU memory"
-                                                                       : "failed to prepare"),
-                  std::string::npos);
-      }
-
-      const auto* expected_provider = override_ep == fl::ExecutionProvider::kCUDA ? "CUDAExecutionProvider"
-                                : "WebGpuExecutionProvider";
-      EXPECT_EQ(detector.prepared, insufficient_capacity ? "" : expected_provider);
-    }
-  }
-}
-
-TEST(ModelLoadManagerTest, CapacityAwareLoadPreservesConfiguredCudaOrdinalAndRedactsOptions) {
-  class TargetDetector final : public fl::IEpDetector {
-   public:
-    std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-      return {{"GPU", {"CUDAExecutionProvider"}}};
-    }
-
-    std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
-      return {{"CUDAExecutionProvider", 99, "GPU", {8}, {{"device_id", "0"}}},
-              {"CUDAExecutionProvider", 99, "GPU", {second_capacity}, {{"device_id", "1"}}}};
-    }
-
-    bool PrepareForModelLoad(std::string_view provider) override {
-      prepared = provider;
-      return false;
-    }
-
-    std::string prepared;
-    std::optional<uint64_t> second_capacity = 24;
-  } detector;
-  RoutingLogger logger;
-  fl::ModelInfo info;
-  info.model_id = "model-cuda-gpu:1";
-  info.device_type = fl::DeviceType::kGPU;
-  info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
-  TempModelDir directory("capacity-second-gpu", "cuda");
-  fl::ModelLoadManager manager(detector, logger);
-  std::ofstream(std::filesystem::path(directory.path()) / "genai_config.json")
-      << R"({"model":{"type":"phi3","decoder":{"session_options":{"provider_options":[{"cuda":{"device_id":"0"}}]}}}})";
-  try {
-    manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info);
-    FAIL() << "Expected insufficient capacity for the configured CUDA device";
-  } catch (const fl::Exception& error) {
-    EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
-    EXPECT_NE(std::string(error.what()).find("sufficient total GPU memory"), std::string::npos);
-  }
-
-  EXPECT_TRUE(detector.prepared.empty());
-  for (const auto* options : {R"({"device_id":"1"})", R"({"device_filtering_options":{"hardware_device_id":99}})"}) {
-    SCOPED_TRACE(options);
-    std::ofstream(std::filesystem::path(directory.path()) / "genai_config.json")
-        << R"({"model":{"type":"phi3","decoder":{"session_options":{"provider_options":[{"cuda":)"
-        << options << R"(}]}}}})";
-    detector.prepared.clear();
-    try {
-      manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info);
-      FAIL() << "Expected injected preparation failure";
-    } catch (const fl::Exception& error) {
-      EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_INTERNAL);
-      EXPECT_NE(std::string(error.what()).find("failed to prepare CUDAExecutionProvider"), std::string::npos);
-    }
-
-    EXPECT_EQ(detector.prepared, "CUDAExecutionProvider");
-  }
-
-  EXPECT_NE(logger.messages.find("capacity-compatible provider CUDAExecutionProvider hardware_id=99"),
-            std::string::npos);
-  std::ofstream(std::filesystem::path(directory.path()) / "genai_config.json")
-      << R"({"model":{"type":"phi3","decoder":{"session_options":{"provider_options":[{"cuda":{"device_id":"1"}}]}}}})";
-  logger.messages.clear();
-  detector.prepared.clear();
-  EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kCUDA, &info), fl::Exception);
-  EXPECT_EQ(detector.prepared, "CUDAExecutionProvider");
-  EXPECT_EQ(logger.messages.find("capacity-compatible"), std::string::npos);
-  detector.second_capacity.reset();
-  std::ofstream(std::filesystem::path(directory.path()) / "genai_config.json")
-      << R"({"model":{"type":"phi3v","decoder":{"session_options":{"provider_options":[{"cuda":{"device_id":"1"}}]}},
-             "encoder":{"session_options":{"provider_options":[{"cuda":{"device_id":"1"}}]}}}})";
-  detector.prepared.clear();
-  EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info),
-               fl::Exception);
-  EXPECT_EQ(detector.prepared, "CUDAExecutionProvider");
-  EXPECT_EQ(logger.messages.find("options="), std::string::npos);
-  EXPECT_EQ(logger.messages.find("device_id"), std::string::npos);
-  EXPECT_EQ(logger.messages.find("device_filtering_options"), std::string::npos);
-}
-
-TEST(ModelLoadManagerTest, CapacityAwareUnknownGenericGpuFallsBackToEligibleProvider) {
-  for (const bool cuda_available : {false, true}) {
-    for (const bool other_provider_insufficient : {false, true}) {
-      SCOPED_TRACE(cuda_available);
-      SCOPED_TRACE(other_provider_insufficient);
-      RoutingEpDetector detector;
-      const auto* expected_provider = cuda_available ? "CUDAExecutionProvider" : "WebGpuExecutionProvider";
-      const auto* configured_provider = cuda_available ? "webgpu" : "cuda";
-      detector.targets = {{expected_provider, 7, "GPU", {}, {}}};
-      if (other_provider_insufficient) {
-        const auto* other_provider = cuda_available ? "WebGpuExecutionProvider" : "CUDAExecutionProvider";
-        detector.targets.push_back({other_provider, 9, "GPU", {8}, {}});
-      }
-
-      fl::ModelInfo info;
-      info.model_id = "model-generic-gpu:1";
-      info.device_type = fl::DeviceType::kGPU;
-      info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
-      TempModelDir directory("capacity-unknown-provider-fallback", configured_provider);
-      RoutingLogger logger;
-      fl::ModelLoadManager manager(detector, logger);
-      EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info),
-                   fl::Exception);
-      EXPECT_EQ(detector.prepared, expected_provider);
-      EXPECT_EQ(logger.messages.find("capacity-compatible"), std::string::npos);
-    }
-  }
-}
-
-TEST(ModelLoadManagerTest, CapacityAwareUnknownGenericGpuPreservesPriorityAndMultimodalRestriction) {
-  for (const bool is_multimodal : {false, true}) {
-    for (const bool webgpu_available : {false, true}) {
-      SCOPED_TRACE(is_multimodal);
-      SCOPED_TRACE(webgpu_available);
-      RoutingEpDetector detector;
-      detector.targets = {{"CUDAExecutionProvider", 7, "GPU", {}, {}}};
-      if (webgpu_available) {
-        detector.targets.push_back({"WebGpuExecutionProvider", 9, "GPU", {}, {}});
-      }
-
-      fl::ModelInfo info;
-      info.model_id = "model-generic-gpu:1";
-      info.device_type = fl::DeviceType::kGPU;
-      info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
-      TempModelDir directory("capacity-unknown-priority", "webgpu", is_multimodal ? "phi3v" : "phi3");
-      RoutingLogger logger;
-      fl::ModelLoadManager manager(detector, logger);
-      EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info),
-                   fl::Exception);
-      EXPECT_EQ(detector.prepared, !is_multimodal ? "CUDAExecutionProvider"
-                                   : webgpu_available ? "WebGpuExecutionProvider" : "");
-      EXPECT_EQ(logger.messages.find("capacity-compatible"), std::string::npos);
-    }
-  }
-}
-
-TEST(ModelLoadManagerTest, UnknownCapacityDoesNotPromoteConstrainedGenericGpuProvider) {
-  CapacityGpuEpDetector detector;
-  fl::ModelInfo info;
-  info.model_id = "model-generic-gpu:1";
-  info.device_type = fl::DeviceType::kGPU;
-  info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
-  TempModelDir directory("capacity-constrained", "webgpu", "phi3", R"({"device_id":"1"})");
-  RoutingLogger logger;
-  fl::ModelLoadManager manager(detector, logger);
-  for (const bool has_requirement : {true, false}) {
-    SCOPED_TRACE(has_requirement);
-    if (!has_requirement) {
-      info.int_properties.clear();
-    }
-
-    detector.prepared.clear();
-    EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info),
-                 fl::Exception);
-    EXPECT_EQ(detector.prepared, "WebGpuExecutionProvider");
-    EXPECT_EQ(logger.messages.find("capacity-compatible"), std::string::npos);
-  }
-}
-
-TEST(ModelLoadManagerTest, CapacityAwareAmbiguousCudaDeviceReachesPreparationWithoutRetargeting) {
-  RoutingEpDetector detector;
-  detector.targets = {{"CUDAExecutionProvider", 99, "GPU", {8}, {{"device_id", "0"}}},
-                      {"CUDAExecutionProvider", 99, "GPU", {24}, {{"device_id", "1"}}}};
-  RoutingLogger logger;
-  fl::ModelInfo info;
-  info.model_id = "model-cuda-gpu:1";
-  info.device_type = fl::DeviceType::kGPU;
-  info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
-  TempModelDir directory("capacity-second-unconfigured-gpu", "cuda");
-  fl::ModelLoadManager manager(detector, logger);
-  try {
-    manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info);
-    FAIL() << "Expected injected preparation failure";
-  } catch (const fl::Exception& error) {
-    EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_INTERNAL);
-    EXPECT_NE(std::string(error.what()).find("failed to prepare CUDAExecutionProvider"), std::string::npos);
-  }
-
-  EXPECT_EQ(detector.prepared, "CUDAExecutionProvider");
-  EXPECT_EQ(logger.messages.find("capacity-compatible"), std::string::npos);
-}
-
-TEST(ModelLoadManagerTest, CapacityAwareUnknownProviderCapacityPreservesConfiguredNonFirstGpu) {
-  RoutingEpDetector detector;
-  detector.targets = {{"AMDGPUExecutionProvider", 7, "GPU", {}, {{"device_id", "0"}}},
-                      {"AMDGPUExecutionProvider", 9, "GPU", {}, {{"device_id", "1"}}}};
-  fl::ModelInfo info;
-  info.model_id = "configured-amdgpu:1";
-  info.device_type = fl::DeviceType::kGPU;
-  info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
-  TempModelDir directory("capacity-unknown-provider", "AMDGPUExecutionProvider", "phi3", R"({"device_id":"1"})");
-  RoutingLogger logger;
-  fl::ModelLoadManager manager(detector, logger);
-  EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info),
-               fl::Exception);
-  EXPECT_EQ(detector.prepared, "AMDGPUExecutionProvider");
-  EXPECT_EQ(logger.messages.find("capacity-compatible"), std::string::npos);
-}
-
-TEST(ModelLoadManagerTest, CapacityAwareUnknownGenericGpuPreservesConfiguredProviderAndDevice) {
-  RoutingEpDetector detector;
-  detector.targets = {{"CUDAExecutionProvider", 7, "GPU", {}, {{"device_id", "0"}}},
-                      {"WebGpuExecutionProvider", 9, "GPU", {}, {{"device_id", "1"}}}};
-  fl::ModelInfo info;
-  info.model_id = "model-generic-gpu:1";
-  info.device_type = fl::DeviceType::kGPU;
-  info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
-  TempModelDir directory("capacity-unknown-generic", "webgpu", "phi3", R"({"device_id":"1"})");
-  RoutingLogger logger;
-  fl::ModelLoadManager manager(detector, logger);
-  EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info),
-               fl::Exception);
-  EXPECT_EQ(detector.prepared, "WebGpuExecutionProvider");
-  EXPECT_EQ(logger.messages.find("capacity-compatible"), std::string::npos);
-}
-
-TEST(ModelLoadManagerTest, CapacityAwareKnownFitRespectsFilterAndDoesNotLogOpaqueOptions) {
-  RoutingEpDetector detector;
-  detector.targets = {{"WebGpuExecutionProvider", 7, "GPU", {32}, {{"device_id", "0"}}},
-                      {"WebGpuExecutionProvider", 9, "GPU", {24},
-                       {{"device_id", "1"}, {"opaque_plugin_option", "sensitive-plugin-value"}}}};
-  fl::ModelInfo info;
-  info.model_id = "configured-webgpu:1";
-  info.device_type = fl::DeviceType::kGPU;
-  info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
-  TempModelDir directory("capacity-filtered-fit", "webgpu", "phi3", R"({"device_id":"1"})");
-  RoutingLogger logger;
-  fl::ModelLoadManager manager(detector, logger);
-  EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info),
-               fl::Exception);
-  EXPECT_EQ(detector.prepared, "WebGpuExecutionProvider");
-  EXPECT_NE(logger.messages.find("capacity-compatible provider WebGpuExecutionProvider hardware_id=9"),
-            std::string::npos);
-  EXPECT_EQ(logger.messages.find("hardware_id=7"), std::string::npos);
-  EXPECT_EQ(logger.messages.find("opaque_plugin_option"), std::string::npos);
-  EXPECT_EQ(logger.messages.find("sensitive-plugin-value"), std::string::npos);
-  EXPECT_EQ(logger.messages.find("options="), std::string::npos);
-}
-
-TEST(ModelLoadManagerTest, CapacityAwareCudaDeviceAndTuningPreservesProviderOnlyOverrides) {
-  for (const auto ep : {fl::ExecutionProvider::kDefault, fl::ExecutionProvider::kCUDA}) {
-    SCOPED_TRACE(static_cast<int>(ep));
-    RoutingEpDetector detector;
-    detector.targets = {{"CUDAExecutionProvider", 0, "GPU", {8}, {{"device_id", "0"}}},
-                        {"CUDAExecutionProvider", 1, "GPU", {24}, {{"device_id", "1"}}}};
-    fl::ModelInfo info;
-    info.model_id = "configured-cuda:1";
-    info.device_type = fl::DeviceType::kGPU;
-    info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
-    TempModelDir directory("capacity-cuda-tuning", "cuda", "phi3",
-                           R"({"device_id":"1","enable_cuda_graph":"0"})");
-    RoutingLogger logger;
-    fl::ModelLoadManager manager(detector, logger);
-    try {
-      manager.LoadModel(directory.path(), info.model_id, ep, &info);
-      FAIL() << "Expected injected preparation failure";
-    } catch (const fl::Exception& error) {
-      EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_INTERNAL);
-      EXPECT_NE(std::string(error.what()).find("failed to prepare CUDAExecutionProvider"), std::string::npos);
-    }
-
-    EXPECT_EQ(detector.prepared, "CUDAExecutionProvider");
-    if (ep == fl::ExecutionProvider::kDefault) {
-      EXPECT_NE(logger.messages.find("capacity-compatible provider CUDAExecutionProvider hardware_id=1"),
-                std::string::npos);
-      EXPECT_EQ(logger.messages.find("hardware_id=0"), std::string::npos);
-    } else {
-      EXPECT_EQ(logger.messages.find("capacity-compatible"), std::string::npos);
-    }
-
-    const auto config = fl::GenAIConfig::LoadFromFile(
-        (std::filesystem::path(directory.path()) / "genai_config.json").string());
-    EXPECT_EQ(config.model->decoder->session_options->provider_options.front().at("cuda"),
-              R"({"device_id":"1","enable_cuda_graph":"0"})");
-  }
-}
-
-TEST(ModelLoadManagerTest, CapacityAwareUnknownCudaDeviceAndTuningPreservesRouteUntilPreparation) {
-  for (const auto ep : {fl::ExecutionProvider::kDefault, fl::ExecutionProvider::kCUDA}) {
-    SCOPED_TRACE(static_cast<int>(ep));
-    RoutingEpDetector detector;
-    detector.targets = {{"CUDAExecutionProvider", 0, "GPU", {8}, {{"device_id", "0"}}},
-                        {"CUDAExecutionProvider", 1, "GPU", {}, {{"device_id", "1"}}}};
-    fl::ModelInfo info;
-    info.model_id = "configured-cuda:1";
-    info.device_type = fl::DeviceType::kGPU;
-    info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
-    TempModelDir directory("capacity-unknown-cuda-tuning", "cuda", "phi3",
-                           R"({"device_id":"1","enable_cuda_graph":"0"})");
-    RoutingLogger logger;
-    fl::ModelLoadManager manager(detector, logger);
-    try {
-      manager.LoadModel(directory.path(), info.model_id, ep, &info);
-      FAIL() << "Expected injected preparation failure";
-    } catch (const fl::Exception& error) {
-      EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_INTERNAL);
-      EXPECT_NE(std::string(error.what()).find("failed to prepare CUDAExecutionProvider"), std::string::npos);
-    }
-
-    EXPECT_EQ(detector.prepared, "CUDAExecutionProvider");
-    EXPECT_EQ(logger.messages.find("capacity-compatible"), std::string::npos);
-  }
-}
-
-TEST(ModelLoadManagerTest, CapacityAwareConfiguredDmlDeviceSeparatesRoutingFromPreparation) {
-  for (const auto capacity : {std::optional<uint64_t>{24}, std::optional<uint64_t>{8}, std::optional<uint64_t>{}}) {
-    RoutingEpDetector detector;
-    detector.targets = {{"DmlExecutionProvider", 0, "GPU", {32}, {{"device_id", "0"}}},
-                        {"DmlExecutionProvider", 1, "GPU", {capacity}, {{"device_id", "1"}}}};
-    fl::ModelInfo info;
-    info.model_id = "configured-dml:1";
-    info.device_type = fl::DeviceType::kGPU;
-    info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
-    TempModelDir directory("capacity-configured-dml", "dml", "phi3", R"({"device_id":"1"})");
-    RoutingLogger logger;
-    fl::ModelLoadManager manager(detector, logger);
-    try {
-      manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info);
-      FAIL() << "Expected insufficient capacity or dummy OGA config failure";
-    } catch (const fl::Exception& error) {
-      EXPECT_EQ(error.code(), capacity && *capacity < 16 ? FOUNDRY_LOCAL_ERROR_INVALID_USAGE
-                                                       : FOUNDRY_LOCAL_ERROR_INTERNAL);
-      EXPECT_EQ(std::string(error.what()).find("cannot override a provider"), std::string::npos);
-    }
-
-    EXPECT_TRUE(detector.prepared.empty());
-    if (capacity && *capacity >= 16) {
-      EXPECT_NE(logger.messages.find("capacity-compatible provider DmlExecutionProvider hardware_id=1"),
-                std::string::npos);
-      EXPECT_EQ(logger.messages.find("hardware_id=0"), std::string::npos);
-    } else {
-      EXPECT_EQ(logger.messages.find("capacity-compatible"), std::string::npos);
-    }
-  }
 }
 
 TEST(ModelLoadManagerTest, LoadRuntimeIdWithFullDmlProviderName_DoesNotRequireDownloadableEp) {

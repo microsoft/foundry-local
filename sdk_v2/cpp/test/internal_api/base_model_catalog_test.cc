@@ -40,7 +40,7 @@ class TestCatalog : public BaseModelCatalog {
   }
 
  protected:
-  std::vector<Model> FetchModels() const override {
+  std::vector<Model> FetchModels(const VariantPolicy&) const override {
     return std::move(models_);
   }
 
@@ -56,8 +56,8 @@ class CopyCountingTestCatalog : public TestCatalog {
   size_t EligibilityCacheMisses() const { return eligibility_cache_misses_; }
 
  protected:
-  VariantEligibility MakeVariantEligibility() const override {
-    return CopyCountingEligibility(eligibility_copies_, eligibility_cache_misses_);
+  VariantPolicy MakeVariantPolicy() const override {
+    return {CopyCountingEligibility(eligibility_copies_, eligibility_cache_misses_), {}, {}};
   }
 
  private:
@@ -104,13 +104,13 @@ class QueryingTestCatalog : public BaseModelCatalog {
   }
 
  protected:
-  std::vector<Model> FetchModels() const override {
+  std::vector<Model> FetchModels(const VariantPolicy&) const override {
     return std::move(models_);
   }
 
   std::vector<Model> FetchModelVersions(const std::string& model_alias,
                                         const std::string& model_name,
-                                        int) const override {
+                                        int, const VariantPolicy&) const override {
     std::vector<Model> result;
     for (const auto& model : version_fetch_results_) {
       const auto& info = model.Info();
@@ -128,7 +128,7 @@ class QueryingTestCatalog : public BaseModelCatalog {
     return result;
   }
 
-  std::vector<Model> FetchModelsByIds(const std::vector<std::string>& model_ids) const override {
+  std::vector<Model> FetchModelsByIds(const std::vector<std::string>& model_ids, const VariantPolicy&) const override {
     std::unordered_set<std::string> requested(model_ids.begin(), model_ids.end());
     std::vector<Model> result;
     for (const auto& model : id_fetch_results_) {
@@ -181,29 +181,68 @@ TEST_F(BaseModelCatalogTest, GetName_ReturnsNameFromConstruction) {
   EXPECT_EQ(catalog.GetName(), "test-catalog");
 }
 
+TEST_F(BaseModelCatalogTest, LookupAndFallbackSharePolicyCapturedBeforeFetch) {
+  class LookupContextCatalog : public TestCatalog {
+   public:
+    using TestCatalog::TestCatalog;
+
+   protected:
+    VariantPolicy MakeVariantPolicy() const override {
+      auto policy = TestCatalog::MakeVariantPolicy();
+      policy.generation = ++policy_captures_;
+      return policy;
+    }
+
+    std::optional<std::vector<Model>> FetchLookupModels(const VariantPolicy& policy) const override {
+      EXPECT_EQ(policy_captures_, 1u);
+      EXPECT_EQ(policy.generation, policy_captures_);
+      lookup_policy_ = &policy;
+      return std::nullopt;
+    }
+
+    std::vector<Model> FetchModels(const VariantPolicy& policy) const override {
+      EXPECT_EQ(&policy, lookup_policy_);
+      EXPECT_EQ(policy_captures_, 1u);
+      return TestCatalog::FetchModels(policy);
+    }
+
+   private:
+    mutable uint64_t policy_captures_ = 0;
+    mutable const VariantPolicy* lookup_policy_ = nullptr;
+  };
+
+  LookupContextCatalog catalog(logger_);
+  catalog.AddModel(MakeModel("lookup-context:1", "lookup-context", 1, "lookup-context"));
+  ASSERT_NE(catalog.GetModel("lookup-context"), nullptr);
+}
+
 TEST_F(BaseModelCatalogTest, SameIdRefreshUpdatesCapacityRequirementAndRetainsBorrowedMetadata) {
   test::FakeServiceBindings services;
   TestCatalog catalog(logger_);
   auto info = MakeModel("refresh-gpu:1", "refresh", 1, "refresh").Info();
   info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 8;
-  auto publish = [&] {
-    catalog.AddModel(Model::FromModelInfo(info, "", services.download_manager, services.model_load_manager));
+  auto publish = [&](int64_t requirement) {
+    auto incoming = Model::FromModelInfo(info, "", services.download_manager, services.model_load_manager);
+    auto corrected = info;
+    corrected.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = requirement;
+    incoming.UpdateCapacityRequirement(corrected);
+    catalog.AddModel(std::move(incoming));
     catalog.InvalidateCache();
     return catalog.GetModel("refresh");
   };
 
-  auto* group = publish();
+  auto* group = publish(8);
   auto* leaf = catalog.GetModelVariant(info.model_id);
   ASSERT_NE(group, nullptr);
   ASSERT_NE(leaf, nullptr);
   const auto& original = leaf->Info();
   const auto* original_id = original.model_id.c_str();
   for (const int64_t requirement : {16, 4}) {
-    info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = requirement;
-    EXPECT_EQ(publish(), group);
+    EXPECT_EQ(publish(requirement), group);
     EXPECT_EQ(catalog.GetModelVariant(info.model_id), leaf);
-    EXPECT_EQ(leaf->Info().GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}),
+    EXPECT_EQ(leaf->CapacityInfoSnapshot().GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}),
               requirement);
+    EXPECT_EQ(leaf->Info().GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}), 8);
     EXPECT_EQ(original.GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}), 8);
     EXPECT_STREQ(original_id, "refresh-gpu:1");
   }

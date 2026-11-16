@@ -70,48 +70,7 @@ class BaseModelCatalog : public ICatalog {
   /// Commit an unregister operation against the exact container whose lifecycle lock is held.
   bool CommitUnregister(Model* model, const std::string& alias_or_model_id);
 
-  /// Derived classes implement this to fetch model variants from their source.
-  /// Returns the full variant list. Base class handles caching and indexing.
-  /// Maps to C# FetchModelInfoAsync.
-  virtual std::vector<Model> FetchModels() const = 0;
-
-  virtual std::optional<std::vector<Model>> FetchLookupModels() const { return std::nullopt; }
-
-  /// Derived classes implement this to fetch all versions of a model from the
-  /// underlying catalog source, bypassing the "latest only" filter.
-  /// Returns the variants for the given alias. AddVariant inserts them in
-  /// priority order automatically, matching the model list output ordering.
-  /// Default implementation returns `{}` (no remote source — local-only catalogs).
-  /// Maps to C# `BaseModelCatalog.GetModelVersionsAsync` -> derived overrides.
-  virtual std::vector<Model> FetchModelVersions(
-      const std::string& /*model_alias*/,
-      const std::string& /*model_name*/,
-      int /*max_versions*/) const {
-    return {};
-  }
-
-  /// Derived classes implement this to look up specific model versions by ID
-  /// from the underlying catalog source (e.g., older versions not in the
-  /// latest catalog). Empty list if `model_ids` is empty.
-  /// Default implementation returns `{}`.
-  /// Maps to C# `BaseModelCatalog.FetchLocalModelsAsync`.
-  virtual std::vector<Model> FetchModelsByIds(const std::vector<std::string>& /*model_ids*/) const {
-    return {};
-  }
-
-  /// Authoritative catalogs reconcile removals and replacements from every fetched snapshot.
-  virtual bool IsAuthoritativeSnapshot() const { return false; }
-
-  virtual bool RefreshOnEveryAccess() const { return IsAuthoritativeSnapshot(); }
-
-  /// Reconcile a retained ID absent from metadata against the cache inventory collected by FetchModels().
-  /// Called under the catalog mutex; the default leaves source-specific cache state unchanged.
-  virtual void RefreshRetainedVariantCache(Model&) const {}
-
-  /// Each selection pass uses one provider snapshot; an empty predicate makes every variant eligible.
   using VariantEligibility = std::function<bool(const Model&)>;
-  virtual VariantEligibility MakeVariantEligibility() const { return {}; }
-  virtual VariantEligibility MakeVariantVisibility() const { return {}; }
 
   struct VariantPolicy {
     VariantPolicy(VariantEligibility eligibility, VariantEligibility visibility, VariantEligibility admission = {});
@@ -123,16 +82,45 @@ class BaseModelCatalog : public ICatalog {
     uint64_t generation = 0;
   };
 
-  virtual VariantPolicy MakeVariantPolicy() const { return {MakeVariantEligibility(), MakeVariantVisibility(), {}}; }
+  virtual VariantPolicy MakeVariantPolicy() const { return {{}, {}, {}}; }
 
-  virtual std::vector<Model> FetchModels(const VariantPolicy&) const { return FetchModels(); }
-  virtual std::vector<Model> FetchModelsByIds(const std::vector<std::string>& ids, const VariantPolicy&) const {
-    return FetchModelsByIds(ids);
+  /// Derived classes implement this to fetch model variants from their source.
+  /// Returns the full variant list. Base class handles caching and indexing.
+  /// Maps to C# FetchModelInfoAsync.
+  virtual std::vector<Model> FetchModels(const VariantPolicy& policy) const = 0;
+
+  virtual std::optional<std::vector<Model>> FetchLookupModels(const VariantPolicy&) const { return std::nullopt; }
+
+  /// Derived classes implement this to fetch all versions of a model from the
+  /// underlying catalog source, bypassing the "latest only" filter.
+  /// Returns the variants for the given alias. AddVariant inserts them in
+  /// priority order automatically, matching the model list output ordering.
+  /// Default implementation returns `{}` (no remote source — local-only catalogs).
+  /// Maps to C# `BaseModelCatalog.GetModelVersionsAsync` -> derived overrides.
+  virtual std::vector<Model> FetchModelVersions(
+      const std::string& /*model_alias*/,
+      const std::string& /*model_name*/,
+      int /*max_versions*/, const VariantPolicy&) const {
+    return {};
   }
-  virtual std::vector<Model> FetchModelVersions(const std::string& alias, const std::string& name, int max_versions,
-                                               const VariantPolicy&) const {
-    return FetchModelVersions(alias, name, max_versions);
+
+  /// Derived classes implement this to look up specific model versions by ID
+  /// from the underlying catalog source (e.g., older versions not in the
+  /// latest catalog). Empty list if `model_ids` is empty.
+  /// Default implementation returns `{}`.
+  /// Maps to C# `BaseModelCatalog.FetchLocalModelsAsync`.
+  virtual std::vector<Model> FetchModelsByIds(const std::vector<std::string>& /*model_ids*/, const VariantPolicy&) const {
+    return {};
   }
+
+  /// Authoritative catalogs reconcile removals and replacements from every fetched snapshot.
+  virtual bool IsAuthoritativeSnapshot() const { return false; }
+
+  virtual bool RefreshOnEveryAccess() const { return IsAuthoritativeSnapshot(); }
+
+  /// Reconcile a retained ID absent from metadata against the cache inventory collected by FetchModels().
+  /// Called under the catalog mutex; the default leaves source-specific cache state unchanged.
+  virtual void RefreshRetainedVariantCache(Model&) const {}
 
   virtual bool ShouldRethrowFetchErrors() const { return false; }
 

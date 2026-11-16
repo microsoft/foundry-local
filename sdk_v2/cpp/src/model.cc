@@ -31,6 +31,16 @@ void RequireSelectedArtifact(std::string_view path, std::optional<std::string_vi
   }
 }
 
+bool SameArtifactMetadata(const ModelInfo& current, ModelInfo incoming) {
+  if (const auto* bytes = current.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT)) {
+    incoming.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = *bytes;
+  } else {
+    incoming.int_properties.erase(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  }
+
+  return current == incoming;
+}
+
 // ---------------------------------------------------------------------------
 // Model priority sort — ports C# AzureFoundryService.CompareModelsForSort.
 // ---------------------------------------------------------------------------
@@ -144,17 +154,19 @@ Model::Model(ModelInfo info,
              DownloadManager& download_manager,
              ModelLoadManager& model_load_manager,
              bool external_registration)
-    : cached_(!local_path.empty()),
+    : info_(std::move(info)),
+      cached_(!local_path.empty()),
       local_path_(std::move(local_path)),
       external_registration_(external_registration),
       download_manager_(&download_manager),
       model_load_manager_(&model_load_manager) {
-  published_infos_.push_front(std::move(info));
-  info_.store(&published_infos_.front(), std::memory_order_relaxed);
+  if (const auto* bytes = info_->GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT)) {
+    minimum_vram_bytes_ = *bytes;
+  }
 }
 
 Model::Model(ContainerTag, Model first_variant) {
-  if (!first_variant.info_.load(std::memory_order_relaxed)) {
+  if (!first_variant.info_) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "MakeContainer requires an initialized leaf Model");
   }
 
@@ -163,8 +175,8 @@ Model::Model(ContainerTag, Model first_variant) {
 }
 
 Model::Model(Model&& other) noexcept
-    : info_(other.info_.exchange(nullptr, std::memory_order_relaxed)),
-      published_infos_(std::move(other.published_infos_)),
+  : info_(std::move(other.info_)),
+      minimum_vram_bytes_(other.minimum_vram_bytes_),
       cached_(other.cached_.load()),
       active_(other.active_.load()),
       local_path_(std::move(other.local_path_)),
@@ -189,8 +201,8 @@ Model::Model(Model&& other) noexcept
 
 Model& Model::operator=(Model&& other) noexcept {
   if (this != &other) {
-    published_infos_.splice_after(published_infos_.before_begin(), other.published_infos_);
-    info_.store(other.info_.exchange(nullptr, std::memory_order_relaxed), std::memory_order_relaxed);
+    info_ = std::move(other.info_);
+    minimum_vram_bytes_ = other.minimum_vram_bytes_;
     cached_.store(other.cached_.load());
     active_.store(other.active_.load());
     local_path_ = std::move(other.local_path_);
@@ -245,7 +257,7 @@ void Model::AddVariant(Model variant) {
   if (!IsContainer()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "AddVariant called on a non-container Model; use MakeContainer first");
   }
-  if (!variant.info_.load(std::memory_order_relaxed)) {
+  if (!variant.info_) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "AddVariant requires an initialized leaf Model");
   }
 
@@ -281,9 +293,11 @@ bool Model::TryReconcileVariants(Model& incoming) {
 
   for (auto current = variants_.begin(); current != variants_.end();) {
     const auto match = std::find_if(incoming.variants_.begin(), incoming.variants_.end(), [&](const auto& candidate) {
-      return (*current)->Info() == candidate->Info() && (*current)->LocalPath() == candidate->LocalPath();
+      return (*current)->Id() == candidate->Id() && (*current)->LocalPath() == candidate->LocalPath() &&
+             SameArtifactMetadata((*current)->Info(), candidate->Info());
     });
     if (match != incoming.variants_.end()) {
+      (*current)->UpdateCapacityRequirement((*match)->CapacityInfoSnapshot());
       incoming.variants_.erase(match);
       ++current;
       continue;
@@ -516,12 +530,11 @@ const ModelInfo& Model::Info() const {
     return sv->Info();
   }
 
-  const auto* info = info_.load(std::memory_order_acquire);
-  if (!info) {
+  if (!info_) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "cannot access metadata on a moved-from Model");
   }
 
-  return *info;
+  return *info_;
 }
 
 void Model::UpdateVariantVisibility(const std::function<bool(const Model&)>& is_visible) {
@@ -536,12 +549,29 @@ std::optional<uint64_t> Model::MinimumVramBytes() const {
     return selected->MinimumVramBytes();
   }
 
-  const auto* bytes = Info().GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
-  return bytes && *bytes >= 0 ? std::optional<uint64_t>(static_cast<uint64_t>(*bytes)) : std::nullopt;
+  std::lock_guard lock(state_mutex_);
+  return minimum_vram_bytes_ && *minimum_vram_bytes_ >= 0
+             ? std::optional<uint64_t>(static_cast<uint64_t>(*minimum_vram_bytes_)) : std::nullopt;
 }
 
 ModelInfo Model::CapacityInfoSnapshot() const {
-  return Info();
+  if (const auto* selected = selected_variant_.load(std::memory_order_acquire)) {
+    return selected->CapacityInfoSnapshot();
+  }
+
+  std::lock_guard lock(state_mutex_);
+  return CapacityInfoSnapshotLocked();
+}
+
+ModelInfo Model::CapacityInfoSnapshotLocked() const {
+  auto info = Info();
+  if (minimum_vram_bytes_) {
+    info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = *minimum_vram_bytes_;
+  } else {
+    info.int_properties.erase(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  }
+
+  return info;
 }
 
 std::vector<Model*> Model::Variants(bool include_hidden) const {
@@ -732,7 +762,7 @@ Model Model::CaptureExecutionModel(std::unique_ptr<LoadedSelectionReservation>* 
   }
 
   std::lock_guard state_lock(state_mutex_);
-  const auto& info = Info();
+  const auto info = CapacityInfoSnapshotLocked();
   Model snapshot(info, local_path_, *download_manager_, *model_load_manager_, external_registration_);
   snapshot.cached_.store(cached_.load(std::memory_order_acquire), std::memory_order_release);
   if (reservation) {
@@ -769,21 +799,7 @@ void Model::UpdateCapacityRequirement(const ModelInfo& info) {
   }
 
   const auto* requirement = info.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
-  const auto* previous = current.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
-  if ((!requirement && !previous) || (requirement && previous && *requirement == *previous)) {
-    return;
-  }
-
-  auto updated = current;
-  if (requirement) {
-    updated.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = *requirement;
-  } else {
-    updated.int_properties.erase(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
-  }
-
-  // Readers and active downloads may still borrow an earlier publication; execution captures copy under this lock.
-  published_infos_.push_front(std::move(updated));
-  info_.store(&published_infos_.front(), std::memory_order_release);
+  minimum_vram_bytes_ = requirement ? std::optional<int64_t>(*requirement) : std::nullopt;
 }
 
 void Model::RefreshCachedState() {
@@ -859,7 +875,7 @@ void Model::Load(ExecutionProvider ep, std::optional<std::string_view> expected_
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model is no longer registered");
   }
 
-  const auto info = CapacityInfoSnapshot();
+  const auto& info = Info();
   if (external_registration_ && ep == ExecutionProvider::kDefault && !info.execution_provider.empty()) {
     ep = EPUtils::StringtoEP(info.execution_provider);
     if (ep == ExecutionProvider::kUnknown) {
@@ -877,7 +893,7 @@ void Model::Load(ExecutionProvider ep, std::optional<std::string_view> expected_
         *this, [&] { lifecycle_lock.unlock(); });
     return;
   }
-  auto result = model_load_manager_->LoadModel(path, info.model_id, ep, &info);
+  auto result = model_load_manager_->LoadModel(path, info.model_id, ep);
 
   if (result.status == ModelLoadManager::LoadStatus::kModelNotFound) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "model not found at path: " + path);

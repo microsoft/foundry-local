@@ -308,7 +308,7 @@ class HostedCatalogTest : public HostServerTest {
   int acquired_ = 0;
 };
 
-TEST_F(HostedCatalogTest, ColdHostDiscoversGpuOnlyAliasUsingHostProviders) {
+TEST_F(HostedCatalogTest, ColdHostDiscoversGpuOnlyAliasLazilyAndUsesHostBeforeLoad) {
   auto hosted = ColdManager();
   auto& catalog = hosted->GetCatalog(CatalogType::kPublic);
   ASSERT_EQ(acquired_, 0);
@@ -322,7 +322,7 @@ TEST_F(HostedCatalogTest, ColdHostDiscoversGpuOnlyAliasUsingHostProviders) {
   ASSERT_NE(model, nullptr);
   EXPECT_EQ(model->Info().model_id, "gpu-only-host:1");
   EXPECT_EQ(model->Info().execution_provider, "WebGpuExecutionProvider");
-  EXPECT_EQ(acquired_, 1);
+  EXPECT_EQ(acquired_, 0);
   EXPECT_THROW(model->Load(), Exception);
   EXPECT_EQ(host_->captured_model_id, "gpu-only-host:1");
   EXPECT_EQ(acquired_, 1);
@@ -334,14 +334,15 @@ TEST_F(HostedCatalogTest, ColdHostDualAliasSelectsHostGpuBeforeLoadCapture) {
   ASSERT_EQ(acquired_, 0);
   auto* model = catalog.GetModel("dual");
   ASSERT_NE(model, nullptr);
-  EXPECT_EQ(model->Info().model_id, "dual-host-gpu:1");
+  EXPECT_EQ(acquired_, 0);
+  EXPECT_TRUE(hosted->GetRuntimeDeviceSnapshot().execution_targets.empty());
   std::set<std::string> ids;
   for (const auto* variant : model->Variants()) {
     ids.insert(variant->Info().model_id);
   }
 
   EXPECT_EQ(ids, (std::set<std::string>{"dual-client-gpu:1", "dual-cpu:1", "dual-host-gpu:1"}));
-  EXPECT_EQ(acquired_, 1);
+  EXPECT_EQ(acquired_, 0);
   EXPECT_THROW(model->Load(), Exception);
   EXPECT_EQ(host_->captured_model_id, "dual-host-gpu:1");
   EXPECT_EQ(model->Info().execution_provider, "WebGpuExecutionProvider");
@@ -362,7 +363,6 @@ TEST_F(HostedCatalogTest, ColdHostCpuAndSnapshotAccessStayLazyWithoutClientGpuFa
 }
 
 TEST_F(HostedCatalogTest, RetainedAliasRemovesExplicitGpuVariantAfterRefreshHidesIt) {
-  host_->AllowCapture();
   host_->execution_targets = {{"WebGpuExecutionProvider", 7, "GPU", {24}}};
   auto hosted = ColdManager();
   auto& catalog = hosted->GetCatalog(CatalogType::kPublic);
@@ -370,6 +370,11 @@ TEST_F(HostedCatalogTest, RetainedAliasRemovesExplicitGpuVariantAfterRefreshHide
   auto* gpu = catalog.GetModelVariant("dual-host-gpu:1");
   ASSERT_NE(alias, nullptr);
   ASSERT_NE(gpu, nullptr);
+  EXPECT_EQ(acquired_, 0);
+  EXPECT_THROW(alias->Load(), Exception);
+  EXPECT_EQ(acquired_, 1);
+  EXPECT_EQ(host_->captured_model_id, "dual-host-gpu:1");
+  host_->AllowCapture();
   alias->SelectVariant(*gpu);
   const auto path = alias->GetPath();
   ASSERT_TRUE(std::filesystem::exists(path));

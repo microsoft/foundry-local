@@ -39,7 +39,7 @@ class LoadedSelectionReservation;
 
 class Model {
  public:
-  // Every successfully constructed Model is either a leaf with immutable metadata publications or a container with a
+  // Every successfully constructed Model is either a leaf with immutable metadata or a container with a
   // selected, metadata-bearing leaf. A moved-from Model may only be destroyed or assigned a new value.
   Model() = delete;
   ~Model();
@@ -79,7 +79,8 @@ class Model {
   /// container has its full variant set.
   void AddVariant(Model variant);
 
-  /// Reconcile with a fresh authoritative container while preserving leaves with matching metadata and local path.
+  /// Reconcile with a fresh authoritative container while preserving matching artifact metadata and local paths.
+  /// Capacity-only corrections update retained leaves without changing their borrowed metadata.
   /// Returns false without changing either container when unregister is in progress.
   /// Removed/replaced leaves are deactivated but retained in container-owned storage for outstanding handle safety.
   bool TryReconcileVariants(Model& incoming);
@@ -124,7 +125,7 @@ class Model {
   const std::string& Alias() const;
 
   /// Full model metadata. For containers, delegates to the selected variant.
-  /// Published metadata remains valid for this model's lifetime, including across capacity requirement refreshes.
+  /// Metadata remains unchanged for this model's lifetime; CapacityInfoSnapshot includes live capacity corrections.
   const ModelInfo& Info() const;
 
   /// Returns the variants within this model. For a leaf, returns {this}.
@@ -222,19 +223,20 @@ class Model {
   Model(ContainerTag, Model first_variant);
 
   void RefreshDefaultVariant() const;
+  ModelInfo CapacityInfoSnapshotLocked() const;
   bool HasPreservedLoadedSelection() const;
   bool SelectDefaultVariantLocked(const std::function<bool(const Model&)>& is_eligible,
                                   bool preserve_explicit_selection) const;
 
-  // Leaf data (empty for containers). Construction guarantees this is non-null for every leaf.
+  // Leaf data (empty for containers). Construction guarantees this has a value for every leaf.
   // cached_ is atomic — flipped concurrently by the download path.
   // Loaded state is NOT stored here; it is queried from ModelLoadManager so the load
   // manager remains the single source of truth (Manager::Shutdown clears its map without
   // having to walk every Model and reset a local flag).
-  // Immutable metadata is published atomically; ownership changes and execution captures use state_mutex_.
+  // Capacity corrections are independent of immutable borrowed metadata.
   // Mutable paths and immutable borrowed-path publications are accessed under state_mutex_.
-  std::atomic<const ModelInfo*> info_{nullptr};
-  std::forward_list<ModelInfo> published_infos_;
+  std::optional<ModelInfo> info_;
+  std::optional<int64_t> minimum_vram_bytes_;
   std::atomic<bool> cached_{false};
   // Logical tombstone state. Retired models remain allocated so outstanding catalog-owned handles stay address-valid,
   // but operations that would use the registration reject them.

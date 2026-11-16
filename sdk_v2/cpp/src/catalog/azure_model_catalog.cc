@@ -219,10 +219,6 @@ std::string AzureModelCatalog::GetModelPath(const ModelInfo& info, Query query) 
   return found == scanned_local_models_.end() ? std::string{} : found->second;
 }
 
-std::vector<ModelInfo> AzureModelCatalog::FetchModelInfos() const {
-  return FetchModelInfos(MakeVariantPolicy());
-}
-
 std::vector<ModelInfo> AzureModelCatalog::FetchModelInfos(const VariantPolicy& policy) const {
   logger_.Log(LogLevel::Information, "Getting catalog metadata and locally cached models.");
 
@@ -255,13 +251,6 @@ void AzureModelCatalog::RefreshRetainedVariantCache(Model& model) const {
 }
 
 std::vector<ModelInfo> AzureModelCatalog::FetchModelVersionInfos(
-    const std::string& model_alias,
-    const std::string& model_name,
-    int max_versions) const {
-  return FetchModelVersionInfos(model_alias, model_name, max_versions, MakeVariantPolicy());
-}
-
-std::vector<ModelInfo> AzureModelCatalog::FetchModelVersionInfos(
     const std::string& model_alias, const std::string& model_name, int max_versions, const VariantPolicy& policy) const {
   std::vector<ModelInfo> model_infos;
   if (cache_only_) {
@@ -291,10 +280,6 @@ std::vector<ModelInfo> AzureModelCatalog::FetchModelVersionInfos(
                           model_alias, model_infos.size()));
 
   return model_infos;
-}
-
-std::vector<ModelInfo> AzureModelCatalog::FetchModelInfosByIds(const std::vector<std::string>& model_ids) const {
-  return FetchModelInfosByIds(model_ids, MakeVariantPolicy());
 }
 
 std::vector<ModelInfo> AzureModelCatalog::FetchModelInfosByIds(const std::vector<std::string>& model_ids,

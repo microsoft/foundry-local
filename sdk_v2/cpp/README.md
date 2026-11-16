@@ -131,9 +131,10 @@ Only variants explicitly marked as GPU are checked. CPU and NPU compatibility ru
 Model file size is not used as a memory requirement. Missing, null, malformed, negative, or out-of-range
 requirements are unknown, not zero.
 
-A variant is excluded only when every candidate device for its execution provider has known total VRAM below
-the requirement. Multiple devices are not summed. A fitting device, an unknown capacity, an unsupported query,
-or a query failure leaves capacity compatibility undecided and does not exclude the variant. An alias remains
+A variant is excluded only when the existing execution route has known total VRAM below the requirement.
+Filtering does not choose an alternative provider or device at load time. Multiple devices are not summed.
+An unresolved route, an unknown capacity, an unsupported query, or a query failure does not exclude the variant.
+An alias remains
 visible when a compatible variant remains. Full metadata snapshots are saved before capacity filtering so
 offline catalogs can be reevaluated on different hardware. Previously returned handles remain stable across
 refreshes; memory-incompatible retained variants are hidden from discovery and cannot become automatic defaults.
@@ -174,27 +175,6 @@ not validate packaged filtering.
 Register the matching CUDA provider before refreshing the catalog. Do not mix provider and runtime builds.
 Hosted catalogs use the execution host's provider/device/capacity snapshot, never the client's local GPU.
 Older hosts that report only provider names retain unknown-capacity behavior.
-
-### Real-GPU catalog end-to-end test
-
-`AzureModelCatalogCapacityEndToEndTest.RealCudaCapacityFiltersParsedCatalogAndOfflineSnapshot` uses the real
-ORT environment, registered CUDA provider, EP detector, Azure catalog parser, selection logic, and disk snapshot.
-Only the catalog HTTP response is replaced with controlled metadata; no model downloads or inference are required.
-Requirements are derived from the detected devices, covering exact total-capacity fit, oversized GPU rejection,
-CPU fallback, aliases with no fitting variants, missing requirements, explicit zero, and offline snapshot reuse.
-
-Build with the capacity-enabled ORT described above and run from the repository root on Linux:
-
-```bash
-FOUNDRY_LOCAL_TEST_CUDA_EP_LIBRARY=/absolute/path/to/libonnxruntime_providers_cuda.so \
-  sdk_v2/cpp/build/Linux/Release/bin/foundry_local_tests \
-  --gtest_filter='AzureModelCatalogCapacityEndToEndTest.*'
-```
-
-The provider must match the ORT runtime used to build the tests. Configure CUDA and cuDNN library search paths
-as for normal CUDA usage. The test skips when built without the capacity API or when the provider path is unset.
-Once the provider path is set, registration failures, missing visible GPUs, and failed capacity queries fail
-the test. Set `CUDA_VISIBLE_DEVICES=7,2` (or another valid subset) to verify reordered device visibility.
 
 ## Clearing a Model Cache
 

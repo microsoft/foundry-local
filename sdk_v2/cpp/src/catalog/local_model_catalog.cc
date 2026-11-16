@@ -224,7 +224,7 @@ LocalModelCatalog::LocalModelCatalog(std::filesystem::path model_cache_dir, Mode
       lock_path_(model_cache_dir_ / "foundry.local.modelinfo.lock"),
       model_factory_(std::move(model_factory)) {}
 
-std::vector<Model> LocalModelCatalog::FetchModels() const {
+std::vector<Model> LocalModelCatalog::FetchModels(const VariantPolicy&) const {
   std::lock_guard<std::mutex> guard(registration_mutex_);
   FileLock file_lock(lock_path_);
   const auto registrations = LoadRegistrations();

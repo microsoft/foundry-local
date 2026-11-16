@@ -30,7 +30,7 @@ struct CompatibilityResult {
 
 inline std::vector<ExecutionTarget> ConfiguredCapacityTargets(
     std::span<const ExecutionTarget> targets, const GenAIConfig* config = nullptr,
-    std::optional<uint64_t> minimum_vram_bytes = std::nullopt) {
+  std::optional<uint64_t> = std::nullopt) {
   std::vector<ExecutionTarget> result;
   for (const auto& target : targets) {
     const auto provider = ToLower(EPUtils::NormalizeRegistrationName(target.provider));
@@ -48,13 +48,7 @@ inline std::vector<ExecutionTarget> ConfiguredCapacityTargets(
           continue;
         }
       } else if (selection.device_id || count > 1) {
-        const bool may_fit = !minimum_vram_bytes || std::any_of(targets.begin(), targets.end(), [&](const auto& other) {
-          return ToLower(EPUtils::NormalizeRegistrationName(other.provider)) == provider &&
-                 (!other.capacity.total_vram_bytes || *other.capacity.total_vram_bytes >= *minimum_vram_bytes);
-        });
-        if (selection.device_id || may_fit) {
-          candidate.capacity.total_vram_bytes.reset();
-        }
+        candidate.capacity.total_vram_bytes.reset();
       }
     }
 
@@ -135,20 +129,14 @@ inline CompatibilityResult EvaluateProviderCapacity(bool is_gpu, const ModelCapa
       append_provider("CUDAExecutionProvider");
     }
 
-    append_provider("WebGpuExecutionProvider");
+    if (candidates.empty()) {
+      append_provider("WebGpuExecutionProvider");
+    }
   }
   if (candidates.empty()) {
     append_provider(required_provider);
   }
   return EvaluateCapacity(is_gpu, requirements, candidates);
-}
-
-inline std::optional<ExecutionTarget> SelectKnownCapacityTarget(const CompatibilityResult& result) {
-  if (result.state != CompatibilityState::kFits || result.eligible_targets.empty()) {
-    return std::nullopt;
-  }
-
-  return result.eligible_targets.front();
 }
 
 inline bool MeetsCapacityRequirements(bool is_gpu, const ModelCapacityRequirements& requirements,

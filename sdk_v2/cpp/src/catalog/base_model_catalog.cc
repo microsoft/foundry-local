@@ -154,7 +154,7 @@ void BaseModelCatalog::PopulateModels(std::vector<Model> variants, const Variant
           if (known == existing_variants.end()) {
             existing->second->AddVariant(std::move(*variant));
           } else {
-            known->second->UpdateCapacityRequirement(variant->Info());
+            known->second->UpdateCapacityRequirement(variant->CapacityInfoSnapshot());
             known->second->UpdateCachedState(variant->LocalPathSnapshot());
             existing_variants.erase(known);
           }
@@ -420,9 +420,9 @@ std::optional<BaseModelCatalog::VariantPolicy> BaseModelCatalog::EnsurePopulated
                 fmt::format("Catalog '{}' refreshing (cache expired).", name_));
   }
 
-  auto cached = !allow_refresh ? FetchLookupModels() : std::nullopt;
-  const bool lookup_only = cached.has_value();
   auto policy = operation_policy ? *operation_policy : MakeVariantPolicy();
+  auto cached = !allow_refresh ? FetchLookupModels(policy) : std::nullopt;
+  const bool lookup_only = cached.has_value();
   auto variants = cached ? std::move(*cached) : FetchModels(policy);
   PopulateModels(std::move(variants), policy);
   policy.generation = ++policy_generation_;

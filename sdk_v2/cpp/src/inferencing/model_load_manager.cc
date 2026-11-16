@@ -1,8 +1,6 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 #include "inferencing/model_load_manager.h"
-#include "catalog/capacity_compatibility.h"
-#include "inferencing/generative/capacity_routing.h"
 #include "inferencing/predictive/non_generative_runtime.h"
 #include "model.h"
 
@@ -506,8 +504,7 @@ bool ModelLoadManager::UnloadModelArtifact(
 
 ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_path,
                                                          std::string_view model_id,
-                                                         ExecutionProvider ep_override,
-                                                         const ModelInfo* model_info) {
+                                                         ExecutionProvider ep_override) {
   if (shutdown_.load()) {
     FL_LOG_AND_THROW(logger_, FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
                      "cannot load model during shutdown");
@@ -541,15 +538,6 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
   }
 
   auto genai_config = GenAIConfig::LoadFromFile(config_path);
-  const bool is_multimodal = genai_config.model && genai_config.model->IsMultiModal();
-
-  ModelCapacityRequirements requirements;
-  if (model_info && model_info->device_type == DeviceType::kGPU && ep_override != ExecutionProvider::kCPU) {
-    if (const auto* bytes = model_info->GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
-        bytes && *bytes >= 0) {
-      requirements.minimum_vram_bytes = static_cast<uint64_t>(*bytes);
-    }
-  }
 
   // Determine execution provider
   auto resolved_ep = ep_override;
@@ -558,18 +546,18 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "unknown execution provider override");
   }
 
-  const bool generic_gpu = ep_override == ExecutionProvider::kDefault &&
-                           id_str.find("generic-gpu") != std::string::npos &&
-                           !genai_config.ProviderDeviceSelection(genai_config.DefaultProvider()).IsConstrained();
-  if (generic_gpu && !requirements.minimum_vram_bytes) {
+  if (resolved_ep == ExecutionProvider::kDefault) {
     // OGA overrides only the decoder provider, so avoid promoting multimodal models to CUDA while component sessions
     // remain configured for another device. Text-only models retain the CUDA preference.
-    if (!is_multimodal && HasEP("CUDAExecutionProvider")) {
-      resolved_ep = ExecutionProvider::kCUDA;
-      logger_.Log(LogLevel::Information, fmt::format("using CUDA EP for model: {}", id_str));
-    } else if (HasEP("WebGpuExecutionProvider")) {
-      resolved_ep = ExecutionProvider::kWebGPU;
-      logger_.Log(LogLevel::Information, fmt::format("using WebGPU EP for model: {}", id_str));
+    if (id_str.find("generic-gpu") != std::string::npos) {
+      const bool is_multimodal = genai_config.model && genai_config.model->IsMultiModal();
+      if (!is_multimodal && HasEP("CUDAExecutionProvider")) {
+        resolved_ep = ExecutionProvider::kCUDA;
+        logger_.Log(LogLevel::Information, fmt::format("using CUDA EP for model: {}", id_str));
+      } else if (HasEP("WebGpuExecutionProvider")) {
+        resolved_ep = ExecutionProvider::kWebGPU;
+        logger_.Log(LogLevel::Information, fmt::format("using WebGPU EP for model: {}", id_str));
+      }
     }
   }
 
@@ -582,37 +570,6 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
     const auto config_provider = genai_config.DefaultProvider();
     required_ep = config_provider.empty() ? std::string(EPUtils::RequiredEpForModelId(id_str))
                                           : EPUtils::RequiredEpForConfigProvider(config_provider);
-  }
-
-  if (requirements.minimum_vram_bytes) {
-    const auto targets = ep_detector_.GetExecutionTargets();
-    const auto result = EvaluateGenAICapacity(genai_config, requirements, targets, required_ep, generic_gpu,
-                                             resolved_ep, is_multimodal);
-    if (result.state == CompatibilityState::kDoesNotFit) {
-      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-               "no execution target has sufficient total GPU memory for model: ", id_str);
-    }
-
-    if (const auto selected_target = SelectKnownCapacityTarget(result)) {
-      const auto selected_provider = EPUtils::NormalizeRegistrationName(selected_target->provider);
-      required_ep = EPUtils::RequiredEpForConfigProvider(selected_provider);
-      if (generic_gpu) {
-        resolved_ep = EPUtils::StringtoEP(selected_provider);
-      }
-
-      logger_.Log(LogLevel::Information,
-                  fmt::format("model {} capacity-compatible provider {} hardware_id={}", id_str, selected_provider,
-                              selected_target->device_id));
-    } else if (generic_gpu && result.state == CompatibilityState::kUnknown) {
-      for (const auto& target : result.eligible_targets) {
-        const auto provider = EPUtils::StringtoEP(EPUtils::NormalizeRegistrationName(target.provider));
-        if (provider == ExecutionProvider::kWebGPU || (!is_multimodal && provider == ExecutionProvider::kCUDA)) {
-          resolved_ep = provider;
-          required_ep = EPUtils::EPtoRegistrationName(provider);
-          break;
-        }
-      }
-    }
   }
 
   // OGA can crash or hang if a model is loaded with an unregistered EP.
