@@ -316,7 +316,7 @@ Manager::Manager(const Configuration& config) : config_(config) {
       try {
         OgaRegisterExecutionProviderLibrary(oga_registration_name.data(),
                                             library_path.string().c_str());
-        oga_registered_ep_libraries_.emplace_back(oga_registration_name);
+        registered_ep_libraries_.emplace_back(oga_registration_name);
       } catch (const std::exception& error) {
         OrtStatus* unregister_status =
             ort_api_->UnregisterExecutionProviderLibrary(
@@ -483,19 +483,10 @@ Manager::~Manager() {
   azure_registry_catalogs_.clear();
   telemetry_.reset();
 
-  for (auto it = oga_registered_ep_libraries_.rbegin();
-       it != oga_registered_ep_libraries_.rend(); ++it) {
-    try {
-      OgaUnregisterExecutionProviderLibrary(it->c_str());
-    } catch (const std::exception& error) {
-      safe_log(LogLevel::Warning,
-               std::string("EP unregister: ORT GenAI unregister failed for '") +
-                   *it + "': " + error.what());
-    }
-  }
-  oga_registered_ep_libraries_.clear();
+  // GenAI retains EP-backed helper sessions until shutdown; ORT requires those sessions to be gone before unregistering.
   OgaShutdown();
 
+  // Use our ORT environment to unregister both names; GenAI's unregister would recreate globals after shutdown.
   if (ort_api_ != nullptr && ort_env_ != nullptr) {
     for (auto it = registered_ep_libraries_.rbegin(); it != registered_ep_libraries_.rend(); ++it) {
       const auto& name = *it;
@@ -614,8 +605,8 @@ ICatalog& Manager::GetCatalog(CatalogType type, const KeyValuePairs& options) {
   auto& catalog = azure_registry_catalogs_[settings.Entries()];
   if (!catalog) {
     catalog = std::make_unique<AzureRegistryCatalog>(settings.Find("name"), config_, *ep_detector_, *model_load_manager_,
-        *logger_, *telemetry_, nullptr, settings.Find("credential"),
-        IsAdditionalOptionEnabled(config_, "AzureRegistryModelCacheOnly"));
+                                                     *logger_, *telemetry_, nullptr, settings.Find("credential"),
+                                                     IsAdditionalOptionEnabled(config_, "AzureRegistryModelCacheOnly"));
     if (catalog_runtime_devices_) {
       static_cast<RemoteModelCatalog&>(*catalog).SetRuntimeDevices(*catalog_runtime_devices_);
     }
