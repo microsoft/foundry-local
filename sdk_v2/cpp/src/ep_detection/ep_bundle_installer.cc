@@ -7,6 +7,7 @@
 #include "util/file_lock.h"
 #include "util/sha256.h"
 #include "util/string_utils.h"
+#include "util/utf8_path.h"
 #include "util/zip_extract.h"
 
 #include <fmt/format.h>
@@ -112,7 +113,7 @@ bool PublishActiveMarker(const std::filesystem::path& root_dir, const std::strin
 
   if (!write_ok) {
     logger.Log(LogLevel::Warning,
-               fmt::format("{}: failed to write active marker temp file '{}'", ep_display_name, tmp_path.string()));
+               fmt::format("{}: failed to write active marker temp file '{}'", ep_display_name, PathToUtf8(tmp_path)));
     std::error_code ec;
     std::filesystem::remove(tmp_path, ec);
     return false;
@@ -121,7 +122,7 @@ bool PublishActiveMarker(const std::filesystem::path& root_dir, const std::strin
   std::error_code ec;
   if (!AtomicReplaceFile(tmp_path, active_path, ec)) {
     logger.Log(LogLevel::Warning, fmt::format("{}: failed to publish active marker '{}': {}", ep_display_name,
-                                              active_path.string(), ec.message()));
+                                              PathToUtf8(active_path), ec.message()));
     std::filesystem::remove(tmp_path, ec);
     return false;
   }
@@ -140,7 +141,7 @@ bool RemoveActiveMarkerIfStillCandidate(const std::filesystem::path& root_dir, c
   std::error_code ec;
   if (!std::filesystem::remove(active_path, ec) && ec) {
     logger.Log(LogLevel::Warning, fmt::format("{}: failed to remove active marker '{}': {}", ep_display_name,
-                                              active_path.string(), ec.message()));
+                                              PathToUtf8(active_path), ec.message()));
     return false;
   }
 
@@ -152,7 +153,7 @@ void LogRollbackRecoveryError(std::string_view ep_display_name, const std::files
   logger.Log(LogLevel::Warning,
              fmt::format("{}: failed to recover the active bundle marker after bootstrap failure. Clear the EP cache "
                          "directory '{}' and retry",
-                         ep_display_name, root_dir.string()));
+                         ep_display_name, PathToUtf8(root_dir)));
 }
 
 bool IsSha256(std::string_view value) {
@@ -262,7 +263,7 @@ bool EnsureManagedDirectory(const std::filesystem::path& path, std::string_view 
   auto status = std::filesystem::symlink_status(path, ec);
   if (ec && status.type() != std::filesystem::file_type::not_found) {
     logger.Log(LogLevel::Warning, fmt::format("{}: failed to inspect managed directory '{}': {}", ep_display_name,
-                                              path.string(), ec.message()));
+                                              PathToUtf8(path), ec.message()));
     return false;
   }
 
@@ -271,7 +272,7 @@ bool EnsureManagedDirectory(const std::filesystem::path& path, std::string_view 
     std::filesystem::create_directory(path, ec);
     if (ec) {
       logger.Log(LogLevel::Warning, fmt::format("{}: failed to create managed directory '{}': {}", ep_display_name,
-                                                path.string(), ec.message()));
+                                                PathToUtf8(path), ec.message()));
       return false;
     }
 
@@ -281,7 +282,7 @@ bool EnsureManagedDirectory(const std::filesystem::path& path, std::string_view 
   if (ec || !std::filesystem::is_directory(status)) {
     logger.Log(LogLevel::Warning, fmt::format("{}: refusing unsafe managed directory '{}'. Clear the EP cache "
                                               "directory '{}' and retry",
-                                              ep_display_name, path.string(), path.parent_path().string()));
+                                              ep_display_name, PathToUtf8(path), PathToUtf8(path.parent_path())));
     return false;
   }
 
@@ -295,7 +296,8 @@ bool ValidateManagedDirectories(const std::filesystem::path& bundles_dir, const 
   if (ec || !std::filesystem::is_directory(bundles_status)) {
     logger.Log(LogLevel::Warning, fmt::format("{}: refusing unsafe managed directory '{}'. Clear the EP cache "
                                               "directory '{}' and retry",
-                                              ep_display_name, bundles_dir.string(), bundles_dir.parent_path().string()));
+                                              ep_display_name, PathToUtf8(bundles_dir),
+                                              PathToUtf8(bundles_dir.parent_path())));
     return false;
   }
 
@@ -303,7 +305,8 @@ bool ValidateManagedDirectories(const std::filesystem::path& bundles_dir, const 
   if (ec || !std::filesystem::is_directory(staging_status)) {
     logger.Log(LogLevel::Warning, fmt::format("{}: refusing unsafe managed directory '{}'. Clear the EP cache "
                                               "directory '{}' and retry",
-                                              ep_display_name, staging_root.string(), staging_root.parent_path().string()));
+                                              ep_display_name, PathToUtf8(staging_root),
+                                              PathToUtf8(staging_root.parent_path())));
     return false;
   }
 
@@ -422,7 +425,7 @@ bool CleanupStaleGenerations(const std::filesystem::path& bundles_dir, const std
     std::filesystem::remove_all(entry.path(), ec);
     if (ec) {
       logger.Log(LogLevel::Warning, fmt::format("{}: failed to clean staging entry '{}': {}", ep_display_name,
-                                                entry.path().string(), ec.message()));
+                                                PathToUtf8(entry.path()), ec.message()));
       return false;
     }
   }
@@ -432,13 +435,13 @@ bool CleanupStaleGenerations(const std::filesystem::path& bundles_dir, const std
   }
 
   for (const auto& entry : std::filesystem::directory_iterator(bundles_dir, ec)) {
-    if (keep_ids.count(entry.path().filename().string()) == 0) {
+    if (keep_ids.count(PathToUtf8(entry.path().filename())) == 0) {
       logger.Log(LogLevel::Debug, fmt::format("{}: removing orphaned bundle generation '{}'", ep_display_name,
-                                              entry.path().filename().string()));
+                                              PathToUtf8(entry.path().filename())));
       std::filesystem::remove_all(entry.path(), ec);
       if (ec) {
         logger.Log(LogLevel::Warning, fmt::format("{}: failed to remove orphaned bundle generation '{}': {}",
-                                                  ep_display_name, entry.path().string(), ec.message()));
+                                                  ep_display_name, PathToUtf8(entry.path()), ec.message()));
         return false;
       }
     }

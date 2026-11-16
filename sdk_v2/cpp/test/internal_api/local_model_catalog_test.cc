@@ -5,6 +5,7 @@
 #include "internal_api/test_helpers.h"
 #include "internal_api/test_model_cache.h"
 #include "items/item.h"
+#include "util/utf8_path.h"
 #include "utils/temp_path.h"
 
 #include <foundry_local/foundry_local_c.h>
@@ -113,6 +114,30 @@ class LocalModelCatalogTest : public ::testing::Test {
   FakeServiceBindings bindings_;
   LocalModelCatalog catalog_;
 };
+
+TEST_F(LocalModelCatalogTest, UnicodePathsSurviveRegistrationAndReload) {
+  const auto unicode_root = root_.path() / u8"caf\u00e9-\u6f22\U0001f600";
+  const auto model_path = unicode_root / "model";
+  const auto cache_path = unicode_root / "cache";
+  WriteConfig(model_path);
+
+  const auto factory = [this](ModelInfo info, std::string path) {
+    return Model::FromLocalRegistration(std::move(info), std::move(path), bindings_.download_manager,
+                                        bindings_.model_load_manager);
+  };
+  {
+    LocalModelCatalog catalog(cache_path, factory, NullLog());
+    auto* registered = catalog.RegisterModel(PathToUtf8(model_path), "unicode-model:1", MakeMetadata());
+    ASSERT_NE(registered, nullptr);
+    EXPECT_TRUE(registered->IsCached());
+  }
+
+  LocalModelCatalog restored(cache_path, factory, NullLog());
+  auto* registered = restored.GetModelVariant("unicode-model:1");
+  ASSERT_NE(registered, nullptr);
+  EXPECT_TRUE(registered->IsCached());
+  EXPECT_EQ(registered->GetPath(), PathToUtf8(std::filesystem::canonical(model_path)));
+}
 
 TEST_F(LocalModelCatalogTest, RegisterResolvesMetadataAndWritesLocalModelInfoCache) {
   auto info = MakeMetadata();

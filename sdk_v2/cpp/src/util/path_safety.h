@@ -3,6 +3,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -12,7 +13,8 @@ namespace fl {
 /// Removes trailing separators and equivalent Windows extended drive/UNC prefixes.
 std::string NormalizeModelPath(std::string_view path);
 
-/// Compare normalized artifact paths, case-insensitively on Windows. Neither path needs to exist.
+/// Compare normalized artifact paths. On Windows, existing case variants must identify the same filesystem object;
+/// missing paths use ASCII-only case folding.
 bool ModelPathsEqual(std::string_view left, std::string_view right);
 
 /// Returns true if `candidate` resolves to a path inside (or equal to) `root`.
@@ -22,5 +24,9 @@ bool ModelPathsEqual(std::string_view left, std::string_view right);
 /// directory.
 bool IsPathWithinDirectory(const std::filesystem::path& candidate,
                            const std::filesystem::path& root);
+
+/// Like IsPathWithinDirectory, but returns nullopt when either path cannot be resolved.
+std::optional<bool> TryIsPathWithinDirectory(const std::filesystem::path& candidate,
+                                             const std::filesystem::path& root);
 
 }  // namespace fl

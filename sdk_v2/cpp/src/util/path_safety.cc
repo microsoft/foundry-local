@@ -3,21 +3,38 @@
 #include "util/path_safety.h"
 
 #include "platform/path.h"
+#include "util/utf8_path.h"
 
-#include <algorithm>
-#include <cctype>
 #include <string>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <limits>
+#endif
 
 namespace fl {
 
-std::string NormalizeModelPath(std::string_view path) {
+namespace {
+
+struct NormalizedModelPath {
+  std::string value;
+  bool resolved;
+};
+
+NormalizedModelPath NormalizeModelPathImpl(std::string_view path) {
+  const auto input = PathFromUtf8(path);
   std::filesystem::path normalized;
   std::string error_message;
-  if (!platform::GetWeaklyCanonicalPath(std::filesystem::path(std::string(path)), normalized, error_message)) {
+  const bool resolved = platform::GetWeaklyCanonicalPath(input, normalized, error_message);
+  if (!resolved) {
     std::error_code ec;
-    normalized = std::filesystem::absolute(std::filesystem::path(std::string(path)), ec);
+    normalized = std::filesystem::absolute(input, ec);
     if (ec) {
-      normalized = std::filesystem::path(std::string(path));
+      normalized = input;
     }
   }
 
@@ -35,34 +52,89 @@ std::string NormalizeModelPath(std::string_view path) {
   }
 #endif
 
-  return normalized.string();
+  return {PathToUtf8(normalized), resolved};
+}
+
+}  // namespace
+
+std::string NormalizeModelPath(std::string_view path) {
+  return NormalizeModelPathImpl(path).value;
 }
 
 bool ModelPathsEqual(std::string_view left, std::string_view right) {
-  const auto normalized_left = NormalizeModelPath(left);
-  const auto normalized_right = NormalizeModelPath(right);
+  const auto left_result = NormalizeModelPathImpl(left);
+  const auto right_result = NormalizeModelPathImpl(right);
+  const auto& normalized_left = left_result.value;
+  const auto& normalized_right = right_result.value;
 #ifdef _WIN32
-  return normalized_left.size() == normalized_right.size() &&
-         std::equal(normalized_left.begin(), normalized_left.end(), normalized_right.begin(), [](char lhs, char rhs) {
-           return std::tolower(static_cast<unsigned char>(lhs)) == std::tolower(static_cast<unsigned char>(rhs));
-         });
+  if (normalized_left == normalized_right) {
+    return true;
+  }
+  if (!left_result.resolved || !right_result.resolved) {
+    return false;
+  }
+
+  const auto left_path = PathFromUtf8(normalized_left);
+  const auto right_path = PathFromUtf8(normalized_right);
+  const auto& left_native = left_path.native();
+  const auto& right_native = right_path.native();
+  constexpr auto max_length = static_cast<size_t>((std::numeric_limits<int>::max)());
+  if (left_native.empty() || right_native.empty() || left_native.size() > max_length ||
+      right_native.size() > max_length) {
+    return false;
+  }
+
+  if (::CompareStringOrdinal(left_native.data(), static_cast<int>(left_native.size()),
+                             right_native.data(), static_cast<int>(right_native.size()), TRUE) != CSTR_EQUAL) {
+    return false;
+  }
+
+  std::error_code ec;
+  const bool left_exists = std::filesystem::exists(left_path, ec);
+  if (ec) {
+    return false;
+  }
+
+  const bool right_exists = std::filesystem::exists(right_path, ec);
+  if (ec || left_exists != right_exists) {
+    return false;
+  }
+  if (left_exists) {
+    const bool equivalent = std::filesystem::equivalent(left_path, right_path, ec);
+    return !ec && equivalent;
+  }
+
+  if (normalized_left.size() != normalized_right.size()) {
+    return false;
+  }
+
+  const auto ascii_lower = [](unsigned char c) {
+    return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c + 'a' - 'A') : c;
+  };
+  for (size_t i = 0; i < normalized_left.size(); ++i) {
+    if (ascii_lower(normalized_left[i]) != ascii_lower(normalized_right[i])) {
+      return false;
+    }
+  }
+
+  return true;
 #else
   return normalized_left == normalized_right;
 #endif
 }
 
-bool IsPathWithinDirectory(const std::filesystem::path& candidate,
-                           const std::filesystem::path& root) {
+std::optional<bool> TryIsPathWithinDirectory(const std::filesystem::path& candidate,
+                                             const std::filesystem::path& root) {
   std::filesystem::path canonical_candidate;
   std::filesystem::path canonical_root;
   std::string error_message;
 
   if (!platform::GetWeaklyCanonicalPath(candidate, canonical_candidate, error_message)) {
-    return false;
+    return std::nullopt;
   }
 
   if (!platform::GetWeaklyCanonicalPath(root, canonical_root, error_message)) {
-    return false;
+    return std::nullopt;
   }
 
   // Compare path components rather than raw strings to avoid trailing-separator
@@ -80,6 +152,10 @@ bool IsPathWithinDirectory(const std::filesystem::path& candidate,
   }
 
   return true;
+}
+
+bool IsPathWithinDirectory(const std::filesystem::path& candidate, const std::filesystem::path& root) {
+  return TryIsPathWithinDirectory(candidate, root).value_or(false);
 }
 
 }  // namespace fl
