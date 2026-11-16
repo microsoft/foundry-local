@@ -859,7 +859,7 @@ void Model::Load(ExecutionProvider ep, std::optional<std::string_view> expected_
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model is no longer registered");
   }
 
-  const auto& info = Info();
+  const auto info = CapacityInfoSnapshot();
   if (external_registration_ && ep == ExecutionProvider::kDefault && !info.execution_provider.empty()) {
     ep = EPUtils::StringtoEP(info.execution_provider);
     if (ep == ExecutionProvider::kUnknown) {
