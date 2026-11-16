@@ -205,6 +205,7 @@ std::optional<HarmonyProtocol> QualifyHarmonyProtocol(std::string_view model_typ
   const auto prefix = preprocessor.Encode(HarmonyProtocol::kAssistantPrefix);
   protocol.assistant_prefix_tokens.assign(prefix->SequenceData(0), prefix->SequenceData(0) + prefix->SequenceCount(0));
   return protocol;
+#endif
 }
 
 ModelCapabilities ResolveModelCapabilities(std::string_view model_type, Preprocessor& preprocessor,
