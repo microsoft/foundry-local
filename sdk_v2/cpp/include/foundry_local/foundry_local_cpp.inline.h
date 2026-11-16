@@ -131,7 +131,12 @@ inline KeyValuePairs& KeyValuePairs::Remove(const char* key) {
 // ===========================================================================
 
 inline Configuration::Configuration(const std::string& app_name)
-    : handle_(detail::CreateConfiguration(app_name), detail::config_api()->Configuration_Release) {}
+    : handle_(detail::CreateConfiguration(app_name), detail::config_api()->Configuration_Release) {
+  KeyValuePairs options;
+  const auto user_agent = std::string("foundry-local-cpp/") + Version();
+  options.Set("UserAgent", user_agent.c_str());
+  SetAdditionalOptions(options);
+}
 
 inline Configuration& Configuration::SetAppDataDir(const std::string& value) {
   Check(detail::config_api()->SetAppDataDir(handle_.get_mutable(), value.c_str()));
@@ -175,9 +180,28 @@ inline Configuration& Configuration::SetExternalServiceUrl(const std::string& ur
   return *this;
 }
 
+inline Configuration& Configuration::SetUseSharedHost(bool enabled) {
+  if (detail::api_version() < 3) {
+    if (enabled) {
+      throw Error("shared hosting requires an API v3 Foundry Local runtime", FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED);
+    }
+
+    return *this;
+  }
+
+  Check(detail::config_api()->SetUseSharedHost(handle_.get_mutable(), enabled));
+  return *this;
+}
+
 inline Configuration& Configuration::SetCatalogRegion(const std::string& region) {
   Check(detail::config_api()->SetCatalogRegion(handle_.get_mutable(), region.c_str()));
   return *this;
+}
+
+inline Configuration& Configuration::SetDisableNonessentialTelemetry(bool disable) {
+  KeyValuePairs options;
+  options.Set("DisableNonessentialTelemetry", disable ? "true" : "false");
+  return SetAdditionalOptions(options);
 }
 
 inline flConfiguration* detail::CreateConfiguration(const std::string& app_name) {
@@ -190,17 +214,47 @@ inline flConfiguration* detail::CreateConfiguration(const std::string& app_name)
 // Manager
 // ===========================================================================
 
+inline Manager::CatalogCollection::CatalogCollection(const flManager* manager)
+    : public_([manager]() -> flCatalog& {
+        flCatalog* catalog = nullptr;
+        Check(detail::api()->Manager_GetCatalogByType(manager, FOUNDRY_LOCAL_CATALOG_PUBLIC, &catalog));
+        return *catalog;
+      }()),
+      local_([manager]() -> flCatalog& {
+        flCatalog* catalog = nullptr;
+        Check(detail::api()->Manager_GetCatalogByType(manager, FOUNDRY_LOCAL_CATALOG_LOCAL, &catalog));
+        return *catalog;
+      }()) {}
+
 inline Manager::Manager(Configuration&& config)
     : handle_(detail::CreateManager(config), detail::api()->Manager_Release),
-      config_(std::move(config)) {}
+      config_(std::move(config)),
+      catalogs_(handle_.get()) {}
 
-inline ICatalog& Manager::GetCatalog() const {
-  std::call_once(*catalog_once_, [this]() {
-    flCatalog* cat = nullptr;
-    Check(detail::api()->Manager_GetCatalog(handle_.get(), &cat));
-    catalog_ = std::unique_ptr<Catalog>(new Catalog(*cat));
-  });
-  return *catalog_;
+inline ICatalog& Manager::GetCatalog(flCatalogType type) const {
+  switch (type) {
+    case FOUNDRY_LOCAL_CATALOG_PUBLIC:
+      return catalogs_.public_;
+    case FOUNDRY_LOCAL_CATALOG_LOCAL:
+      return catalogs_.local_;
+    default:
+      throw Error("invalid catalog type", FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT);
+  }
+}
+
+inline ICatalog& Manager::GetCatalog(flCatalogType type, const KeyValuePairs& options) const {
+  if (options.GetAll().empty() && type != FOUNDRY_LOCAL_CATALOG_AZURE_REGISTRY) return GetCatalog(type);
+  if (detail::api_version() < 4) {
+    throw Error("catalog options require native API version 4 or newer", FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED);
+  }
+  flCatalog* source = nullptr;
+  Check(detail::api()->Manager_GetCatalogWithOptions(handle_.get(), type, options.native_handle(), &source));
+  if (type == FOUNDRY_LOCAL_CATALOG_PUBLIC) return catalogs_.public_;
+  if (type == FOUNDRY_LOCAL_CATALOG_LOCAL) return catalogs_.local_;
+  std::lock_guard lock(catalogs_.configured_->mutex);
+  auto& catalog = catalogs_.configured_->catalogs[source];
+  if (!catalog) catalog = std::make_unique<Catalog>(*source);
+  return *catalog;
 }
 
 inline void Manager::StartWebService() {
@@ -289,32 +343,50 @@ inline flManager* detail::CreateManager(const Configuration& config) {
 // ModelInfo
 // ===========================================================================
 
+inline ModelInfo::ModelInfo()
+    : handle_([] {
+        flModelInfo* info = nullptr;
+        Check(detail::model_api()->CreateModelInfo(&info));
+        return info;
+      }(),
+              detail::model_api()->ReleaseModelInfo) {}
+
+inline ModelInfo& ModelInfo::SetStringProperty(const char* key, const char* value) {
+  Check(detail::model_api()->Info_SetStringProperty(handle_.get_mutable(), key, value));
+  return *this;
+}
+
+inline ModelInfo& ModelInfo::SetIntProperty(const char* key, int64_t value) {
+  Check(detail::model_api()->Info_SetIntProperty(handle_.get_mutable(), key, value));
+  return *this;
+}
+
 inline std::string_view ModelInfo::Id() const noexcept {
-  return safe(detail::model_api()->Info_GetId(info_));
+  return safe(detail::model_api()->Info_GetId(handle_.get()));
 }
 
 inline std::string_view ModelInfo::Name() const noexcept {
-  return safe(detail::model_api()->Info_GetName(info_));
+  return safe(detail::model_api()->Info_GetName(handle_.get()));
 }
 
 inline int ModelInfo::Version() const noexcept {
-  return detail::model_api()->Info_GetVersion(info_);
+  return detail::model_api()->Info_GetVersion(handle_.get());
 }
 
 inline std::string_view ModelInfo::Alias() const noexcept {
-  return safe(detail::model_api()->Info_GetAlias(info_));
+  return safe(detail::model_api()->Info_GetAlias(handle_.get()));
 }
 
 inline std::string_view ModelInfo::Uri() const noexcept {
-  return safe(detail::model_api()->Info_GetUri(info_));
+  return safe(detail::model_api()->Info_GetUri(handle_.get()));
 }
 
 inline flDeviceType ModelInfo::DeviceType() const noexcept {
-  return detail::model_api()->Info_GetDeviceType(info_);
+  return detail::model_api()->Info_GetDeviceType(handle_.get());
 }
 
 inline std::optional<std::string_view> ModelInfo::ExecutionProvider() const noexcept {
-  const char* v = detail::model_api()->Info_GetExecutionProvider(info_);
+  const char* v = detail::model_api()->Info_GetExecutionProvider(handle_.get());
   return v ? std::optional<std::string_view>{v} : std::nullopt;
 }
 
@@ -327,7 +399,7 @@ inline std::optional<Runtime> ModelInfo::GetRuntime() const noexcept {
 }
 
 inline std::optional<std::string_view> ModelInfo::GetPromptTemplate(const char* key) const noexcept {
-  const flKeyValuePairs* kvps = detail::model_api()->Info_GetPromptTemplates(info_);
+  const flKeyValuePairs* kvps = detail::model_api()->Info_GetPromptTemplates(handle_.get());
   if (!kvps) {
     return std::nullopt;
   }
@@ -336,7 +408,7 @@ inline std::optional<std::string_view> ModelInfo::GetPromptTemplate(const char* 
 }
 
 inline std::optional<std::string_view> ModelInfo::GetModelSetting(const char* key) const noexcept {
-  const flKeyValuePairs* kvps = detail::model_api()->Info_GetModelSettings(info_);
+  const flKeyValuePairs* kvps = detail::model_api()->Info_GetModelSettings(handle_.get());
   if (!kvps) {
     return std::nullopt;
   }
@@ -345,7 +417,7 @@ inline std::optional<std::string_view> ModelInfo::GetModelSetting(const char* ke
 }
 
 inline std::optional<KeyValuePairs> ModelInfo::GetModelSettings() const noexcept {
-  const flKeyValuePairs* kvps = detail::model_api()->Info_GetModelSettings(info_);
+  const flKeyValuePairs* kvps = detail::model_api()->Info_GetModelSettings(handle_.get());
   if (!kvps) {
     return std::nullopt;
   }
@@ -353,12 +425,12 @@ inline std::optional<KeyValuePairs> ModelInfo::GetModelSettings() const noexcept
 }
 
 inline std::optional<std::string_view> ModelInfo::GetStringProperty(const char* key) const noexcept {
-  const char* v = detail::model_api()->Info_GetStringProperty(info_, key);
+  const char* v = detail::model_api()->Info_GetStringProperty(handle_.get(), key);
   return v ? std::optional<std::string_view>{v} : std::nullopt;
 }
 
 inline int64_t ModelInfo::GetIntProperty(const char* key, int64_t default_value) const noexcept {
-  return detail::model_api()->Info_GetIntProperty(info_, key, default_value);
+  return detail::model_api()->Info_GetIntProperty(handle_.get(), key, default_value);
 }
 
 // --- Typed property accessors ---
@@ -547,10 +619,6 @@ inline ModelList::ModelList(flModelList& model_list)
   }
 }
 
-inline gsl::span<const std::unique_ptr<IModel>> ModelList::Models() const noexcept {
-  return {models_.data(), models_.size()};
-}
-
 inline size_t ModelList::size() const noexcept {
   return models_.size();
 }
@@ -624,6 +692,18 @@ inline ModelList Catalog::GetModelVersions(const std::string& model_alias,
   return ModelList(*models);
 }
 
+inline std::unique_ptr<IModel> Catalog::RegisterModel(const std::string& model_path, const std::string& model_id,
+                                                      const ModelInfo& metadata) {
+  flModel* model = nullptr;
+  Check(detail::catalog_api()->RegisterModel(handle_.get_mutable(), model_path.c_str(), model_id.c_str(),
+                                             metadata.native_handle(), &model));
+  return std::make_unique<Model>(*model);
+}
+
+inline void Catalog::UnregisterModel(const std::string& alias_or_model_id) {
+  Check(detail::catalog_api()->UnregisterModel(handle_.get_mutable(), alias_or_model_id.c_str()));
+}
+
 // ===========================================================================
 // Item
 // ===========================================================================
@@ -640,28 +720,28 @@ inline flItemType Item::GetType() const noexcept {
 
 inline BytesContent Item::GetBytes() const {
   flBytesData bytes{};
-  bytes.version = FOUNDRY_LOCAL_API_VERSION;
+  bytes.version = FOUNDRY_LOCAL_DATA_VERSION;
   Check(detail::item_api()->GetBytes(handle_.get(), &bytes));
   return {bytes.item_type, bytes.data, bytes.data_size};
 }
 
 inline TextContent Item::GetText() const {
   flTextData data{};
-  data.version = FOUNDRY_LOCAL_API_VERSION;
+  data.version = FOUNDRY_LOCAL_DATA_VERSION;
   Check(detail::item_api()->GetText(handle_.get(), &data));
   return {data.text ? std::string_view{data.text} : std::string_view{}, data.type};
 }
 
 inline TensorContent Item::GetTensor() const {
   flTensorData tensor{};
-  tensor.version = FOUNDRY_LOCAL_API_VERSION;
+  tensor.version = FOUNDRY_LOCAL_DATA_VERSION;
   Check(detail::item_api()->GetTensor(handle_.get(), &tensor));
   return {tensor.data_type, tensor.data, {tensor.shape, tensor.shape + tensor.rank}};
 }
 
 inline ImageContent Item::GetImage() const {
   flImageData image{};
-  image.version = FOUNDRY_LOCAL_API_VERSION;
+  image.version = FOUNDRY_LOCAL_DATA_VERSION;
   Check(detail::item_api()->GetImage(handle_.get(), &image));
   return {image.data, image.data_size,
           image.format ? std::optional<std::string_view>{image.format} : std::nullopt,
@@ -670,7 +750,7 @@ inline ImageContent Item::GetImage() const {
 
 inline AudioContent Item::GetAudio() const {
   flAudioData audio{};
-  audio.version = FOUNDRY_LOCAL_API_VERSION;
+  audio.version = FOUNDRY_LOCAL_DATA_VERSION;
   Check(detail::item_api()->GetAudio(handle_.get(), &audio));
   return {audio.data, audio.data_size,
           audio.format ? std::optional<std::string_view>{audio.format} : std::nullopt,
@@ -680,7 +760,7 @@ inline AudioContent Item::GetAudio() const {
 
 inline MessageContent Item::GetMessage() const {
   flMessageData msg{};
-  msg.version = FOUNDRY_LOCAL_API_VERSION;
+  msg.version = FOUNDRY_LOCAL_DATA_VERSION;
   Check(detail::item_api()->GetMessage(handle_.get(), &msg));
 
   MessageContent out;
@@ -708,7 +788,7 @@ inline std::string MessageContent::GetSimpleText() const {
 
 inline ToolCallContent Item::GetToolCall() const {
   flToolCallData tc{};
-  tc.version = FOUNDRY_LOCAL_API_VERSION;
+  tc.version = FOUNDRY_LOCAL_DATA_VERSION;
   Check(detail::item_api()->GetToolCall(handle_.get(), &tc));
   return {tc.call_id ? std::string_view{tc.call_id} : std::string_view{},
           tc.name ? std::string_view{tc.name} : std::string_view{},
@@ -717,7 +797,7 @@ inline ToolCallContent Item::GetToolCall() const {
 
 inline ToolResultContent Item::GetToolResult() const {
   flToolResultData tr{};
-  tr.version = FOUNDRY_LOCAL_API_VERSION;
+  tr.version = FOUNDRY_LOCAL_DATA_VERSION;
   Check(detail::item_api()->GetToolResult(handle_.get(), &tr));
   return {tr.call_id ? std::string_view{tr.call_id} : std::string_view{},
           tr.result ? std::string_view{tr.result} : std::string_view{}};
@@ -741,7 +821,7 @@ inline std::optional<std::string_view> SpeechOptStr(const char* s) {
 
 inline SpeechSegmentContent Item::GetSpeechSegment() const {
   flSpeechSegmentData s{};
-  s.version = FOUNDRY_LOCAL_API_VERSION;
+  s.version = FOUNDRY_LOCAL_DATA_VERSION;
   Check(detail::item_api()->GetSpeechSegment(handle_.get(), &s));
 
   SpeechSegmentContent out;
@@ -767,7 +847,7 @@ inline SpeechSegmentContent Item::GetSpeechSegment() const {
 
 inline SpeechResultContent Item::GetSpeechResult() const {
   flSpeechResultData r{};
-  r.version = FOUNDRY_LOCAL_API_VERSION;
+  r.version = FOUNDRY_LOCAL_DATA_VERSION;
   Check(detail::item_api()->GetSpeechResult(handle_.get(), &r));
 
   SpeechResultContent out;
@@ -796,7 +876,7 @@ inline flItem* detail::CreateItem(flItemType type) {
 inline Item Item::Text(const std::string& text, flTextItemType type) {
   Item item(FOUNDRY_LOCAL_ITEM_TEXT);
   flTextData data{};
-  data.version = FOUNDRY_LOCAL_API_VERSION;
+  data.version = FOUNDRY_LOCAL_DATA_VERSION;
   data.text = text.c_str();
   data.type = type;
   Check(detail::item_api()->SetText(item.handle_.get_mutable(), &data));
@@ -820,7 +900,7 @@ inline MessageItem::MessageItem(flMessageRole role, std::vector<Item> parts,
   }
 
   flMessageData msg{};
-  msg.version = FOUNDRY_LOCAL_API_VERSION;
+  msg.version = FOUNDRY_LOCAL_DATA_VERSION;
   msg.role = role;
   msg.content_items = ptrs.empty() ? nullptr : ptrs.data();
   msg.content_items_count = ptrs.size();
@@ -833,7 +913,7 @@ inline MessageItem::MessageItem(flMessageRole role, std::vector<Item> parts,
 inline Item Item::Bytes(flItemType item_type, const void* data, size_t data_size) {
   Item item(FOUNDRY_LOCAL_ITEM_BYTES);
   flBytesData bytes{};
-  bytes.version = FOUNDRY_LOCAL_API_VERSION;
+  bytes.version = FOUNDRY_LOCAL_DATA_VERSION;
   bytes.item_type = item_type;
   bytes.data = data;
   bytes.mutable_data = nullptr;
@@ -849,7 +929,7 @@ inline Item Item::Bytes(flItemType item_type, void* data, size_t data_size,
   auto helper = std::make_unique<detail::DataDeleterHelper<flBytesData>>(std::move(deleter));
   Item item(FOUNDRY_LOCAL_ITEM_BYTES);
   flBytesData bytes{};
-  bytes.version = FOUNDRY_LOCAL_API_VERSION;
+  bytes.version = FOUNDRY_LOCAL_DATA_VERSION;
   bytes.item_type = item_type;
   bytes.data = data;
   bytes.mutable_data = data;
@@ -865,7 +945,7 @@ inline Item Item::Bytes(flItemType item_type, void* data, size_t data_size,
 inline Item Item::Tensor(flTensorDataType data_type, const void* data, const int64_t* shape, size_t rank) {
   Item item(FOUNDRY_LOCAL_ITEM_TENSOR);
   flTensorData tensor{};
-  tensor.version = FOUNDRY_LOCAL_API_VERSION;
+  tensor.version = FOUNDRY_LOCAL_DATA_VERSION;
   tensor.data_type = data_type;
   tensor.data = data;
   tensor.mutable_data = nullptr;
@@ -882,7 +962,7 @@ inline Item Item::Tensor(flTensorDataType data_type, void* data, const int64_t* 
   auto helper = std::make_unique<detail::DataDeleterHelper<flTensorData>>(std::move(deleter));
   Item item(FOUNDRY_LOCAL_ITEM_TENSOR);
   flTensorData tensor{};
-  tensor.version = FOUNDRY_LOCAL_API_VERSION;
+  tensor.version = FOUNDRY_LOCAL_DATA_VERSION;
   tensor.data_type = data_type;
   tensor.data = data;
   tensor.mutable_data = data;
@@ -899,7 +979,7 @@ inline Item Item::Tensor(flTensorDataType data_type, void* data, const int64_t* 
 inline Item Item::ImageFromData(const std::string& format, const void* data, size_t data_size) {
   Item item(FOUNDRY_LOCAL_ITEM_IMAGE);
   flImageData image{};
-  image.version = FOUNDRY_LOCAL_API_VERSION;
+  image.version = FOUNDRY_LOCAL_DATA_VERSION;
   image.data = data;
   image.mutable_data = nullptr;
   image.data_size = data_size;
@@ -916,7 +996,7 @@ inline Item Item::ImageFromData(const std::string& format, void* data, size_t da
   auto helper = std::make_unique<detail::DataDeleterHelper<flImageData>>(std::move(deleter));
   Item item(FOUNDRY_LOCAL_ITEM_IMAGE);
   flImageData image{};
-  image.version = FOUNDRY_LOCAL_API_VERSION;
+  image.version = FOUNDRY_LOCAL_DATA_VERSION;
   image.data = data;
   image.mutable_data = data;
   image.data_size = data_size;
@@ -933,7 +1013,7 @@ inline Item Item::ImageFromData(const std::string& format, void* data, size_t da
 inline Item Item::ImageFromUri(const std::string& uri, const std::optional<std::string>& format) {
   Item item(FOUNDRY_LOCAL_ITEM_IMAGE);
   flImageData image{};
-  image.version = FOUNDRY_LOCAL_API_VERSION;
+  image.version = FOUNDRY_LOCAL_DATA_VERSION;
   image.data = nullptr;
   image.mutable_data = nullptr;
   image.data_size = 0;
@@ -949,7 +1029,7 @@ inline Item Item::AudioFromData(const std::string& format, const void* data, siz
                                 int sample_rate, int channels) {
   Item item(FOUNDRY_LOCAL_ITEM_AUDIO);
   flAudioData audio{};
-  audio.version = FOUNDRY_LOCAL_API_VERSION;
+  audio.version = FOUNDRY_LOCAL_DATA_VERSION;
   audio.data = data;
   audio.mutable_data = nullptr;
   audio.data_size = data_size;
@@ -969,7 +1049,7 @@ inline Item Item::AudioFromData(const std::string& format, void* data, size_t da
   auto helper = std::make_unique<detail::DataDeleterHelper<flAudioData>>(std::move(deleter));
   Item item(FOUNDRY_LOCAL_ITEM_AUDIO);
   flAudioData audio{};
-  audio.version = FOUNDRY_LOCAL_API_VERSION;
+  audio.version = FOUNDRY_LOCAL_DATA_VERSION;
   audio.data = data;
   audio.mutable_data = data;
   audio.data_size = data_size;
@@ -989,7 +1069,7 @@ inline Item Item::AudioFromUri(const std::string& uri, const std::optional<std::
                                int sample_rate, int channels) {
   Item item(FOUNDRY_LOCAL_ITEM_AUDIO);
   flAudioData audio{};
-  audio.version = FOUNDRY_LOCAL_API_VERSION;
+  audio.version = FOUNDRY_LOCAL_DATA_VERSION;
   audio.data = nullptr;
   audio.mutable_data = nullptr;
   audio.data_size = 0;
@@ -1005,15 +1085,26 @@ inline Item Item::AudioFromUri(const std::string& uri, const std::optional<std::
 
 inline Item Item::ToolCall(const std::string& call_id, const std::string& name,
                            const std::string& arguments) {
+  if (call_id.find('\0') != std::string::npos || name.find('\0') != std::string::npos ||
+      arguments.find('\0') != std::string::npos) {
+    throw Error("Tool call fields must not contain embedded NUL characters",
+                FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT);
+  }
+
   Item item(FOUNDRY_LOCAL_ITEM_TOOL_CALL);
-  flToolCallData tc{FOUNDRY_LOCAL_API_VERSION, call_id.c_str(), name.c_str(), arguments.c_str()};
+  flToolCallData tc{FOUNDRY_LOCAL_DATA_VERSION, call_id.c_str(), name.c_str(), arguments.c_str()};
   Check(detail::item_api()->SetToolCall(item.handle_.get_mutable(), &tc));
   return item;
 }
 
 inline Item Item::ToolResult(const std::string& call_id, const std::string& result) {
+  if (call_id.find('\0') != std::string::npos || result.find('\0') != std::string::npos) {
+    throw Error("Tool result fields must not contain embedded NUL characters",
+                FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT);
+  }
+
   Item item(FOUNDRY_LOCAL_ITEM_TOOL_RESULT);
-  flToolResultData tr{FOUNDRY_LOCAL_API_VERSION, call_id.c_str(), result.c_str()};
+  flToolResultData tr{FOUNDRY_LOCAL_DATA_VERSION, call_id.c_str(), result.c_str()};
   Check(detail::item_api()->SetToolResult(item.handle_.get_mutable(), &tr));
   return item;
 }
@@ -1103,6 +1194,20 @@ inline flRequest* detail::CreateRequest() {
 }
 
 // ===========================================================================
+// RequestPreflight
+// ===========================================================================
+
+inline RequestPreflight::RequestPreflight(flRequestPreflight* preflight)
+    : handle_(preflight, detail::inference_api()->RequestPreflight_Release) {}
+
+inline flRequestPreflightResult RequestPreflight::Execute() {
+  flRequestPreflightResult result{};
+  result.version = FOUNDRY_LOCAL_REQUEST_PREFLIGHT_RESULT_VERSION;
+  Check(detail::inference_api()->RequestPreflight_Execute(handle_.get_mutable(), &result));
+  return result;
+}
+
+// ===========================================================================
 // Response
 // ===========================================================================
 
@@ -1124,7 +1229,7 @@ inline flFinishReason Response::GetFinishReason() const noexcept {
 
 inline flUsage Response::GetUsage() const {
   flUsage usage{};
-  usage.version = FOUNDRY_LOCAL_API_VERSION;
+  usage.version = FOUNDRY_LOCAL_DATA_VERSION;
   Check(detail::inference_api()->Response_GetUsage(handle_.get(), &usage));
   return usage;
 }
@@ -1155,6 +1260,22 @@ inline Session& Session::SetOptions(const RequestOptions& options) {
   return *this;
 }
 
+inline Session& Session::SetStreamingCallback(std::function<int(Item)> callback) {
+  flStreamingCallback callback_fn = nullptr;
+  void* user_data = nullptr;
+
+  if (callback) {
+    streaming_callback_helper_ = std::make_unique<detail::StreamingCallbackHelper>(std::move(callback));
+    callback_fn = &detail::StreamingCallbackHelper::CCallback;
+    user_data = streaming_callback_helper_.get();
+  } else {
+    streaming_callback_helper_.reset();
+  }
+
+  Check(detail::inference_api()->Session_SetStreamingCallback(handle_.get_mutable(), callback_fn, user_data));
+  return *this;
+}
+
 inline Session& Session::SetStreamingCallback(std::function<int(flStreamingCallbackData)> callback) {
   flStreamingCallback callback_fn = nullptr;
   void* user_data = nullptr;
@@ -1171,6 +1292,10 @@ inline Session& Session::SetStreamingCallback(std::function<int(flStreamingCallb
   return *this;
 }
 
+inline Session& Session::SetStreamingCallback(std::nullptr_t) {
+  return SetStreamingCallback(std::function<int(Item)>{});
+}
+
 inline flSession* detail::CreateSession(IModel& model) {
   flSession* session = nullptr;
   Check(detail::inference_api()->Session_Create(
@@ -1184,7 +1309,7 @@ inline flSession* detail::CreateSession(IModel& model) {
 
 inline ChatSession::ChatSession(IModel& model) : Session(model) {
   auto task = model.GetInfo().Task();
-  if (task != "chat-completion" && task != "vision-language-chat") {
+  if (task != "chat-completion" && task != "coding" && task != "vision-language-chat") {
     throw std::invalid_argument("Model is not designed for chat tasks");
   }
 }
@@ -1210,6 +1335,16 @@ inline size_t ChatSession::TurnCount() const {
 
 inline void ChatSession::UndoTurns(size_t count) {
   Check(detail::inference_api()->Session_UndoTurns(handle_.get_mutable(), count));
+}
+
+inline RequestPreflight ChatSession::CaptureRequestPreflight(const Request& request) const {
+  flRequestPreflight* preflight = nullptr;
+  Check(detail::inference_api()->Session_CreateRequestPreflight(handle_.get(), request.native_handle(), &preflight));
+  return RequestPreflight(preflight);
+}
+
+inline flRequestPreflightResult ChatSession::PreflightRequest(const Request& request) const {
+  return CaptureRequestPreflight(request).Execute();
 }
 
 // ===========================================================================
@@ -1275,6 +1410,59 @@ inline std::vector<std::vector<float>> EmbeddingsSession::Embed(const std::vecto
   }
 
   return results;
+}
+
+namespace detail {
+
+inline IModel& RequireTask(IModel& model, std::string_view expected) {
+  if (model.GetInfo().Task() != expected)
+    throw std::invalid_argument("Model is not designed for " +
+                                std::string(expected) + " tasks");
+  return model;
+}
+
+inline void ValidateNonGenerativeJsonInput(
+    const std::string& request_json) {
+  if (request_json.find('\0') != std::string::npos) {
+    throw std::invalid_argument(
+        "non-generative JSON requests cannot contain embedded NUL bytes");
+  }
+}
+
+inline std::string ProcessNonGenerativeJson(
+    Session& session, const std::string& request_json) {
+  ValidateNonGenerativeJsonInput(request_json);
+  Request request(Item::Text(request_json));
+  auto response = session.ProcessRequest(request);
+  if (response.GetItems().size() != 1 ||
+      response.GetItems().front().GetType() != FOUNDRY_LOCAL_ITEM_TEXT) {
+    throw Error("non-generative session returned an invalid response",
+                FOUNDRY_LOCAL_ERROR_INTERNAL);
+  }
+  const auto content = response.GetItems().front().GetText();
+  if (content.type != FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON) {
+    throw Error("non-generative session returned a non-JSON response",
+                FOUNDRY_LOCAL_ERROR_INTERNAL);
+  }
+  return std::string(content.text);
+}
+
+}  // namespace detail
+
+inline RankingSession::RankingSession(IModel& model)
+    : Session(detail::RequireTask(model, "text-ranking")) {}
+
+inline std::string RankingSession::RankJson(
+    const std::string& request_json) {
+  return detail::ProcessNonGenerativeJson(*this, request_json);
+}
+
+inline DecisionSession::DecisionSession(IModel& model)
+    : Session(detail::RequireTask(model, "typed-decision")) {}
+
+inline std::string DecisionSession::DecideJson(
+    const std::string& request_json) {
+  return detail::ProcessNonGenerativeJson(*this, request_json);
 }
 
 // ===========================================================================

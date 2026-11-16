@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #include "inferencing/generative/chat/onnx_chat_generator.h"
 #include "exception.h"
+#include "items/audio_item.h"
 #include "items/image_item.h"
 #include "items/message_item.h"
 #include "items/text_item.h"
@@ -15,6 +16,64 @@
 
 namespace fl {
 
+namespace onnx_chat_generator_internal {
+
+TurnTermination ClassifyTurnTermination(bool cancelled,
+                                        bool eos_matched,
+                                        int generated_tokens,
+                                        int max_output_tokens,
+                                        int token_count,
+                                        int max_length,
+                                        bool done) {
+  if (cancelled) {
+    return {.finish_reason = std::nullopt,
+            .cause = BackendTerminationCause::kCancellation};
+  }
+
+  if (eos_matched) {
+    return {.finish_reason = FOUNDRY_LOCAL_FINISH_STOP,
+            .cause = BackendTerminationCause::kNaturalEnd};
+  }
+
+  if (generated_tokens >= max_output_tokens) {
+    return {.finish_reason = FOUNDRY_LOCAL_FINISH_LENGTH,
+            .cause = BackendTerminationCause::kOutputTokenLimit};
+  }
+
+  if (token_count >= max_length) {
+    return {.finish_reason = FOUNDRY_LOCAL_FINISH_LENGTH,
+            .cause = BackendTerminationCause::kSessionTokenLimit};
+  }
+
+  if (done) {
+    return {.finish_reason = std::nullopt,
+            .cause = BackendTerminationCause::kFailure};
+  }
+
+  return {};
+}
+
+}  // namespace onnx_chat_generator_internal
+
+ReasoningMarkers ResolveReasoningMarkers(const ToolCallContext& tool_ctx, GenAIModelInstance& model) {
+  const auto& tag_info = model.GetTagInfo();
+
+  ReasoningMarkers markers;
+  markers.start = tool_ctx.reasoning_start.empty() ? tag_info.bor_str : tool_ctx.reasoning_start;
+  markers.end = tool_ctx.reasoning_end.empty() ? tag_info.eor_str : tool_ctx.reasoning_end;
+
+  // A request may override the marker strings. The published IDs describe the model's own markers, so they are
+  // reused only when they decode to exactly the marker in effect; anything else is encoded with the model's
+  // tokenizer, which also covers overrides that are several tokens long.
+  auto encode = [&model](const std::string& text) { return model.EncodeText(text); };
+  const PublishedMarker published_start{tag_info.bor_id, tag_info.bor_str};
+  markers.start_token_is_published = UsesPublishedToken(markers.start, published_start);
+  markers.start_token_ids = ResolveMarkerTokenIds(markers.start, published_start, encode);
+  markers.end_token_ids = ResolveMarkerTokenIds(markers.end, {tag_info.eor_id, tag_info.eor_str}, encode);
+
+  return markers;
+}
+
 OnnxChatGenerator::~OnnxChatGenerator() = default;
 
 // ---------------------------------------------------------------------------
@@ -24,17 +83,24 @@ OnnxChatGenerator::~OnnxChatGenerator() = default;
 OnnxChatGenerator::OnnxChatGenerator(std::unique_ptr<OgaGeneratorParams> gen_params,
                                      std::unique_ptr<OgaGenerator> generator,
                                      std::unique_ptr<OgaTokenizerStream> stream,
-                                     std::unique_ptr<OgaTokenizerStream> stream_with_special,
                                      GenAIModelInstance& model,
                                      int prompt_token_count,
+                                     int max_length,
+                                     int max_output_tokens,
+                                     ReasoningMarkers reasoning_markers,
+                                     bool prompt_opens_reasoning,
                                      std::unique_ptr<OgaNamedTensors> named_tensors)
     : gen_params_(std::move(gen_params)),
       generator_(std::move(generator)),
       stream_(std::move(stream)),
-      stream_with_special_(std::move(stream_with_special)),
       named_tensors_(std::move(named_tensors)),
       model_(model),
-      prompt_token_count_(prompt_token_count) {}
+      prompt_token_count_(prompt_token_count),
+      turn_start_token_count_(prompt_token_count),
+      max_length_(max_length),
+      max_output_tokens_(max_output_tokens),
+      reasoning_markers_(std::move(reasoning_markers)),
+      prompt_opens_reasoning_(prompt_opens_reasoning) {}
 
 // ---------------------------------------------------------------------------
 // ChatGenerator interface
@@ -53,11 +119,21 @@ bool OnnxChatGenerator::IsDone() const {
 
 void OnnxChatGenerator::GenerateNextToken() {
   if (cancelled_) {
+    current_token_.reset();
     return;
   }
 
+  current_token_.reset();
+
   try {
     generator_->GenerateNextToken();
+
+    // GetNextTokens returns the batch of next tokens; chat generation always uses batch size 1.
+    const auto next_tokens = generator_->GetNextTokens();
+    if (!next_tokens.empty()) {
+      current_token_ = next_tokens[0];
+      last_generated_token_ = current_token_;
+    }
   } catch (const std::runtime_error& e) {
     // If cancelled while generating, the OGA engine throws when the session is terminated.
     // This is expected — not an error.
@@ -70,45 +146,41 @@ void OnnxChatGenerator::GenerateNextToken() {
 }
 
 std::string OnnxChatGenerator::Decode() {
-  if (cancelled_) {
+  if (cancelled_ || !current_token_.has_value()) {
     return "";
   }
 
-  // Get the most recently generated token ID.
-  // GetNextTokens returns the batch of next tokens; we use index 0 (batch size = 1).
-  auto next_tokens = generator_->GetNextTokens();
+  const auto token_id = *current_token_;
+  current_token_.reset();
 
-  if (next_tokens.empty()) {
-    return "";
+  // Fast path: if this token matches a known tag ID, return the pre-decoded string.
+  // Decode is always single-stream for normal tokens.
+  const auto& tag_info = model_.GetTagInfo();
+
+  if (tag_info.bot_id.has_value() && token_id == *tag_info.bot_id) {
+    stream_->Decode(token_id);
+    return tag_info.bot_str;
+  }
+  if (tag_info.eot_id.has_value() && token_id == *tag_info.eot_id) {
+    stream_->Decode(token_id);
+    return tag_info.eot_str;
+  }
+  if (tag_info.bor_id.has_value() && token_id == *tag_info.bor_id) {
+    stream_->Decode(token_id);
+    return tag_info.bor_str;
+  }
+  if (tag_info.eor_id.has_value() && token_id == *tag_info.eor_id) {
+    stream_->Decode(token_id);
+    return tag_info.eor_str;
   }
 
-  int32_t token_id = next_tokens[0];
-
-  // Decode through the normal tokenizer stream
+  // Single decode for all non-tag tokens.
   const char* token_text = stream_->Decode(token_id);
+  return token_text ? std::string(token_text) : "";
+}
 
-  // Also decode through the special-token stream to detect tool call and think tokens.
-  // If the special stream gives a different result and it's a known special token type
-  // that isn't an EOS token, surface the special representation instead.
-  // Matches C# OnnxChatGenerator.Decode behavior.
-  const char* special_text = stream_with_special_->Decode(token_id);
-
-  std::string token_str = token_text ? std::string(token_text) : "";
-
-  if (special_text != nullptr && token_text != nullptr && std::string(special_text) != token_str) {
-    std::string special_str(special_text);
-    bool is_tool_call_token = special_str.find("tool_call") != std::string::npos;
-    bool is_think_token = special_str.find("think") != std::string::npos;
-
-    const auto& eos_ids = model_.GetEosTokenIds();
-    bool is_eos = std::find(eos_ids.begin(), eos_ids.end(), token_id) != eos_ids.end();
-
-    if (!is_eos && (is_tool_call_token || is_think_token)) {
-      return special_str;
-    }
-  }
-
-  return token_str;
+std::optional<int32_t> OnnxChatGenerator::CurrentTokenId() const {
+  return current_token_;
 }
 
 int OnnxChatGenerator::TokenCount() const {
@@ -117,6 +189,28 @@ int OnnxChatGenerator::TokenCount() const {
 
 int OnnxChatGenerator::PromptTokenCount() const {
   return prompt_token_count_;
+}
+
+std::optional<ChatTurnUsage> OnnxChatGenerator::GetTurnUsage() const {
+  const int token_count = TokenCount();
+  const int generated_tokens = token_count - turn_start_token_count_;
+  bool eos_matched = false;
+  if (!cancelled_ && last_generated_token_.has_value()) {
+    const auto& eos_token_ids = model_.GetPreprocessor().GetEosTokenIds();
+    eos_matched = std::ranges::find(eos_token_ids, *last_generated_token_) != eos_token_ids.end();
+  }
+
+  const auto termination = onnx_chat_generator_internal::ClassifyTurnTermination(
+      cancelled_, eos_matched, generated_tokens, max_output_tokens_, token_count, max_length_, IsDone());
+
+  return ChatTurnUsage{
+      prompt_token_count_,
+      generated_tokens,
+      termination.finish_reason,
+      termination.cause,
+      0,
+      eos_matched ? last_generated_token_ : std::nullopt,
+  };
 }
 
 void OnnxChatGenerator::Cancel() {
@@ -135,43 +229,94 @@ void OnnxChatGenerator::Cancel() {
 // Continuous decoding: append new messages / rewind
 // ---------------------------------------------------------------------------
 
-int OnnxChatGenerator::AppendMessages(const std::vector<MessageItem>& new_messages,
+int OnnxChatGenerator::AppendMessages(const std::vector<TranscriptMessage>& new_messages,
+                                      const std::vector<TranscriptMessage>& full_messages,
                                       GenAIModelInstance& model,
-                                      const std::string& tools_json) {
-  if (new_messages.empty()) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "new_messages must not be empty");
+                                      const ToolCallContext& tool_ctx,
+                                      const SearchOptions& options) {
+  return AppendMessages(new_messages,
+                        chat_internal::PrepareChatMessages(full_messages, model.HasPositionalToolResults()),
+                        model, tool_ctx, options);
+}
+
+int OnnxChatGenerator::AppendMessages(const std::vector<TranscriptMessage>& new_messages,
+                                      const chat_internal::PreparedChatMessages& full_messages,
+                                      GenAIModelInstance& model,
+                                      const ToolCallContext& tool_ctx,
+                                      const SearchOptions& options) {
+  auto prepared = PrepareTextChatPrompt(full_messages, model, tool_ctx);
+  return AppendPreparedPrompt(new_messages, prepared, model, tool_ctx, options);
+}
+
+int OnnxChatGenerator::AppendPreparedPrompt(const std::vector<TranscriptMessage>& new_messages,
+                                            const PreparedChatPrompt& prepared,
+                                            GenAIModelInstance& model,
+                                            const ToolCallContext&,
+                                            const SearchOptions& options) {
+  if (new_messages.empty() || prepared.token_ids.empty()) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "new_messages and full_messages must not be empty");
   }
 
-  // Build prompt from only the new messages. ApplyChatTemplate with add_generation_prompt=true
-  // produces the correct continuation tokens (e.g. <|im_end|>\n<|im_start|>user\n...<|im_end|>\n<|im_start|>assistant\n)
-  std::string prompt = BuildChatPrompt(new_messages, model.GetOgaTokenizer(), tools_json);
-  auto sequences = EncodePrompt(prompt, model.GetOgaTokenizer());
-  int new_token_count = static_cast<int>(sequences->SequenceCount(0));
+  // Render and tokenize the authoritative full transcript once. Generated text is not guaranteed to round-trip
+  // through decode/encode to the same token IDs, so resident state is reusable only when it is an exact prefix.
+  const std::span<const int32_t> full_prompt(prepared.token_ids);
+  const std::span<const int32_t> resident(generator_->GetSequenceData(0), generator_->GetSequenceCount(0));
+  const auto suffix_start = chat_internal::FindUnmatchedPromptSuffix(resident, full_prompt);
+  if (!suffix_start.has_value()) {
+    throw RetainedPromptMismatchError();
+  }
+
+  const auto suffix = full_prompt.subspan(*suffix_start);
+  if (suffix.empty()) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
+             "chat template produced no new tokens for a non-empty Generator continuation");
+  }
+
+  const int max_output_tokens = ResolveMaxOutputTokens(options);
+  ValidateGeneratorRequestBudget(prepared.prompt_token_count, max_output_tokens,
+                                 GetModelMaxContextLength(model.GetGenAIConfig()));
+
+  auto suffix_sequences = OgaSequences::Create();
+  suffix_sequences->Append(suffix.data(), suffix.size());
 
   try {
-    generator_->AppendTokenSequences(*sequences);
+    generator_->AppendTokenSequences(*suffix_sequences);
   } catch (const std::runtime_error& e) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, std::string("failed to append token sequences: ") + e.what());
   }
 
-  return new_token_count;
+  // Re-probe: the appended segment ends with this turn's assistant generation prefix, so it — not the original
+  // prompt — determines whether generation resumes inside a template-opened reasoning block.
+  prompt_opens_reasoning_ = fl::PromptOpensReasoning(full_prompt, reasoning_markers_, prepared.prompt);
+  prompt_token_count_ = static_cast<int>(prepared.prompt_token_count);
+  turn_start_token_count_ = TokenCount();
+  max_output_tokens_ = max_output_tokens;
+  ResetTurnState();
+
+  return static_cast<int>(suffix.size());
 }
 
 void OnnxChatGenerator::RewindTo(int token_count) {
   try {
     generator_->RewindTo(token_count);
+    ResetTurnState();
   } catch (const std::runtime_error& e) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, std::string("failed to rewind generator: ") + e.what());
   }
 }
 
+void OnnxChatGenerator::ResetTurnState() {
+  current_token_.reset();
+  last_generated_token_.reset();
+}
+
 // ---------------------------------------------------------------------------
-// Vision helpers (mirror upstream C# OnnxChatGenerator)
+// Media helpers
 // ---------------------------------------------------------------------------
 
-std::string OnnxChatGenerator::TransformMessagesForVision(const std::vector<MessageItem>& messages) {
+std::string OnnxChatGenerator::TransformMessagesForMedia(const std::vector<MessageItem>& messages) {
   // Find the index of the last user message so we can rewrite only that one
-  // into the structured `[{"type":"image"},{"type":"text","text":...}]` form.
+  // into structured content, preserving the positions of text and media.
   // Other messages are emitted in plain `{"role","content"}` form so the chat
   // template renders them the same way it does for text-only requests.
   size_t last_user_idx = messages.size();
@@ -189,13 +334,32 @@ std::string OnnxChatGenerator::TransformMessagesForVision(const std::vector<Mess
     entry["role"] = Utils::RoleToString(msg.role);
 
     if (i == last_user_idx) {
-      // Concatenate the message's text parts (REASONING parts and non-text parts skipped by the helper); image
-      // bytes are processed separately by OgaMultiModalProcessor::ProcessImages.
-      entry["content"] = nlohmann::json::array({
-          nlohmann::json{{"type", "image"}},
-          nlohmann::json{{"type", "text"}, {"text", RenderMessageForPrompt(msg)}},
-      });
+      auto content = nlohmann::json::array();
+      for (const auto& part : msg.content) {
+        if (!part.view) {
+          continue;
+        }
+        if (part.view->type == FOUNDRY_LOCAL_ITEM_IMAGE) {
+          content.push_back(nlohmann::json{{"type", "image"}});
+        } else if (part.view->type == FOUNDRY_LOCAL_ITEM_AUDIO) {
+          content.push_back(nlohmann::json{{"type", "audio"}});
+        } else if (part.view->type == FOUNDRY_LOCAL_ITEM_TEXT) {
+          const auto& text = static_cast<const TextItem&>(*part.view);
+          if (text.text_type != FOUNDRY_LOCAL_TEXT_ITEM_TYPE_REASONING) {
+            content.push_back(nlohmann::json{{"type", "text"}, {"text", text.text}});
+          }
+        }
+      }
+
+      entry["content"] = std::move(content);
     } else {
+      for (const auto& part : msg.content) {
+        if (part.view &&
+            (part.view->type == FOUNDRY_LOCAL_ITEM_IMAGE || part.view->type == FOUNDRY_LOCAL_ITEM_AUDIO)) {
+          FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
+                   "media input must belong to the final user message");
+        }
+      }
       // Non-final message: render visible text parts only via the canonical helper.
       entry["content"] = RenderMessageForPrompt(msg);
     }
@@ -210,204 +374,75 @@ std::string OnnxChatGenerator::TransformMessagesForVision(const std::vector<Mess
 // Factory
 // ---------------------------------------------------------------------------
 
-std::unique_ptr<OnnxChatGenerator> OnnxChatGenerator::Create(const std::vector<MessageItem>& messages,
+std::unique_ptr<OnnxChatGenerator> OnnxChatGenerator::Create(const std::vector<TranscriptMessage>& messages,
                                                              const SearchOptions& options,
                                                              GenAIModelInstance& model,
                                                              const ToolCallContext& tool_ctx,
                                                              bool use_full_context) {
-  return CreateImpl(messages, options, model, tool_ctx, use_full_context, /*images=*/{});
+  return Create(chat_internal::PrepareChatMessages(messages, model.HasPositionalToolResults()),
+                options, model, tool_ctx, use_full_context);
 }
 
-std::unique_ptr<OnnxChatGenerator> OnnxChatGenerator::CreateWithImages(
+std::unique_ptr<OnnxChatGenerator> OnnxChatGenerator::Create(
+    const chat_internal::PreparedChatMessages& messages,
+    const SearchOptions& options,
+    GenAIModelInstance& model,
+    const ToolCallContext& tool_ctx,
+    bool use_full_context) {
+  return CreatePrepared(PrepareTextChatPrompt(messages, model, tool_ctx), options, model, tool_ctx,
+                        use_full_context);
+}
+
+std::unique_ptr<OnnxChatGenerator> OnnxChatGenerator::CreateWithMedia(
     const std::vector<MessageItem>& messages,
     const SearchOptions& options,
     GenAIModelInstance& model,
     const std::vector<const ImageItem*>& images,
+    const std::vector<const AudioItem*>& audios,
     const ToolCallContext& tool_ctx,
     bool use_full_context) {
-  if (images.empty()) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
-             "CreateWithImages requires at least one image; use Create for text-only requests");
-  }
-
-  return CreateImpl(messages, options, model, tool_ctx, use_full_context, images);
+  return CreatePrepared(PrepareMediaChatPrompt(messages, model, images, audios, tool_ctx), options, model, tool_ctx,
+                        use_full_context);
 }
 
-std::unique_ptr<OnnxChatGenerator> OnnxChatGenerator::CreateImpl(const std::vector<MessageItem>& messages,
-                                                                 const SearchOptions& options,
-                                                                 GenAIModelInstance& model,
-                                                                 const ToolCallContext& tool_ctx,
-                                                                 bool use_full_context,
-                                                                 const std::vector<const ImageItem*>& images) {
-  if (messages.empty()) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "messages must not be empty");
-  }
-
-  const bool vision_branch = !images.empty();
-
-  if (vision_branch) {
-    if (!model.IsMultiModal()) {
-      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
-               "image input requires a multimodal model");
-    }
-
-    if (model.GetProcessor() == nullptr) {
-      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
-               "model has no multimodal processor available for image input");
-    }
-
-    // Match upstream's single-image limit. Easy to relax once the wider
-    // pipeline (and ORT GenAI templates) reliably handle multi-image inputs.
-    if (images.size() > 1) {
-      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
-               "only one image per request is supported");
-    }
-  }
-
-  // 1. Build the chat prompt using the model's template.
-  //    Vision: rewrite the last user message to insert the model's image
-  //    sentinel before the user text.
-  std::string prompt;
-  if (vision_branch) {
-    std::string messages_json = TransformMessagesForVision(messages);
-    const char* tools_ptr = tool_ctx.tools_json.empty() ? nullptr : tool_ctx.tools_json.c_str();
-    OgaString rendered = model.GetOgaTokenizer().ApplyChatTemplate(/*template_str=*/nullptr,
-                                                                   messages_json.c_str(),
-                                                                   tools_ptr,
-                                                                   /*add_generation_prompt=*/true);
-    prompt = std::string(static_cast<const char*>(rendered));
-  } else {
-    prompt = BuildChatPrompt(messages, model.GetOgaTokenizer(), tool_ctx.tools_json);
-  }
-
-  // 2. Token budgeting.
-  //    Text path: encode the prompt up front so we know its token count.
-  //    Vision path: defer; OgaGenerator::SetInputs will derive input_ids from
-  //    the named tensors, and we read TokenCount() back after the call.
-  std::unique_ptr<OgaSequences> sequences;
-  int input_token_count = 0;
-
-  if (!vision_branch) {
-    sequences = EncodePrompt(prompt, model.GetOgaTokenizer());
-    input_token_count = static_cast<int>(sequences->SequenceCount(0));
-  } else {
-    // Approximate budget for ApplySearchOptions: encode the prompt once with
-    // the text tokenizer to get a token count. The actual prompt fed to the
-    // generator comes from ProcessImages and may be slightly longer due to
-    // image-token expansion, but this is the best estimate we have for
-    // max_length budgeting and matches upstream's pattern of reading
-    // TokenCount() after SetInputs for the authoritative count.
-    auto approx = EncodePrompt(prompt, model.GetOgaTokenizer());
-    input_token_count = static_cast<int>(approx->SequenceCount(0));
-  }
-
-  // 3. Create GeneratorParams from the model
+std::unique_ptr<OnnxChatGenerator> OnnxChatGenerator::CreatePrepared(
+    PreparedChatPrompt prepared,
+    const SearchOptions& options,
+    GenAIModelInstance& model,
+    const ToolCallContext& tool_ctx,
+    bool use_full_context) {
+  const int input_token_count = static_cast<int>(prepared.prompt_token_count);
   auto gen_params = OgaGeneratorParams::Create(model.GetOgaModel());
+  const int default_max_output_tokens = GetDefaultMaxOutputTokens(prepared.HasMedia());
+  const int max_length =
+      ApplySearchOptions(options, input_token_count, model.GetGenAIConfig(), *gen_params, model.EP(),
+                         use_full_context, default_max_output_tokens);
+  const int max_output_tokens = ResolveMaxOutputTokens(options, default_max_output_tokens);
 
-  // 4. Apply search options (temperature, top_p, max_length, etc.) and validate token budget.
-  //    Default output budget mirrors C# OnnxChatGenerator: 3072 for vision requests
-  //    (image tokens push the prompt much higher), 2048 for text.
-  int default_max_output = vision_branch ? 3072 : 2048;
-  ApplySearchOptions(options, input_token_count, model.GetGenAIConfig(), *gen_params, use_full_context,
-                     default_max_output);
+  auto reasoning_markers = ResolveReasoningMarkers(tool_ctx, model);
+  const bool prompt_opens_reasoning =
+      fl::PromptOpensReasoning(prepared.token_ids, reasoning_markers, prepared.prompt);
+  ApplyGuidanceOptions(tool_ctx, prompt_opens_reasoning, *gen_params);
 
-  // 5. Compute guidance for constrained decoding.
-  // Priority: user-specified guidance (from response_format) > auto-generated LARK grammar.
-  // Matches C# GetGuidance() — always compute, then guard application.
-  std::string guidance_type;
-  std::string guidance_data;
-
-  if (!tool_ctx.guidance_type.empty() && !tool_ctx.guidance_data.empty()) {
-    // User specified guidance via response_format
-    guidance_type = tool_ctx.guidance_type;
-    guidance_data = tool_ctx.guidance_data;
-  } else {
-    // Auto-generate LARK grammar from tool definitions and reasoning state
-    std::string json_schema;
-    if (tool_ctx.HasTools()) {
-      json_schema = BuildToolJsonSchema(tool_ctx);
-    }
-
-    guidance_data = BuildLarkGrammar(tool_ctx, json_schema);
-    if (!guidance_data.empty()) {
-      guidance_type = "lark_grammar";
-    }
-  }
-
-  // Guard: Apply guidance only for tool-call-only mode (tool output requested, no text output). Text-only reasoning
-  // (cot_text_only) cannot use grammar guidance because a completed grammar signals EOS to the ORT GenAI generator —
-  // making IsDone() return true immediately on the next turn, breaking multi-turn continuous decoding. For
-  // tool-call-only mode the generator is typically invalidated after a successful call anyway, so this is acceptable.
-  // Reasoning content for text-only mode is handled via StripReasoningContent post-processing.
-  bool tool_call_only = tool_ctx.tool_output && !tool_ctx.text_output;
-
-  if (!guidance_type.empty() && !guidance_data.empty() && tool_call_only) {
-    try {
-      gen_params->SetGuidance(guidance_type.c_str(), guidance_data.c_str());
-    } catch (const std::runtime_error& e) {
-      // SetGuidance may not be supported by all models; continue without guidance
-      (void)e;
-    }
-  }
-
-  // 6. Create the Generator and feed it the prompt.
-  //    Text path: append the encoded token sequences.
-  //    Vision path: process images via OgaMultiModalProcessor and feed the
-  //    resulting named tensors via SetInputs (which extracts input_ids and
-  //    appends them internally — do NOT also call AppendTokenSequences).
   std::unique_ptr<OgaGenerator> generator;
-  std::unique_ptr<OgaNamedTensors> named_tensors;
   try {
     generator = OgaGenerator::Create(model.GetOgaModel(), *gen_params);
-
-    if (vision_branch) {
-      // Materialise raw image bytes and pointer/size arrays for OgaImages::Load.
-      std::vector<std::vector<std::uint8_t>> image_bytes;
-      image_bytes.reserve(images.size());
-      std::vector<const void*> buffers;
-      buffers.reserve(images.size());
-      std::vector<size_t> sizes;
-      sizes.reserve(images.size());
-
-      for (const auto* img : images) {
-        if (img == nullptr) {
-          FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "image entry must not be null");
-        }
-
-        image_bytes.push_back(img->ReadBytes());
-        buffers.push_back(image_bytes.back().data());
-        sizes.push_back(image_bytes.back().size());
-      }
-
-      auto oga_images = OgaImages::Load(buffers.data(), sizes.data(), buffers.size());
-      named_tensors = model.GetProcessor()->ProcessImages(prompt.c_str(), oga_images.get());
-      generator->SetInputs(*named_tensors);
-
-      // Authoritative prompt token count after image-token expansion.
-      input_token_count = static_cast<int>(generator->GetSequenceCount(0));
+    if (prepared.HasMedia()) {
+      generator->SetInputs(*prepared.media_tensors);
     } else {
+      auto sequences = OgaSequences::Create();
+      sequences->Append(prepared.token_ids.data(), prepared.token_ids.size());
       generator->AppendTokenSequences(*sequences);
     }
   } catch (const std::runtime_error& e) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, std::string("failed to create generator: ") + e.what());
   }
 
-  // 7. Create two tokenizer streams:
-  //    - Normal stream: standard decoding (special tokens filtered)
-  //    - Special stream: includes special tokens (for tool call detection)
-
-  auto stream = OgaTokenizerStream::Create(model.GetOgaTokenizer());
-  auto stream_with_special = OgaTokenizerStream::Create(model.GetOgaTokenizerWithSpecial());
-
-  // `std::make_unique` constructs inside the library helper, which does not have
-  // access to this class's private constructor.
-  return std::unique_ptr<OnnxChatGenerator>(new OnnxChatGenerator(std::move(gen_params),
-                                                                  std::move(generator),
-                                                                  std::move(stream),
-                                                                  std::move(stream_with_special),
-                                                                  model,
-                                                                  input_token_count,
-                                                                  std::move(named_tensors)));
+  auto stream = model.GetPreprocessor().CreateTokenizerStream();
+  return std::unique_ptr<OnnxChatGenerator>(
+      new OnnxChatGenerator(std::move(gen_params), std::move(generator), std::move(stream), model,
+                            input_token_count, max_length, max_output_tokens, std::move(reasoning_markers),
+                            prompt_opens_reasoning, std::move(prepared.media_tensors)));
 }
 
 }  // namespace fl

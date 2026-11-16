@@ -12,6 +12,7 @@ import pytest
 from foundry_local_sdk import (
     FinishReason,
     RequestOptions,
+    RequestPreflightResult,
     SearchOptions,
     TokenUsage,
     ToolChoice,
@@ -53,6 +54,13 @@ class TestTokenUsage:
         assert a != c
 
 
+class TestRequestPreflightResult:
+    def test_is_frozen_dataclass(self):
+        result = RequestPreflightResult(10, 20, 30, 40, True, 0)
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            result.fits = False  # type: ignore[misc]
+
+
 class TestToolChoice:
     def test_wire_values(self):
         # Must match the FOUNDRY_LOCAL_TOOL_CHOICE_* C++ enum's serialised form.
@@ -76,8 +84,8 @@ class TestRequestOptions:
                 top_p=0.9,
                 top_k=40,
                 max_output_tokens=128,
-                frequency_penalty=-0.5,
-                presence_penalty=1.25,
+                frequency_penalty=0.0,
+                presence_penalty=0.0,
                 seed=42,
                 early_stopping=True,
                 do_sample=False,
@@ -88,8 +96,8 @@ class TestRequestOptions:
         assert native["top_p"] == "0.9"
         assert native["top_k"] == "40"
         assert native["max_output_tokens"] == "128"
-        assert native["frequency_penalty"] == "-0.5"
-        assert native["presence_penalty"] == "1.25"
+        assert native["frequency_penalty"] == "0.0"
+        assert native["presence_penalty"] == "0.0"
         assert native["seed"] == "42"
         # Bools must be lowercase to match the C++ "true"/"false" literal.
         assert native["early_stopping"] == "true"

@@ -1,401 +1,165 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 #include "inferencing/generative/toolcalling/grammar.h"
+
 #include "exception.h"
+#include "contracts/tool_definitions.h"
+#include "inferencing/generative/toolcalling/tool_call_plan.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <sstream>
 
 namespace fl {
 
-std::string BuildToolJsonSchema(const ToolCallContext& ctx) {
-  // Create a JSON schema from tools for use with ORT GenAI's SetGuidance.
-  //
-  // Output format:
-  //
-  // 1. Return JSON-formatted output for tool call
-  //
-  // {
-  //   "type" : "array",
-  //   "items" : {
-  //     "anyOf" : [
-  //       { <schemas for each tool> }
-  //     ]
-  //   }
-  // }
-  //
-  // 2. Return JSON-formatted output for non tool call
-  //
-  // {}
-  //
-  // Example grammar schema for a tool:
-  // [
-  //     {
-  //         "description": "How to get the weather for a city",
-  //         "type": "object",
-  //         "properties": {
-  //             "name": {"const": "get_weather"},
-  //             "parameters": {
-  //                 "type": "object",
-  //                 "properties": {
-  //                     "location": {"type": "string"}
-  //                 },
-  //                 "required": ["location"],
-  //                 "additionalProperties": false
-  //             }
-  //         },
-  //         "required": ["name", "parameters"],
-  //         "additionalProperties": false
-  //     }
-  // ]
+namespace {
 
-  if (!ctx.tool_output || ctx.tools_json.empty()) {
-    return "{}";
+std::string BuildHarmonyGrammar(const ToolCallContext& context) {
+  if (context.tool_output && !context.tool_plan) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Harmony tool guidance requires an original-schema plan");
   }
-
-  // Parse the tools JSON to extract function schemas
-  nlohmann::json tools;
-  try {
-    tools = nlohmann::json::parse(ctx.tools_json);
-  } catch (const nlohmann::json::parse_error&) {
-    return "{}";
+  const auto& protocol = *context.harmony;
+  const auto token = [](int32_t id) { return "<[" + std::to_string(id) + "]>"; };
+  auto excluded = context.eos_token_ids;
+  for (const auto id : {protocol.start, protocol.channel, protocol.message, protocol.end,
+                        protocol.handoff, protocol.answer, protocol.format}) excluded.push_back(id);
+  std::sort(excluded.begin(), excluded.end());
+  excluded.erase(std::unique(excluded.begin(), excluded.end()), excluded.end());
+  std::ostringstream grammar;
+  grammar << "start: " << (context.supports_reasoning ? "reasoning* " : "");
+  if (!context.tool_output) {
+    grammar << "commentary* final\n";
+  } else {
+    grammar << (context.text_output ? "commentary* (final | tool)\n" : "tool\n");
   }
-
-  if (!tools.is_array() || tools.empty()) {
-    return "{}";
-  }
-
-  // Build anyOf schemas — one entry per tool
-  nlohmann::json schemas = nlohmann::json::array();
-
-  for (const auto& tool : tools) {
-    // Support both OpenAI-function style and direct-name style for tool definitions.
-    //
-    // OpenAI-function style:
-    // {
-    //     "type": "function",
-    //     "function": {
-    //         "name": "get_weather",
-    //         "description": "How to get the weather for a city",
-    //         "parameters": {
-    //             "type": "object",
-    //             "properties": {
-    //                 "location": {"type": "string"}
-    //             },
-    //             "required": ["location"]
-    //         }
-    //     }
-    // }
-    //
-    // Direct-name style (OpenAI-tool style):
-    // {
-    //     "type": "tool",
-    //     "name": "get_weather",
-    //     "description": "How to get the weather for a city",
-    //     "parameters": {
-    //         "type": "object",
-    //         "properties": {
-    //             "location": {"type": "string"}
-    //         },
-    //         "required": ["location"]
-    //     }
-    // }
-    std::string name;
-    std::string description;
-    nlohmann::json parameters;
-
-    if (tool.contains("function") && tool["function"].is_object()) {
-      const auto& fn = tool["function"];
-      name = fn.value("name", "");
-      description = fn.value("description", "");
-
-      if (fn.contains("parameters") && fn["parameters"].is_object()) {
-        parameters = fn["parameters"];
+  grammar << "reasoning: " << token(protocol.channel) << " \"analysis\" " << token(protocol.message)
+          << " plain_token* " << token(protocol.end) << " " << token(protocol.start) << " \"assistant\"\n";
+  grammar << "commentary: " << token(protocol.channel) << " \"commentary\" " << token(protocol.message)
+          << " plain_token* " << token(protocol.end) << " " << token(protocol.start) << " \"assistant\"\n";
+  grammar << "final: " << token(protocol.channel) << " \"final\" " << token(protocol.message)
+          << " plain_token* " << token(protocol.answer) << "\n";
+  if (context.tool_output) {
+    const auto names = context.tool_plan->AllowedNames();
+    grammar << "tool: ";
+    for (size_t i = 0; i < names.size(); ++i) grammar << (i ? " | " : "") << "tool_" << i;
+    grammar << "\n";
+    for (size_t i = 0; i < names.size(); ++i) {
+      const auto custom = context.UsesNativeRawBody(names[i]);
+      grammar << "tool_" << i << ": header_" << i << (custom ? " " : " metadata ")
+              << token(protocol.message) << " ";
+      const auto format = context.custom_lark_grammars.find(names[i]);
+      if (custom && format != context.custom_lark_grammars.end()) {
+        if (names[i] != "apply_patch" || format->second != tools::kStockGhcpApplyPatchLarkGrammar) {
+          FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Unsupported native custom-tool input grammar");
+        }
+        grammar << "native_patch";
+      } else {
+        grammar << "arguments";
       }
-    } else {
-      name = tool.value("name", "");
-      description = tool.value("description", "");
-
-      if (tool.contains("parameters") && tool["parameters"].is_object()) {
-        parameters = tool["parameters"];
-      }
+      grammar << " " << token(protocol.handoff) << "\n";
+      const auto recipient = EscapeLarkLiteral("functions." + names[i]);
+      grammar << "header_" << i << ": \" to=\" " << recipient << " " << token(protocol.channel)
+              << " \"commentary\" | " << token(protocol.channel) << " \"commentary to=\" " << recipient << "\n";
     }
-
-    if (name.empty()) {
-      continue;
+    grammar << "metadata: (\" json\" | " << token(protocol.format) << " \"json\" | \" \" "
+            << token(protocol.format) << " \"json\")?\n";
+    if (std::any_of(names.begin(), names.end(), [&](const auto& name) {
+          return context.UsesNativeRawBody(name);
+        })) {
+      auto patch = std::string(tools::kStockGhcpApplyPatchLarkGrammar);
+      patch.replace(0, std::string_view("start").size(), "native_patch");
+      grammar << patch << "\n";
     }
-
-    // Build the grammar schema for this tool
-    // Create `properties` object for tool
-    nlohmann::json properties;
-    properties["name"] = {{"const", name}};
-
-    std::vector<std::string> required_fields = {"name"};
-
-    // Only add `parameters` to `properties` object if it exists in the original tool
-    // and if type has been set (since type is required if providing parameters)
-    bool has_params = parameters.is_object() &&
-                      parameters.contains("type") &&
-                      !parameters["type"].get<std::string>().empty();
-
-    if (has_params) {
-      nlohmann::json param_schema;
-      param_schema["type"] = parameters.value("type", "object");
-
-      if (parameters.contains("properties")) {
-        param_schema["properties"] = parameters["properties"];
-      }
-
-      if (parameters.contains("required")) {
-        param_schema["required"] = parameters["required"];
-      }
-
-      param_schema["additionalProperties"] = false;
-      properties["parameters"] = param_schema;
-      required_fields.push_back("parameters");
-    }
-
-    // Create `schema` for tool
-    nlohmann::json schema = {
-        {"description", description},
-        {"type", "object"},
-        {"properties", properties},
-        {"required", required_fields},
-        {"additionalProperties", false},
-    };
-
-    schemas.push_back(std::move(schema));
   }
-
-  if (schemas.empty()) {
-    return "{}";
-  }
-
-  // Construct grammar for guidance
-  nlohmann::json grammar = {
-      {"x-guidance", {{"whitespace_flexible", false}, {"key_separator", ": "}, {"item_separator", ", "}}},
-      {"type", "array"},
-      {"items", {{"anyOf", schemas}}},
-      {"minItems", ctx.tool_output ? 1 : 0},
-  };
-
-  return grammar.dump();
+  grammar << "plain_token: <[^";
+  for (size_t i = 0; i < excluded.size(); ++i) grammar << (i ? "," : "") << excluded[i];
+  grammar << "]>\n";
+  if (context.tool_output) grammar << context.tool_plan->ObjectGrammar("arguments");
+  return grammar.str();
 }
 
-std::string BuildLarkGrammar(const ToolCallContext& ctx,
-                             const std::string& json_schema) {
-  // Legend:
-  //
-  // 1. cot = chain-of-thought output with newline at the end
-  // 2. THINK_TEXT = chain-of-thought text output
-  // 3. output = output row (text and/or tool call)
-  // 4. TEXT = text output
-  // 5. toolcall = tool call output (with known ids)
-  // 6. functioncall = JSON schemas for each registered tool
-  //
-  // Cases:
-  //
-  // | Case | Description                                                                                        |
-  // |------|----------------------------------------------------------------------------------------------------|
-  // |  1   | Return text only                                                                                   |
-  // |  2   | Return tool call only (known tool call token ids)                                                  |
-  // |  3   | Return tool call only (unknown tool call token ids)                                                |
-  // |  4   | Return text or tool call (known tool call token ids)                                               |
-  // |  5   | Return text or tool call (unknown tool call token ids)                                             |
-  // |  6   | Return chain-of-thought + text only (known think token ids)                                        |
-  // |  7   | Return chain-of-thought + text only (unknown think token ids)                                      |
-  // |  8   | Return chain-of-thought + tool call only (known think token ids, known tool call token ids)        |
-  // |  9   | Return chain-of-thought + tool call only (unknown think token ids, known tool call token ids)      |
-  // |  10  | Return chain-of-thought + tool call only (known think token ids, unknown tool call token ids)      |
-  // |  11  | Return chain-of-thought + tool call only (unknown think token ids, unknown tool call token ids)    |
-  // |  12  | Return chain-of-thought + text or tool call (known think token ids, known tool call token ids)     |
-  // |  13  | Return chain-of-thought + text or tool call (unknown think token ids, known tool call token ids)   |
-  // |  14  | Return chain-of-thought + text or tool call (known think token ids, unknown tool call token ids)   |
-  // |  15  | Return chain-of-thought + text or tool call (unknown think token ids, unknown tool call token ids) |
-  //
-  // Grammar patterns for each case:
-  //
-  // 1. Return text only
-  //
-  // start: TEXT
-  // TEXT: /[^{<](.|\\n)*/
-  //
-  // 2. Return tool call only (known tool call token ids)
-  //
-  // start: toolcall
-  // toolcall: <starting tool call token id> functioncall <ending tool call token id>
-  // functioncall: %json { <schemas for each tool> }
-  //
-  // 3. Return tool call only (unknown tool call token ids)
-  //
-  // start: functioncall
-  // functioncall: %json { <schemas for each tool> }
-  //
-  // 4. Return text or tool call (known tool call token ids)
-  //
-  // start: TEXT | toolcall
-  // TEXT: /[^{<](.|\\n)*/
-  // toolcall: <starting tool call token id> functioncall <ending tool call token id>
-  // functioncall: %json { <schemas for each tool> }
-  //
-  // 5. Return text or tool call (unknown tool call token ids)
-  //
-  // start: TEXT | functioncall
-  // TEXT: /[^{<](.|\\n)*/
-  // functioncall: %json { <schemas for each tool> }
-  //
-  // 6. Return chain-of-thought + text only (known think token ids)
-  //
-  // start: cot TEXT
-  // cot: <starting think token id> THINK_TEXT <ending think token id> "\\n"
-  // THINK_TEXT: /[^<]+/
-  // TEXT: /[^{<](.|\\n)*/
-  //
-  // 7. Return chain-of-thought + text only (unknown think token ids)
-  //
-  // start: cot TEXT
-  // cot: "<think>" THINK_TEXT "</think>" "\\n"
-  // THINK_TEXT: /[^<]+/
-  // TEXT: /[^{<](.|\\n)*/
-  //
-  // 8. Return chain-of-thought + tool call only (known think token ids, known tool call token ids)
-  //
-  // start: cot toolcall
-  // cot: <starting think token id> THINK_TEXT <ending think token id> "\\n"
-  // THINK_TEXT: /[^<]+/
-  // toolcall: <starting tool call token id> functioncall <ending tool call token id>
-  // functioncall: %json { <schemas for each tool> }
-  //
-  // 9. Return chain-of-thought + tool call only (unknown think token ids, known tool call token ids)
-  //
-  // start: cot toolcall
-  // cot: "<think>" THINK_TEXT "</think>" "\\n"
-  // THINK_TEXT: /[^<]+/
-  // toolcall: <starting tool call token id> functioncall <ending tool call token id>
-  // functioncall: %json { <schemas for each tool> }
-  //
-  // 10. Return chain-of-thought + tool call only (known think token ids, unknown tool call token ids)
-  //
-  // start: cot functioncall
-  // cot: <starting think token id> THINK_TEXT <ending think token id> "\\n"
-  // THINK_TEXT: /[^<]+/
-  // functioncall: %json { <schemas for each tool> }
-  //
-  // 11. Return chain-of-thought + tool call only (unknown think token ids, unknown tool call token ids)
-  //
-  // start: cot functioncall
-  // cot: "<think>" THINK_TEXT "</think>" "\\n"
-  // THINK_TEXT: /[^<]+/
-  // functioncall: %json { <schemas for each tool> }
-  //
-  // 12. Return chain-of-thought + text or tool call (known think token ids, known tool call token ids)
-  //
-  // start: cot output
-  // cot: <starting think token id> THINK_TEXT <ending think token id> "\\n"
-  // THINK_TEXT: /[^<]+/
-  // output: TEXT | toolcall
-  // TEXT: /[^{<](.|\\n)*/
-  // toolcall: <starting tool call token id> functioncall <ending tool call token id>
-  // functioncall: %json { <schemas for each tool> }
-  //
-  // 13. Return chain-of-thought + text or tool call (unknown think token ids, known tool call token ids)
-  //
-  // start: cot output
-  // cot: "<think>" THINK_TEXT "</think>" "\\n"
-  // THINK_TEXT: /[^<]+/
-  // output: TEXT | toolcall
-  // TEXT: /[^{<](.|\\n)*/
-  // toolcall: <starting tool call token id> functioncall <ending tool call token id>
-  // functioncall: %json { <schemas for each tool> }
-  //
-  // 14. Return chain-of-thought + text or tool call (known think token ids, unknown tool call token ids)
-  //
-  // start: cot output
-  // cot: <starting think token id> THINK_TEXT <ending think token id> "\\n"
-  // THINK_TEXT: /[^<]+/
-  // output: TEXT | functioncall
-  // TEXT: /[^{<](.|\\n)*/
-  // functioncall: %json { <schemas for each tool> }
-  //
-  // 15. Return chain-of-thought + text or tool call (unknown think token ids, unknown tool call token ids)
-  //
-  // start: cot output
-  // cot: "<think>" THINK_TEXT "</think>" "\\n"
-  // THINK_TEXT: /[^<]+/
-  // output: TEXT | functioncall
-  // TEXT: /[^{<](.|\\n)*/
-  // functioncall: %json { <schemas for each tool> }
-  //
-  // Note: The THINK_TEXT rule is currently restrictive. It does not allow the model to produce a < token.
-  // For now, the models will have to find other tokens in the distribution to use when making a comparison
-  // (e.g. is less than). While the rule does not permit empty thinking, that is a rare occurrence.
-  // There is usually some reasoning done even if it is little. Without such a restrictive grammar, models
-  // such as Phi-4 mini reasoning fall out of distribution.
+}  // namespace
+
+std::string EscapeLarkLiteral(const std::string& text) {
+  return nlohmann::json(text).dump();
+}
+
+std::string RenderLarkMarker(const std::string& marker_text, std::optional<int32_t> token_id) {
+  if (token_id && *token_id >= 0) {
+    return "<[" + std::to_string(*token_id) + "]>";
+  }
+
+  return EscapeLarkLiteral(marker_text);
+}
+
+std::string BuildLarkGrammar(const ToolCallContext& ctx, bool prompt_opens_reasoning) {
   if (!ctx.text_output && !ctx.tool_output) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "neither text output nor tool calling output is enabled");
+  }
+  if (ctx.harmony) return BuildHarmonyGrammar(ctx);
+  if (!ctx.tool_output) {
+    return {};
+  }
+  if (!ctx.tool_plan || !ctx.HasToolCallTokens()) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "structured tool guidance requires a plan and tool boundary markers");
+  }
+
+  const auto valid_id = [](std::optional<int32_t> id) { return id && *id >= 0; };
+  if (ctx.supports_reasoning &&
+      (!valid_id(ctx.reasoning_start_token_id) || !valid_id(ctx.reasoning_end_token_id) ||
+       ctx.reasoning_start_token_id == ctx.reasoning_end_token_id)) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-             "neither text output nor tool calling output are enabled — "
-             "enable one via tool_choice");
+             "reasoning tool calls require distinct model-published reasoning boundary tokens");
+  }
+  if (ctx.text_output &&
+      (!valid_id(ctx.tool_call_start_token_id) || !valid_id(ctx.tool_call_end_token_id) ||
+       ctx.tool_call_start_token_id == ctx.tool_call_end_token_id)) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
+             "automatic tool calls require distinct model-published tool boundary tokens");
   }
 
-  bool known_tool_tokens = ctx.HasToolCallTokens();
-  bool known_think_tokens = ctx.HasReasoningTokens();
-  bool reasoning_enabled = ctx.supports_reasoning;
+  auto excluded = ctx.eos_token_ids;
+  for (const auto id : {ctx.tool_call_start_token_id, ctx.tool_call_end_token_id,
+                        ctx.reasoning_start_token_id, ctx.reasoning_end_token_id}) {
+    if (valid_id(id)) {
+      excluded.push_back(*id);
+    }
+  }
+  std::sort(excluded.begin(), excluded.end());
+  excluded.erase(std::unique(excluded.begin(), excluded.end()), excluded.end());
 
-  // For unknown think tokens, use literal Lark grammar string tokens
-  std::string reasoning_start = known_think_tokens ? ctx.reasoning_start : "\"<think>\"";
-  std::string reasoning_end = known_think_tokens ? ctx.reasoning_end : "\"</think>\"";
-
-  // Set rows for grammar
   std::ostringstream grammar;
-
-  // start rule — determines top-level alternatives
-  std::string output_row;
-
-  if (ctx.text_output && !ctx.tool_output) {
-    // Set grammar option of only generating text output
-    grammar << (reasoning_enabled ? "start: cot TEXT" : "start: TEXT") << "\n";
-  } else if (!ctx.text_output && ctx.tool_output) {
-    // Set grammar option of only generating tool output
-    const auto* tool_start = known_tool_tokens ? "toolcall" : "functioncall";
-    grammar << (reasoning_enabled ? "start: cot " : "start: ") << tool_start << "\n";
-  } else {
-    // Set grammar option of generating text output or tool output
-    if (reasoning_enabled) {
-      grammar << "start: cot output\n";
-      output_row = std::string("output: TEXT | ") + (known_tool_tokens ? "toolcall" : "functioncall");
-    } else {
-      grammar << "start: TEXT | " << (known_tool_tokens ? "toolcall" : "functioncall") << "\n";
-    }
-  }
-
-  // Add grammar for chain-of-thought output
-  if (reasoning_enabled) {
-    grammar << "cot: " << reasoning_start << " THINK_TEXT " << reasoning_end << " \"\\n\"\n";
-    grammar << "THINK_TEXT: /[^<]+/\n";
-  }
-
-  // Output alternation rule (only when both text+tool with reasoning)
-  if (!output_row.empty()) {
-    grammar << output_row << "\n";
-  }
-
-  // Add grammar for text output
+  grammar << "start: " << (ctx.supports_reasoning ? "cot " : "") << "output\n";
   if (ctx.text_output) {
-    grammar << "TEXT: /[^{<](.|\\n)*/\n";
+    grammar << "output: text toolcall | text | toolcall\ntext: "
+            << EscapeLarkLiteral(std::string(ToolCallContext::kAssistantTextPrefix)) << " plain_token+\n";
+  } else {
+    grammar << "output: toolcall\n";
   }
-
-  // Add grammar for tool output
-  if (ctx.tool_output) {
-    if (known_tool_tokens) {
-      grammar << "toolcall: " << ctx.tool_call_start
-              << " functioncall " << ctx.tool_call_end << "\n";
+  if (ctx.supports_reasoning) {
+    grammar << "cot: ";
+    if (!prompt_opens_reasoning) {
+      grammar << RenderLarkMarker(ctx.reasoning_start, ctx.reasoning_start_token_id) << " ";
     }
-
-    grammar << "functioncall: %json " << json_schema << "\n";
+    grammar << "plain_token* " << RenderLarkMarker(ctx.reasoning_end, ctx.reasoning_end_token_id) << " \"\\n\"\n";
   }
-
-  // Create combined grammar
+  if (ctx.text_output || ctx.supports_reasoning) {
+    // Added tokens need not be special. Exclude control identities, not their ordinary byte spellings.
+    grammar << "plain_token: <[^";
+    for (size_t i = 0; i < excluded.size(); ++i) {
+      grammar << (i == 0 ? "" : ",") << excluded[i];
+    }
+    grammar << "]>\n";
+  }
+  grammar << "toolcall: "
+          << (ctx.fenced_tool_call_output ? EscapeLarkLiteral(ctx.GeneratedToolCallStart())
+                                          : RenderLarkMarker(ctx.tool_call_start, ctx.tool_call_start_token_id))
+          << " functioncall "
+          << (ctx.fenced_tool_call_output ? EscapeLarkLiteral(ctx.GeneratedToolCallEnd())
+                                          : RenderLarkMarker(ctx.tool_call_end, ctx.tool_call_end_token_id))
+          << "\n";
+  grammar << ctx.tool_plan->Grammar("functioncall");
   return grammar.str();
 }
 

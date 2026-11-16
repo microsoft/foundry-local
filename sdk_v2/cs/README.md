@@ -2,17 +2,22 @@
 
 The Foundry Local C# SDK provides a .NET interface for running AI models locally via the Foundry Local Core. Discover, download, load, and run inference entirely on your own machine — no cloud required.
 
+For the v2 inference concepts and typed, stateful session examples, see
+[Inference with the Foundry Local SDK](../INFERENCING.md).
+
 ## Features
 
 - **Model catalog** — browse and search all available models; filter by cached or loaded state
+- **Bring your own model (BYOM)** — register existing local model assets without copying or taking ownership of them
 - **Lifecycle management** — download, load, unload, and remove models programmatically
 - **Chat completions** — synchronous and `IAsyncEnumerable` streaming via OpenAI-compatible types
 - **Audio transcription** — transcribe audio files with streaming support
+- **Ranking and typed decisions** — strongly typed sessions for `text-ranking` and `typed-decision` models
 - **Download progress** — wire up an `Action<float>` callback for real-time download percentage
 - **Model variants** — select specific hardware/quantization variants per model alias
 - **Optional web service** — start an OpenAI-compatible REST endpoint (`/v1/chat_completions`, `/v1/models`)
 - **WinML acceleration** — built-in Windows hardware acceleration with automatic EP download
-- **Full async/await** — every operation supports `CancellationToken` and async patterns
+- **Async APIs** — idiomatic async/await support across the SDK
 - **IDisposable** — deterministic cleanup of native resources
 
 ## Installation
@@ -166,6 +171,51 @@ var cached = await catalog.GetCachedModelsAsync();
 var loaded = await catalog.GetLoadedModelsAsync();
 ```
 
+### Azure ML registry catalog
+
+Use `GetCatalogAsync(CatalogType.AzureRegistry, options)` with a registry `name` and optional
+`credential` (`azure_cli` or `workload_identity`). Registry HTTP access and authentication are
+handled by the native runtime; sign in with `az login` when using `azure_cli`.
+Catalog options require native C API v4. Existing public/local calls still work with v2/v3 runtimes.
+Wrappers are reused when the native runtime returns the same catalog handle.
+
+The [minimal registry example](examples/AzureRegistryCatalog/Program.cs) downloads and loads
+`qwen2.5-0.5b` from `azureml-dev`, sends one chat prompt, and unloads the model.
+Review the model license before running; change the registry/model names to match your catalog.
+
+```powershell
+dotnet run --project examples\AzureRegistryCatalog
+```
+
+### Bring your own model
+
+Select the local catalog to register an existing model directory. The directory must contain a valid
+`genai_config.json`; registration records the path but does not copy or take ownership of the assets.
+
+```csharp
+var localCatalog = await FoundryLocalManager.Instance.GetCatalogAsync(CatalogType.Local);
+
+var metadata = new ModelInfoBuilder()
+    .SetStringProperty(ModelInfoPropertyKeys.Task, "chat-completion")
+    .SetStringProperty(ModelInfoPropertyKeys.DisplayName, "My local model")
+    .SetStringProperty(ModelInfoPropertyKeys.DeviceType, "CPU")
+    .SetStringProperty(ModelInfoPropertyKeys.ExecutionProvider, "CPUExecutionProvider")
+    .SetIntProperty(ModelInfoPropertyKeys.ContextLength, 4096);
+
+var model = await localCatalog.RegisterModelAsync(
+    @"C:\models\my-model",
+    "my-model-generic-cpu:1",
+    metadata);
+
+// Removes only the catalog registration; model files are preserved.
+await localCatalog.UnregisterModelAsync(model.Id);
+```
+
+Calling `GetCatalogAsync()` without a `CatalogType` remains equivalent to requesting `CatalogType.Public`.
+
+Models registered with task `coding` use the existing text-only `ChatSession` interface. See
+[coding models](../INFERENCING.md#coding-models) for capability and compatibility details.
+
 ### Model Lifecycle
 
 Each model may have multiple variants (different quantizations, hardware targets). The SDK auto-selects the best variant, or you can pick one. All models implement the `IModel` interface.
@@ -196,6 +246,85 @@ await model.UnloadAsync();
 // Remove from local cache entirely
 await model.RemoveFromCacheAsync();
 ```
+
+### Ranking and typed decisions
+
+The typed sessions use the same request and response contracts as `POST /v1/rank` and
+`POST /v1/systemone`. Structured context, state, criteria, and instructions are `JsonElement`
+values so their JSON shape is preserved.
+
+Discover predictive models from the local catalog after registering their already-cached package
+directories (see [Bring your own model](#bring-your-own-model)). Registration records the package
+source path without copying or downloading it:
+
+```csharp
+using System.Text.Json;
+
+var localCatalog = await FoundryLocalManager.Instance.GetCatalogAsync(CatalogType.Local);
+var rankingModel = await localCatalog.GetModelAsync("clm")
+    ?? throw new InvalidOperationException("Register a cached CLM package with alias 'clm'.");
+
+await rankingModel.LoadAsync();
+try
+{
+    // Reuse a session for multiple requests to the same loaded model.
+    using var ranking = new RankingSession(rankingModel);
+    foreach (var weather in new[] { "heavy rain", "sunshine" })
+    {
+        var ranked = await ranking.RankAsync(new RankingRequest
+        {
+            Context = JsonSerializer.SerializeToElement(new { weather }),
+            Question = "Which activity is more suitable?",
+            Answers = ["Have a picnic outdoors", "Visit an indoor museum"],
+        });
+        Console.WriteLine(ranked.Ranked.OrderBy(candidate => candidate.Rank).First().Candidate);
+    }
+}
+finally
+{
+    await rankingModel.UnloadAsync();
+}
+
+var decisionModel = await localCatalog.GetModelAsync("kev")
+    ?? throw new InvalidOperationException("Register a cached KEV package with alias 'kev'.");
+await decisionModel.LoadAsync();
+try
+{
+    using var decisions = new DecisionSession(decisionModel);
+    var result = await decisions.DecideAsync(new DecisionRequest
+    {
+        State = JsonSerializer.SerializeToElement(new { weather = "heavy rain" }),
+        Questions = new Dictionary<string, DecisionQuestion>
+        {
+            ["umbrella"] = DecisionQuestion.Noul(
+                JsonSerializer.SerializeToElement("Should I take an umbrella?")),
+        },
+    });
+    Console.WriteLine(result.Answers["umbrella"].Noul);
+}
+finally
+{
+    await decisionModel.UnloadAsync();
+}
+```
+
+`RankingSession` requires a loaded model with task `text-ranking`; `DecisionSession` requires a
+loaded model with task `typed-decision`. The caller owns the model: call `LoadAsync` before creating
+a session, dispose every session before `UnloadAsync`, and unload in a `finally` block. Requests
+omit `Model` and `Temperature` by default so the bound model and session options apply; set either
+property only for an explicit compatible override.
+
+Use `DecisionQuestion.Noul`, `Choice`, and `Score` (or the constants in `DecisionQuestionKind`) to
+construct supported questions. `noul` is a binary likelihood in `[0, 1]` and has no criteria.
+`choice` criteria are an object whose keys identify the choices. `score` criteria are an ordered,
+non-empty array: the result uses zero-based positions, can be fractional because it is a
+probability-weighted score, and ranges from zero through `criteria.Length - 1`. Optional
+`Confidence` and `Probabilities` are values in `[0, 1]`; `Legend` maps returned identifiers to
+display text. Ranking probabilities are relative to the submitted candidates, and `Rank` gives
+the result order (starting at one), independent of the original zero-based `Index`.
+
+Requests and native results are validated at the SDK boundary. Each call sends exactly one
+`TextItem.OpenAIJson` containing Foundry task JSON and expects exactly one such item in response.
 
 ### Chat Completions
 
@@ -233,8 +362,34 @@ Tune generation parameters per client:
 chatClient.Settings.Temperature = 0.7f;
 chatClient.Settings.MaxTokens = 256;
 chatClient.Settings.TopP = 0.9f;
-chatClient.Settings.FrequencyPenalty = 0.5f;
+chatClient.Settings.FrequencyPenalty = 0.0f; // Nonzero OpenAI penalties are not currently supported.
 ```
+
+#### Exact request preflight
+
+Use `ChatSession.PreflightRequestAsync` to ask the native runtime for the exact token budget of
+a request in the session's current conversation state. The request and session state are captured
+synchronously; the potentially expensive calculation then runs asynchronously. The source request
+and session may be disposed after the method returns. The caller must not dispose
+`FoundryLocalManager` until the returned task completes.
+
+```csharp
+using var session = new ChatSession(model);
+using var request = new Request()
+    .AddItem(MessageItem.User("Explain async/await in C#."));
+
+var preflight = await session.PreflightRequestAsync(request);
+
+Console.WriteLine(
+    $"Prompt: {preflight.PromptTokens}, reserve: {preflight.OutputReserveTokens}, " +
+    $"required: {preflight.RequiredTokens}, limit: {preflight.ContextLimitTokens}, " +
+    $"fits: {preflight.Fits}, deficit: {preflight.DeficitTokens}");
+```
+
+The values are returned directly by the native preflight ABI. The C# SDK does not apply defaults,
+recalculate the budget, rewrite the request, or impose a local fit policy.
+`ContextLimitTokens` is the Engine's structural request capacity or the Generator's model context;
+`Fits` does not reserve cache or guarantee immediate admission while other requests are active.
 
 ### Audio Transcription
 
@@ -348,7 +503,33 @@ await FoundryLocalManager.Instance.StopWebServiceAsync();
 | `LogsDir` | `string?` | `{AppDataDir}/logs` | Log output directory |
 | `LogLevel` | `LogLevel` | `Warning` | `Verbose`, `Debug`, `Information`, `Warning`, `Error`, `Fatal` |
 | `Web` | `WebService?` | `null` | Web service configuration (see below) |
+| `UseSharedHost` | `bool` | `false` | Route existing model/session APIs through the packaged native shared host |
 | `AdditionalSettings` | `IDictionary<string, string>?` | `null` | Extra key-value settings passed to Core |
+
+With `UseSharedHost = true`, execution, cache removal, EP download/registration or web-service Start lazily starts
+or joins a compatible host; metadata, discovery and model downloads do not start it. Clients must match the Foundry
+native build, IPC protocol, platform and effective catalog, data/cache, provider, web, logs directory/level, telemetry
+and additional settings other than `UserAgent`. Dependency hashes and packaging paths do not split hosts; the first
+starter's verified runtime serves all clients. Hosted mode does not fall back to in-process execution and cannot be
+combined with an external web-service URL.
+
+Manager shutdown/disposal releases only this client. After the final owner, the host drains admitted work, allows
+a five-second reconnect grace and exits normally. Retain the manager while using HTTP: a connection pool is not an
+owner. Explicit model unload is shared and rejects in-use models. Web-service Stop rejects other owners or HTTP work.
+
+`Urls` observes listeners without starting the service, returns `null` when none are running, and throws
+`ObjectDisposedException` after disposal. See the [shared-host requirements](../cpp/README.md#quick-start) for inherited
+environment/cwd and Linux prerequisites.
+
+**Logging**
+
+The `ILogger` passed to `FoundryLocalManager.CreateAsync` controls managed SDK diagnostics,
+including native library resolution. Successful library loads are logged at `Debug`; failed
+preload attempts are logged at `Warning`. Use `NullLogger.Instance` to discard managed SDK
+logs. The SDK does not write these diagnostics directly to the console or `Trace`.
+
+`Configuration.LogLevel` and `LogsDir` separately control the native Core log level and log
+directory; they do not configure the supplied `ILogger`.
 
 **`Configuration.WebService`**
 

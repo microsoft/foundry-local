@@ -251,16 +251,16 @@ bool TensorDataTypeFromString(const std::string& s, flTensorDataType& out) {
   return false;
 }
 
+struct BytesView {
+  uint8_t* data;
+  size_t size;
+};
+
 // Reads `key` as a Uint8Array / Buffer / ArrayBuffer / ArrayBufferView and
 // returns a (data, size) view into the underlying memory. The view is only
 // valid until the JS object is moved/finalized; raw-bytes call sites pin
 // the source via MakePinnedDeleter so the view stays valid for the Item's
 // full lifetime. Returns {nullptr, 0} when the field is missing or null.
-struct BytesView {
-  const uint8_t* data;
-  size_t size;
-};
-
 // Throws TypeError if `v` is not an accepted byte-buffer shape.
 BytesView ParseBytesValue(Napi::Env env, const Napi::Value& v, const char* item_type_tag,
                           const char* key) {
@@ -590,6 +590,15 @@ std::string ReqString(Napi::Env env, const Napi::Object& obj, const char* key, c
   return v.As<Napi::String>().Utf8Value();
 }
 
+std::string ReqNulFreeString(Napi::Env env, const Napi::Object& obj, const char* key, const char* item_type_tag) {
+  std::string value = ReqString(env, obj, key, item_type_tag);
+  if (value.find('\0') != std::string::npos) {
+    ThrowShape(env, std::string("Item[type=") + item_type_tag + "]." + key +
+                        " must not contain an embedded NUL character");
+  }
+  return value;
+}
+
 foundry_local::Item JsToTextItem(Napi::Env env, const Napi::Object& obj) {
   std::string text = ReqString(env, obj, "text", "text");
   flTextItemType type = FOUNDRY_LOCAL_TEXT_ITEM_TYPE_DEFAULT;
@@ -631,15 +640,15 @@ foundry_local::Item JsToMessageItem(Napi::Env env, const Napi::Object& obj) {
 }
 
 foundry_local::Item JsToToolCallItem(Napi::Env env, const Napi::Object& obj) {
-  std::string call_id = ReqString(env, obj, "callId", "toolCall");
-  std::string name = ReqString(env, obj, "name", "toolCall");
-  std::string arguments = ReqString(env, obj, "arguments", "toolCall");
+  std::string call_id = ReqNulFreeString(env, obj, "callId", "toolCall");
+  std::string name = ReqNulFreeString(env, obj, "name", "toolCall");
+  std::string arguments = ReqNulFreeString(env, obj, "arguments", "toolCall");
   return foundry_local::Item::ToolCall(call_id, name, arguments);
 }
 
 foundry_local::Item JsToToolResultItem(Napi::Env env, const Napi::Object& obj) {
-  std::string call_id = ReqString(env, obj, "callId", "toolResult");
-  std::string result = ReqString(env, obj, "result", "toolResult");
+  std::string call_id = ReqNulFreeString(env, obj, "callId", "toolResult");
+  std::string result = ReqNulFreeString(env, obj, "result", "toolResult");
   return foundry_local::Item::ToolResult(call_id, result);
 }
 
@@ -660,7 +669,7 @@ foundry_local::Item JsToBytesItem(Napi::Env env, const Napi::Object& obj) {
 
   return foundry_local::Item::Bytes(
       FOUNDRY_LOCAL_ITEM_BYTES,
-      const_cast<void*>(static_cast<const void*>(view.data)),
+      view.data,
       view.size,
       MakePinnedDeleter<flBytesData>(env, src));
 }
@@ -718,7 +727,7 @@ foundry_local::Item JsToTensorItem(Napi::Env env, const Napi::Object& obj) {
 
   return foundry_local::Item::Tensor(
       dt,
-      const_cast<void*>(static_cast<const void*>(view.data)),
+      view.data,
       shape.data(), shape.size(),
       MakePinnedDeleter<flTensorData>(env, src));
 }
@@ -753,7 +762,7 @@ foundry_local::Item JsToImageItem(Napi::Env env, const Napi::Object& obj) {
 
   return foundry_local::Item::ImageFromData(
       *format,
-      const_cast<void*>(static_cast<const void*>(view.data)),
+      view.data,
       view.size,
       MakePinnedDeleter<flImageData>(env, src));
 }
@@ -810,7 +819,7 @@ foundry_local::Item JsToAudioItem(Napi::Env env, const Napi::Object& obj) {
 
   return foundry_local::Item::AudioFromData(
       *format,
-      const_cast<void*>(static_cast<const void*>(view.data)),
+      view.data,
       view.size,
       MakePinnedDeleter<flAudioData>(env, src),
       sample_rate, channels);

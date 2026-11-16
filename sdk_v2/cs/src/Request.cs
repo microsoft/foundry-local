@@ -9,7 +9,10 @@ using Microsoft.AI.Foundry.Local.Detail.Native;
 
 public sealed class Request : IDisposable
 {
+    private readonly object _lifetimeSync = new();
     internal IntPtr Ptr { get; private set; }
+    private int _activeLeases;
+    private bool _processing;
     private bool _disposed;
 
     public Request()
@@ -92,6 +95,9 @@ public sealed class Request : IDisposable
         return this;
     }
 
+    /// <summary>
+    /// Cancels this request's in-flight invocation. This has no effect while the request is idle or after completion.
+    /// </summary>
     public void Cancel()
     {
         Api.CheckStatus(Api.Inference.RequestCancel(Ptr));
@@ -99,11 +105,86 @@ public sealed class Request : IDisposable
 
     public void Dispose()
     {
-        if (!_disposed && Ptr != IntPtr.Zero)
+        IntPtr ptr;
+        lock (_lifetimeSync)
         {
-            Api.Inference.RequestRelease(Ptr);
-            Ptr = IntPtr.Zero;
+            if (_disposed)
+            {
+                return;
+            }
+
             _disposed = true;
+            while (_activeLeases != 0)
+            {
+                Monitor.Wait(_lifetimeSync);
+            }
+
+            ptr = Ptr;
+            Ptr = IntPtr.Zero;
+        }
+
+        if (ptr != IntPtr.Zero)
+        {
+            Api.Inference.RequestRelease(ptr);
+        }
+    }
+
+    internal Lease AcquireLease()
+        => AcquireLease(processing: false);
+
+    internal Lease AcquireProcessingLease()
+        => AcquireLease(processing: true);
+
+    private Lease AcquireLease(bool processing)
+    {
+        lock (_lifetimeSync)
+        {
+            Detail.Throw.IfDisposed(_disposed || Ptr == IntPtr.Zero, this);
+            if (processing && _processing)
+            {
+                throw new InvalidOperationException("This request is already being processed.");
+            }
+
+            _processing |= processing;
+            _activeLeases++;
+            return new Lease(this, Ptr, processing);
+        }
+    }
+
+    private void ReleaseLease(bool processing)
+    {
+        lock (_lifetimeSync)
+        {
+            if (processing)
+            {
+                _processing = false;
+            }
+
+            _activeLeases--;
+            if (_activeLeases == 0)
+            {
+                Monitor.PulseAll(_lifetimeSync);
+            }
+        }
+    }
+
+    internal sealed class Lease : IDisposable
+    {
+        private Request? _owner;
+        private readonly bool _processing;
+
+        internal Lease(Request owner, IntPtr ptr, bool processing)
+        {
+            _owner = owner;
+            Ptr = ptr;
+            _processing = processing;
+        }
+
+        internal IntPtr Ptr { get; }
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _owner, null)?.ReleaseLease(_processing);
         }
     }
 }

@@ -4,6 +4,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import type { Catalog } from "../src/catalog.js";
+import { FlErrorCode } from "../src/detail/errors.js";
 import { Model } from "../src/model.js";
 
 import {
@@ -58,7 +59,7 @@ describeIfBuilt("Model (cache-only)", () => {
 
   it("info preserves v1 compatibility fields with sane defaults", () => {
     const info = model.info;
-    expect(info.providerType).toBe("AzureFoundry");
+    expect(info.providerType).toBe("FoundryLocal");
     expect(typeof info.cached).toBe("boolean");
     expect(info.runtime).toBeDefined();
     expect(info.runtime?.deviceType).toBe(info.deviceType);
@@ -67,9 +68,13 @@ describeIfBuilt("Model (cache-only)", () => {
     expect(info.promptTemplate ?? null).toBeNull();
   });
 
-  it("info is a stable snapshot (same object identity across reads)", () => {
-    // V1 surface caches the snapshot eagerly in the wrapper ctor.
-    expect(model.info).toBe(model.info);
+  it("info reads fresh from native each time (native is the source of truth)", () => {
+    // Each read returns a new point-in-time snapshot.
+    // This keeps reported metadata correct after selectVariant / download / cache changes.
+    const a = model.info;
+    const b = model.info;
+    expect(a).not.toBe(b);
+    expect(a).toEqual(b);
   });
 
   it("isCached returns a boolean", () => {
@@ -82,6 +87,54 @@ describeIfBuilt("Model (cache-only)", () => {
 
   it("path returns a string", () => {
     expect(typeof model.path).toBe("string");
+  });
+
+  it("download() maps timer-driven cancellation at a native progress checkpoint to AbortError", async () => {
+    const controller = new AbortController();
+    const abortTimer = setTimeout(() => controller.abort(), 0);
+
+    try {
+      await expect(model.download(controller.signal)).rejects.toMatchObject({
+        name: "AbortError",
+        code: FlErrorCode.OperationCancelled,
+      });
+    } finally {
+      clearTimeout(abortTimer);
+    }
+    expect(model.isCached).toBe(false);
+  });
+
+  it("download() rejects with the same error thrown by the progress callback", async () => {
+    const callbackError = new Error("progress callback failed");
+
+    await expect(
+      model.download(() => {
+        throw callbackError;
+      }),
+    ).rejects.toBe(callbackError);
+    expect(model.isCached).toBe(false);
+  });
+
+  it("download() propagates signal registration errors before creating native progress resources", async () => {
+    const registrationError = new Error("signal registration failed");
+    const signal = {
+      aborted: false,
+      addEventListener: () => {
+        throw registrationError;
+      },
+      removeEventListener: () => {},
+    } as unknown as AbortSignal;
+
+    await expect(model.download(() => {}, signal)).rejects.toBe(registrationError);
+    expect(model.isCached).toBe(false);
+  });
+
+  it("download() rejects a pre-aborted AbortSignal before native submission", async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(model.download(undefined, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(model.isCached).toBe(false);
   });
 
   it("id and alias match info", () => {

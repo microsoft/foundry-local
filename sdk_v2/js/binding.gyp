@@ -10,14 +10,14 @@
                 "native/src/items.cc",
                 "native/src/manager.cc",
                 "native/src/model.cc",
+                "native/src/model_info.cc",
                 "native/src/request.cc",
                 "native/src/request_options.cc",
                 "native/src/session.cc"
             ],
             "include_dirs": [
                 "<!@(node -p \"require('node-addon-api').include\")",
-                "../cpp/include",
-                "<!(node script/gyp/print-vcpkg-include.mjs)"
+                "../cpp/include"
             ],
             "defines": [
                 "NAPI_VERSION=8",

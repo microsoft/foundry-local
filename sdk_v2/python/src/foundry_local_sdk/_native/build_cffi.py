@@ -79,6 +79,12 @@ typedef enum flDeviceType {
     FOUNDRY_LOCAL_DEVICE_NPU = 3,
 } flDeviceType;
 
+typedef enum flCatalogType {
+    FOUNDRY_LOCAL_CATALOG_PUBLIC = 0,
+    FOUNDRY_LOCAL_CATALOG_LOCAL = 1,
+    FOUNDRY_LOCAL_CATALOG_AZURE_REGISTRY = 2,
+} flCatalogType;
+
 typedef enum flTensorDataType {
     FOUNDRY_LOCAL_TENSOR_UNDEFINED = 0,
     FOUNDRY_LOCAL_TENSOR_FLOAT = 1,
@@ -167,6 +173,7 @@ typedef struct flModel flModel;
 typedef struct flModelInfo flModelInfo;
 typedef struct flModelList flModelList;
 typedef struct flRequest flRequest;
+typedef struct flRequestPreflight flRequestPreflight;
 typedef struct flResponse flResponse;
 typedef struct flSession flSession;
 typedef struct flStatus flStatus;
@@ -188,6 +195,16 @@ typedef struct flUsage {
     int64_t completion_tokens;
     int64_t total_tokens;
 } flUsage;
+
+typedef struct flRequestPreflightResult {
+    uint32_t version;
+    int64_t prompt_tokens;
+    int64_t output_reserve_tokens;
+    int64_t required_tokens;
+    int64_t context_limit_tokens;
+    _Bool fits;
+    int64_t deficit_tokens;
+} flRequestPreflightResult;
 
 typedef struct flEpInfo {
     uint32_t version;
@@ -322,11 +339,16 @@ typedef struct flStreamingCallbackData {
     flItemQueue* item_queue;
 } flStreamingCallbackData;
 
+typedef uint32_t flToolKind;
+#define FOUNDRY_LOCAL_TOOL_KIND_FUNCTION ...
+#define FOUNDRY_LOCAL_TOOL_KIND_CUSTOM ...
+
 typedef struct flToolDefinition {
     uint32_t version;
     const char* name;
     const char* description;
     const char* json_schema;
+    flToolKind kind;
 } flToolDefinition;
 
 /* -----------------------------------------------------------------------
@@ -389,6 +411,8 @@ typedef struct flApi {
     _Bool (*Manager_IsEpDownloadInProgress)(const flManager* manager);
     flStatusPtr (*Manager_Shutdown)(flManager* manager);
     _Bool (*Manager_IsShutdownRequested)(const flManager* manager);
+    flStatusPtr (*Manager_GetCatalogByType)(const flManager* manager, flCatalogType catalog_type, flCatalog** out_catalog);
+    flStatusPtr (*Manager_GetCatalogWithOptions)(const flManager* manager, flCatalogType catalog_type, const flKeyValuePairs* options, flCatalog** out_catalog);
 } flApi;
 
 /* -----------------------------------------------------------------------
@@ -456,6 +480,9 @@ typedef struct flInferenceApi {
     flStatusPtr (*Session_RemoveToolDefinition)(flSession* session, const char* tool_name, bool* out_removed);
     size_t (*Session_GetTurnCount)(const flSession* session);
     flStatusPtr (*Session_UndoTurns)(flSession* session, size_t count);
+    flStatusPtr (*Session_CreateRequestPreflight)(const flSession* session, const flRequest* request, flRequestPreflight** out_preflight);
+    flStatusPtr (*RequestPreflight_Execute)(flRequestPreflight* preflight, flRequestPreflightResult* out_result);
+    void (*RequestPreflight_Release)(flRequestPreflight* instance);
 } flInferenceApi;
 
 /* -----------------------------------------------------------------------
@@ -474,6 +501,7 @@ typedef struct flConfigurationApi {
     flStatusPtr (*AddWebServiceEndpoint)(flConfiguration* config, const char* url);
     flStatusPtr (*SetExternalServiceUrl)(flConfiguration* config, const char* url);
     flStatusPtr (*SetAdditionalOptions)(flConfiguration* config, const flKeyValuePairs* options);
+    flStatusPtr (*SetUseSharedHost)(flConfiguration* config, _Bool enabled);
 } flConfigurationApi;
 
 /* -----------------------------------------------------------------------
@@ -489,6 +517,8 @@ typedef struct flCatalogApi {
     flStatusPtr (*GetCachedModels)(const flCatalog* catalog, flModelList** out_models);
     flStatusPtr (*GetLoadedModels)(const flCatalog* catalog, flModelList** out_models);
     flStatusPtr (*GetModelVersions)(const flCatalog* catalog, const char* model_alias, const char* model_name, int32_t max_versions, flModelList** out_models);
+    flStatusPtr (*RegisterModel)(flCatalog* catalog, const char* model_path, const char* model_id, const flModelInfo* metadata, flModel** out_model);
+    flStatusPtr (*UnregisterModel)(flCatalog* catalog, const char* alias_or_model_id);
 } flCatalogApi;
 
 /* -----------------------------------------------------------------------
@@ -519,6 +549,10 @@ typedef struct flModelApi {
     const flKeyValuePairs* (*Info_GetModelSettings)(const flModelInfo* info);
     const char* (*Info_GetStringProperty)(const flModelInfo* info, const char* key);
     int64_t (*Info_GetIntProperty)(const flModelInfo* info, const char* key, int64_t default_value);
+    flStatusPtr (*CreateModelInfo)(flModelInfo** out_info);
+    void (*ReleaseModelInfo)(flModelInfo* info);
+    flStatusPtr (*Info_SetStringProperty)(flModelInfo* info, const char* key, const char* value);
+    flStatusPtr (*Info_SetIntProperty)(flModelInfo* info, const char* key, int64_t value);
 } flModelApi;
 
 /* -----------------------------------------------------------------------

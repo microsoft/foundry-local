@@ -7,6 +7,7 @@
 #include "logger.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,9 +20,16 @@ struct OgaTokenizerStream;
 namespace fl {
 
 class GenAIModelInstance;
+struct AudioTranscriptionRequest;
 struct AudioItem;
 struct ItemQueue;
 struct SpeechSegmentItem;
+
+namespace AudioInternal {
+
+std::string SanitizeLanguageForTelemetry(const std::string& language);
+
+}  // namespace AudioInternal
 
 /// Audio transcription session.
 /// Stateless — each request processes one audio file independently (no history).
@@ -53,6 +61,25 @@ class AudioSession : public Session {
   void ProcessAudioTranscriptionJson(const std::string& request_json, const Request& original_request,
                                      Response& response);
 
+  bool IsNemotronSpeechModel() const;
+
+  void ProcessNemotronFileTranscription(const AudioTranscriptionRequest& req,
+                                        const Request& original_request,
+                                        Response& response);
+
+  void RunNemotronDecodePass(std::unique_ptr<OgaNamedTensors> tensors, OgaGenerator& generator,
+                             OgaTokenizerStream& tokenizer_stream, std::string& text,
+                             const std::unique_ptr<CallbackHandler>& streaming_callback,
+                             const std::string& response_id, const Request& original_request,
+                             int& completion_tokens) const;
+
+  void DecodeNemotronTokens(OgaGenerator& generator, OgaTokenizerStream& tokenizer_stream, std::string& text,
+                            const std::unique_ptr<CallbackHandler>& streaming_callback,
+                            const std::string& response_id, const Request& original_request,
+                            int& completion_tokens) const;
+
+  void TryNemotronLanguageId(OgaGenerator& generator, const std::string& language) const;
+
   /// Process a streaming audio request: an AudioItem (format descriptor) + an ItemQueue (PCM chunks).
   void ProcessStreamingAudio(const AudioItem& format_item, ItemQueue& queue,
                              const Request& request, Response& response);
@@ -79,8 +106,12 @@ class AudioSession : public Session {
                     const Request& request,
                     int& completion_tokens);
 
+  void RecordAdditionalModelUsage(const Response& response, const ModelUsageInfo& usage) override;
+
   GenAIModelInstance& Model() { return model_; }
   const GenAIModelInstance& Model() const { return model_; }
+
+  std::string ExecutionProvider() const override;
 
   ILogger& logger_;
   GenAIModelInstance& model_;
@@ -88,6 +119,15 @@ class AudioSession : public Session {
   // moved-from instance so the refcount transfers cleanly across moves.
   bool owns_session_ = true;
   SearchOptions session_options_;
+
+  struct AudioTelemetryDetails {
+    std::string source;
+    std::string language;
+    int64_t duration_ms = -1;
+    int32_t sample_rate = 0;
+    int32_t channels = 0;
+  };
+  std::optional<AudioTelemetryDetails> audio_telemetry_details_;
 };
 
 }  // namespace fl

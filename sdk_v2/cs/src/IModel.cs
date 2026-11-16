@@ -18,6 +18,9 @@ public interface IModel
 
     ModelInfo Info { get; }
 
+    string? GetStringProperty(string key);
+    long GetIntProperty(string key, long defaultValue = 0);
+
     Task<bool> IsCachedAsync(CancellationToken? ct = null);
     Task<bool> IsLoadedAsync(CancellationToken? ct = null);
 
@@ -39,7 +42,8 @@ public interface IModel
     Task<string> GetPathAsync(CancellationToken? ct = null);
 
     /// <summary>
-    /// Load the model into memory if not already loaded.
+    /// Load the model into memory if not already loaded. A model must be loaded before creating
+    /// a <see cref="Session"/> for it.
     /// </summary>
     /// <param name="ct">Optional cancellation token.</param>
     Task LoadAsync(CancellationToken? ct = null);
@@ -51,7 +55,7 @@ public interface IModel
     Task RemoveFromCacheAsync(CancellationToken? ct = null);
 
     /// <summary>
-    /// Unload the model if loaded.
+    /// Unload the model if loaded. Dispose every session created from this model before unloading it.
     /// </summary>
     /// <param name="ct">Optional cancellation token.</param>
     Task UnloadAsync(CancellationToken? ct = null);
@@ -61,6 +65,7 @@ public interface IModel
     /// </summary>
     /// <param name="ct">Optional cancellation token.</param>
     /// <returns>OpenAI.ChatClient</returns>
+    [System.Obsolete("Use new ChatSession(model) instead.", error: false)]
     Task<OpenAIChatClient> GetChatClientAsync(CancellationToken? ct = null);
 
     /// <summary>
@@ -68,6 +73,7 @@ public interface IModel
     /// </summary>
     /// <param name="ct">Optional cancellation token.</param>
     /// <returns>OpenAI.AudioClient</returns>
+    [System.Obsolete("Use new AudioSession(model) instead.", error: false)]
     Task<OpenAIAudioClient> GetAudioClientAsync(CancellationToken? ct = null);
 
     /// <summary>
@@ -75,6 +81,7 @@ public interface IModel
     /// </summary>
     /// <param name="ct">Optional cancellation token.</param>
     /// <returns>OpenAI.EmbeddingClient</returns>
+    [System.Obsolete("Use new EmbeddingsSession(model) instead.", error: false)]
     Task<OpenAIEmbeddingClient> GetEmbeddingClientAsync(CancellationToken? ct = null);
 
     /// <summary>

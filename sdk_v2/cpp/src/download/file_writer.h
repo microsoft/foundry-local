@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <string>
 
 namespace fl {
 
@@ -15,10 +16,13 @@ class ILogger;
 /// Workers in a single download claim disjoint chunks, so concurrent `WriteAt`
 /// calls always target non-overlapping byte ranges. Backed by `pwrite` (POSIX)
 /// or `WriteFile` + `OVERLAPPED` (Windows): the OS arbitrates concurrent writes
-/// to disjoint ranges, so no user-space lock is taken.
+/// to disjoint ranges, so no user-space lock is taken. The OS-specific calls
+/// live in `src/platform/file_io.*`.
 class FileWriter {
  public:
-  explicit FileWriter(ILogger& logger);
+  using CloseFileFn = bool (*)(std::intptr_t handle, std::string& error);
+
+  explicit FileWriter(ILogger& logger, CloseFileFn close_file = nullptr);
   ~FileWriter();
 
   FileWriter(const FileWriter&) = delete;
@@ -33,17 +37,18 @@ class FileWriter {
   /// concurrent calls targeting disjoint ranges.
   void WriteAt(int64_t offset, const uint8_t* data, size_t len);
 
+  /// Close and surface close errors. Buffered writes are not explicitly synchronized to durable storage.
+  void Finish();
+
   /// Release the underlying OS handle. Implicitly called by the destructor.
   void Close();
 
  private:
   ILogger& logger_;
-#ifdef _WIN32
-  // Win32 HANDLE. Holds a valid handle while open, nullptr otherwise.
-  void* handle_ = nullptr;
-#else
-  int fd_ = -1;
-#endif
+  CloseFileFn close_file_;
+  // Native file handle (Win32 HANDLE or POSIX fd) as an integer; see
+  // src/platform/file_io.h. kInvalidFileHandle (-1) when not open.
+  std::intptr_t handle_ = -1;
 };
 
 }  // namespace fl

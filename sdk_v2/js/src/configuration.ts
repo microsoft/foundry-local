@@ -23,6 +23,16 @@ export interface FoundryLocalConfig {
   serviceEndpoint?: string;
 
   /**
+   * Route execution through the packaged native shared host. Defaults to false.
+   * Discovery does not start it; execution starts or joins a compatible host. Disposal releases only this client.
+   * Cannot be combined with serviceEndpoint.
+   */
+  useSharedHost?: boolean;
+
+  /** Disable non-essential telemetry. Foundry Local may still send a minimal ProcessInfo event. Defaults to false. */
+  disableNonessentialTelemetry?: boolean;
+
+  /**
    * Directory containing the native Foundry Local library (`foundry_local.dll` on Windows, `libfoundry_local.so`
    * on Linux, `libfoundry_local.dylib` on macOS). When set, the SDK pre-loads the library from this directory
    * before the addon resolves its dependencies. Must be applied before the first manager construction — once the
@@ -48,6 +58,8 @@ export const FOUNDRY_LOCAL_CONFIG_KEYS: ReadonlySet<keyof FoundryLocalConfig> = 
   "logLevel",
   "webServiceUrls",
   "serviceEndpoint",
+  "useSharedHost",
+  "disableNonessentialTelemetry",
   "libraryPath",
   "additionalSettings",
 ]);

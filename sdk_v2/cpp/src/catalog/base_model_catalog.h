@@ -5,9 +5,12 @@
 #include "catalog.h"
 #include "logger.h"
 
+#include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -33,9 +36,12 @@ class BaseModelCatalog : public ICatalog {
   ~BaseModelCatalog() override;
 
   const std::string& GetName() const override { return name_; }
+  CatalogType GetType() const override { return type_; }
 
   // ICatalog implementations — query/lookup layer
+  /// Inventory includes aliases with no eligible default so their variants remain inspectable by ID.
   std::vector<Model*> ListModels() const override;
+  /// Returns null when an alias has no variant with an available execution provider.
   Model* GetModel(const std::string& alias) const override;
   Model* GetModelVariant(const std::string& model_id) const override;
   Model* GetLatestVersion(const Model* model) const override;
@@ -47,10 +53,26 @@ class BaseModelCatalog : public ICatalog {
   void InvalidateCache() override;
 
  protected:
+  BaseModelCatalog(std::string name, CatalogType type, ILogger& logger);
+
+  /// Append a newly registered active model. Inactive tombstones are never revived.
+  Model* AppendActiveModel(Model model);
+
+  /// Read already-indexed immutable metadata without fetching or exposing a refresh-owned model handle.
+  std::optional<ModelInfo> FindIndexedModelInfo(const std::string& model_id) const;
+
+  /// Remove a model from catalog lookup while retaining its storage for pointer safety.
+  bool RetireModel(const std::string& alias_or_model_id);
+
+  /// Commit an unregister operation against the exact container whose lifecycle lock is held.
+  bool CommitUnregister(Model* model, const std::string& alias_or_model_id);
+
   /// Derived classes implement this to fetch model variants from their source.
   /// Returns the full variant list. Base class handles caching and indexing.
   /// Maps to C# FetchModelInfoAsync.
   virtual std::vector<Model> FetchModels() const = 0;
+
+  virtual std::optional<std::vector<Model>> FetchLookupModels() const { return std::nullopt; }
 
   /// Derived classes implement this to fetch all versions of a model from the
   /// underlying catalog source, bypassing the "latest only" filter.
@@ -60,7 +82,8 @@ class BaseModelCatalog : public ICatalog {
   /// Maps to C# `BaseModelCatalog.GetModelVersionsAsync` -> derived overrides.
   virtual std::vector<Model> FetchModelVersions(
       const std::string& /*model_alias*/,
-      const std::string& /*model_name*/ = "") const {
+      const std::string& /*model_name*/,
+      int /*max_versions*/) const {
     return {};
   }
 
@@ -73,6 +96,21 @@ class BaseModelCatalog : public ICatalog {
     return {};
   }
 
+  /// Authoritative catalogs reconcile removals and replacements from every fetched snapshot.
+  virtual bool IsAuthoritativeSnapshot() const { return false; }
+
+  virtual bool RefreshOnEveryAccess() const { return IsAuthoritativeSnapshot(); }
+
+  /// Reconcile a retained ID absent from metadata against the cache inventory collected by FetchModels().
+  /// Called under the catalog mutex; the default leaves source-specific cache state unchanged.
+  virtual void RefreshRetainedVariantCache(Model&) const {}
+
+  /// Each selection pass uses one provider snapshot; an empty predicate makes every variant eligible.
+  using VariantEligibility = std::function<bool(const Model&)>;
+  virtual VariantEligibility MakeVariantEligibility() const { return {}; }
+
+  virtual bool ShouldRethrowFetchErrors() const { return false; }
+
  private:
   /// Lookup indices into the stable models_ storage.
   /// Rebuilt on refresh. Does not own any Model instances.
@@ -82,15 +120,16 @@ class BaseModelCatalog : public ICatalog {
     std::unordered_map<std::string, Model*> name_index;   // name -> latest version Model*
   };
 
-  /// Stable model storage. unique_ptr ensures addresses never change.
-  /// Models are only appended, never removed — external Model* pointers remain valid.
-  mutable std::vector<std::unique_ptr<Model>> models_;
+  struct StoredModel {
+    std::unique_ptr<Model> model;
+    bool active = true;
+  };
 
-  /// Lookup indices, rebuilt on each populate/refresh.
-  /// Guarded by std::atomic_load/store free functions so readers get a consistent
-  /// snapshot — the swap after rebuild is atomic, so a concurrent reader never sees
-  /// a partially-built index.
-  /// Can't use std::atomic<std::shared_ptr<>> due to lack of implemention in XCode (macOS)
+  /// Stable append-only storage. Inactive models are tombstones retained for pointer safety.
+  mutable std::vector<StoredModel> models_;
+
+  /// Atomically replaced after each index rebuild so readers always observe a complete snapshot.
+  /// The free functions avoid atomic<shared_ptr> availability and alignment differences across standard libraries.
   mutable std::shared_ptr<const ModelIndex> index_;
 
   /// Atomically grab the current index snapshot. Callers hold the returned shared_ptr
@@ -98,6 +137,7 @@ class BaseModelCatalog : public ICatalog {
   std::shared_ptr<const ModelIndex> GetIndex() const;
 
   mutable bool populated_ = false;
+  mutable bool lookup_only_ = false;
   mutable std::mutex mutex_;
   mutable std::chrono::steady_clock::time_point next_refresh_at_{};
 
@@ -105,6 +145,9 @@ class BaseModelCatalog : public ICatalog {
 
   /// Populate or refresh the catalog (under lock). Groups variants, builds indices.
   void PopulateModels(std::vector<Model> variants) const;
+
+  void SelectDefaultVariant(Model& model, const VariantEligibility& is_eligible,
+                            bool preserve_explicit_selection = false) const;
 
   /// Merge new variants into the catalog's stable storage. For an
   /// existing alias container, appends any variants whose model_id isn't already
@@ -116,9 +159,11 @@ class BaseModelCatalog : public ICatalog {
   /// Builds a complete new ModelIndex locally, then atomically swaps it into index_.
   void RebuildIndex() const;
 
+ protected:
   /// Thread-safe access: ensures catalog is populated, refreshes if allowed and stale.
   void EnsurePopulated(bool allow_refresh = false) const;
 
+ private:
   /// Append-only storage for GetModelVersions query results. Each call appends a new
   /// container, so all previously returned Model* pointers remain valid for the catalog's
   /// lifetime. These models are intentionally not integrated into the main lookup indices.
@@ -127,6 +172,7 @@ class BaseModelCatalog : public ICatalog {
   mutable std::vector<std::unique_ptr<Model>> version_query_models_;
 
   std::string name_;
+  CatalogType type_;
   ILogger& logger_;
 };
 

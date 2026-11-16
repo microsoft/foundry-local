@@ -14,30 +14,17 @@
 	import { ModelFilters, ModelGrid, ModelDetailsModal } from './components';
 	import { Terminal, Copy, Check, ExternalLink } from 'lucide-svelte';
 	import { detectModelFamily } from '$lib/utils/model-helpers';
+	import { fallbackCliDownloadLinks, type CliDownloadLink } from '$lib/cli-downloads';
 
 	// Known device names used as shorthand URL params (e.g. /models?cpu)
 	const KNOWN_DEVICES = ['cpu', 'gpu', 'npu'];
 	const MODEL_QUERY_PARAM = 'model';
 	const CLI_RUN_COMMAND = 'foundry run qwen2.5-0.5b';
-	const CLI_RELEASE_URL =
-		'https://github.com/microsoft/Foundry-Local/releases/tag/cli-preview-0.10.0';
-	const CLI_INSTALL_LINKS = [
-		{
-			id: 'windows-cli',
-			label: 'Windows',
-			href: CLI_RELEASE_URL
-		},
-		{
-			id: 'macos-cli',
-			label: 'macOS',
-			href: CLI_RELEASE_URL
-		},
-		{
-			id: 'linux-cli',
-			label: 'Linux',
-			href: CLI_RELEASE_URL
-		}
-	];
+	function getCliInstallLinks(): CliDownloadLink[] {
+		return (
+			($page.data.cliDownloadLinks as CliDownloadLink[] | undefined) ?? fallbackCliDownloadLinks
+		);
+	}
 
 	// Debounce timer for search
 	let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -63,6 +50,8 @@
 	let selectedDevices: string[] = [];
 	let selectedFamily = '';
 	let selectedAcceleration = '';
+	let selectedTask = '';
+	let selectedCapability = '';
 	let sortBy = 'lastModified';
 	let sortOrder: 'asc' | 'desc' = 'desc';
 
@@ -75,6 +64,8 @@
 	let availableDevices: string[] = [];
 	let availableFamilies: string[] = [];
 	let availableAccelerations: string[] = [];
+	let availableTasks: string[] = [];
+	let availableCapabilities: string[] = [];
 
 	// Read filter state from URL search params
 	function readFiltersFromUrl() {
@@ -94,6 +85,8 @@
 		debouncedSearchTerm = searchTerm;
 		selectedFamily = params.get('family') ?? '';
 		selectedAcceleration = params.get('acceleration') ?? '';
+		selectedTask = params.get('task') ?? '';
+		selectedCapability = params.get('capability') ?? '';
 		sortBy = params.get('sort') ?? 'lastModified';
 		sortOrder = (params.get('order') as 'asc' | 'desc') ?? 'desc';
 	}
@@ -124,6 +117,8 @@
 		if (searchTerm) params.set('q', searchTerm);
 		if (selectedFamily) params.set('family', selectedFamily);
 		if (selectedAcceleration) params.set('acceleration', selectedAcceleration);
+		if (selectedTask) params.set('task', selectedTask);
+		if (selectedCapability) params.set('capability', selectedCapability);
 		if (sortBy && sortBy !== 'lastModified') params.set('sort', sortBy);
 		if (sortOrder && sortOrder !== 'desc') params.set('order', sortOrder);
 
@@ -201,7 +196,7 @@
 		const nextModelAlias = normalizeModelAlias(model.alias);
 		if (currentModelAlias === nextModelAlias) return;
 
-		const params = new URLSearchParams();
+		const params = buildFilterSearchParams();
 		params.set(MODEL_QUERY_PARAM, model.alias);
 		goto(buildModelsUrl(params), { noScroll: true, keepFocus: true });
 	}
@@ -287,6 +282,23 @@
 				.getAccelerationDisplayName(a)
 				.localeCompare(foundryModelService.getAccelerationDisplayName(b))
 		);
+
+		const variants = allModels.flatMap((model) => model.variants);
+		availableTasks = [
+			...new Set(
+				variants.map((variant) => variant.taskType).filter((task): task is string => Boolean(task))
+			)
+		].sort((a, b) =>
+			foundryModelService
+				.getMetadataDisplayName(a)
+				.localeCompare(foundryModelService.getMetadataDisplayName(b))
+		);
+		availableCapabilities = [...new Set(variants.flatMap((variant) => variant.capabilities))].sort(
+			(a, b) =>
+				foundryModelService
+					.getMetadataDisplayName(a)
+					.localeCompare(foundryModelService.getMetadataDisplayName(b))
+		);
 	}
 
 	// Check if model matches search term
@@ -339,8 +351,19 @@
 				!selectedAcceleration ||
 				model.acceleration === selectedAcceleration ||
 				model.variants?.some((v) => v.acceleration === selectedAcceleration);
+			const matchesTaskAndCapability = model.variants.some(
+				(variant) =>
+					(!selectedTask || variant.taskType === selectedTask) &&
+					(!selectedCapability || variant.capabilities.includes(selectedCapability))
+			);
 
-			return matchesSearch && matchesDevice && matchesFamily && matchesAcceleration;
+			return (
+				matchesSearch &&
+				matchesDevice &&
+				matchesFamily &&
+				matchesAcceleration &&
+				matchesTaskAndCapability
+			);
 		});
 
 		// Apply sorting
@@ -366,6 +389,8 @@
 		selectedDevices = [];
 		selectedFamily = '';
 		selectedAcceleration = '';
+		selectedTask = '';
+		selectedCapability = '';
 		sortBy = 'lastModified';
 		sortOrder = 'desc';
 		// Clear URL params
@@ -438,6 +463,8 @@
 		selectedDevices;
 		selectedFamily;
 		selectedAcceleration;
+		selectedTask;
+		selectedCapability;
 		debouncedSearchTerm;
 		sortBy;
 		sortOrder;
@@ -455,6 +482,8 @@
 		selectedDevices;
 		selectedFamily;
 		selectedAcceleration;
+		selectedTask;
+		selectedCapability;
 		searchTerm;
 		sortBy;
 		sortOrder;
@@ -535,7 +564,7 @@
 					<div
 						class="grid min-w-0 flex-1 gap-2 md:grid-cols-[repeat(3,minmax(6rem,auto))_minmax(18rem,1fr)]"
 					>
-						{#each CLI_INSTALL_LINKS as item}
+						{#each getCliInstallLinks() as item}
 							<a
 								href={item.href}
 								target="_blank"
@@ -577,11 +606,15 @@
 				bind:selectedDevices
 				bind:selectedFamily
 				bind:selectedAcceleration
+				bind:selectedTask
+				bind:selectedCapability
 				bind:sortBy
 				bind:sortOrder
 				{availableDevices}
 				{availableFamilies}
 				{availableAccelerations}
+				{availableTasks}
+				{availableCapabilities}
 				filteredCount={filteredModels.length}
 				{loading}
 				isFiltering={searchTerm !== debouncedSearchTerm}

@@ -14,8 +14,10 @@
 #include "inferencing/session/session_manager.h"
 #include "inferencing/session/session_registration.h"
 #include "items/text_item.h"
+#include "items/tool_call_item.h"
 #include "service/web_service.h"
 #include "telemetry/telemetry_action_tracker.h"
+#include "util/json_helpers.h"
 
 #include <chrono>
 #include <fmt/format.h>
@@ -24,6 +26,80 @@
 namespace fl {
 
 using namespace fl::responses;
+
+namespace {
+
+/// Hands a finished session to the session cache on the store's behalf.
+///
+/// The store calls Admit() while holding its own lock, so the response's metadata and its warm session are published
+/// together. If the commit is refused the session is never admitted and dies with this object.
+class SessionCacheAdmission final : public IResponseAdmission {
+ public:
+  SessionCacheAdmission(SessionManager& manager, std::unique_ptr<ChatSession> session)
+      : manager_(manager), session_(std::move(session)) {}
+
+  void Admit(const std::string& response_id) override {
+    manager_.CheckIn(response_id, std::move(session_));
+  }
+
+ private:
+  SessionManager& manager_;
+  std::unique_ptr<ChatSession> session_;
+};
+
+/// Everything needed to publish a finished response. Shared by the streaming and non-streaming paths, which differ
+/// only in how they produced the response object.
+struct PublishRequest {
+  ResponseStore& store;
+  SessionManager& session_manager;
+  ILogger& logger;
+  ResponseLease& lease;
+  SessionRegistration& registration;
+  std::unique_ptr<ChatSession> session;
+  std::string response_id;
+  std::string model_id;
+  nlohmann::json response;
+  nlohmann::json input_items;
+};
+
+/// Publish a completed response: store its metadata and cache its session as one indivisible step.
+void PublishResponse(PublishRequest request) {
+  ToolCallEncodings call_encodings;
+  for (const auto& message : request.session->Transcript().Messages()) {
+    for (const auto* call : message.ToolCalls()) {
+      if (call->has_recorded_encoding) {
+        call_encodings.emplace(call->call_id, call->generated_encoding);
+      }
+    }
+  }
+  // Deregister before caching — the session is idle, not actively working. Must happen before admission, otherwise
+  // another thread could check the session out while this guard still holds it registered.
+  request.registration.Release();
+
+  // Clear the per-request streaming callback before caching. It captures stack-local state (SSE body, accumulators)
+  // that does not survive this scope, so a reused session would fire it into a dead frame.
+  request.session->SetStreamingCallback(nullptr);
+
+  SessionCacheAdmission admission(request.session_manager, std::move(request.session));
+
+  const bool published = request.store.Commit(
+      request.lease,
+      ResponseStore::StoredResponse{request.response_id, request.model_id, std::move(request.response),
+                                    std::move(request.input_items), std::move(call_encodings)},
+      &admission);
+
+  if (!published) {
+    // A response this conversation depends on was deleted while this request was generating. Nothing derived from
+    // deleted content may be reported as a completed stored response or survive in the session cache.
+    request.logger.Log(LogLevel::Warning,
+                       fmt::format("Response {} not stored: a response in its conversation was deleted while it ran",
+                                   request.response_id));
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
+             "the response conversation was deleted while this request was running");
+  }
+}
+
+}  // namespace
 
 // ========================================================================
 // ResponsesHandler — POST /v1/responses
@@ -34,9 +110,12 @@ ResponsesHandler::ResponsesHandler(ServiceContext& ctx) : ctx_(ctx) {}
 // --- Extracted steps ---
 
 std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::ParseAndValidateRequest(
-    const std::string& body, nlohmann::json& req_json, ResponseCreateParams& params) {
+    const std::string& body, nlohmann::json& req_json, ResponseCreateParams& params,
+    Request& prepared_request, std::vector<fl::ToolDefinition>& tool_definitions) {
+  nlohmann::ordered_json ordered_request;
   try {
-    req_json = nlohmann::json::parse(body.c_str());
+    ordered_request = ParseJsonStrict(body);
+    req_json = ordered_request;
   } catch (const nlohmann::json::parse_error& ex) {
     return ErrorResponse(Status::CODE_400, "Invalid JSON", ex.what());
   }
@@ -63,16 +142,36 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::ParseAnd
 
       std::string type = entry.value("type", "");
       std::string role = entry.value("role", "");
-      if (type != "function_call_output" && type != "function_call" && role.empty()) {
+
+      // Tool items carry no role, and neither does a `reasoning` item: those are output items a client echoes back
+      // when it replays a conversation statelessly. Reasoning text is never replayed, but the item must still parse
+      // so the assistant turn that produced it keeps its boundary.
+      const bool is_roleless_item = type == "function_call" || type == "function_call_output" ||
+                                    type == "custom_tool_call" || type == "custom_tool_call_output" ||
+                                    type == "reasoning";
+
+      if (!is_roleless_item && role.empty()) {
         return ErrorResponse(Status::CODE_400, "Invalid input item", "Message items must have a 'role' field");
       }
     }
   }
 
   try {
-    params = req_json.get<ResponseCreateParams>();
+    params = ordered_request.get<ResponseCreateParams>();
+    tool_definitions =
+        ResponseConverter::ExtractResponsesToolDefinitions(params, prepared_request);
+  } catch (const fl::Exception& ex) {
+    // Contract validation (e.g. function_call arguments that are neither a string nor an object) rejects malformed
+    // client payloads.
+    return ErrorResponse(StatusForException(ex), "Invalid request parameters", ex.what());
   } catch (const nlohmann::json::exception& ex) {
     return ErrorResponse(Status::CODE_400, "Invalid request parameters", ex.what());
+  }
+
+  if (params.frequency_penalty.value_or(0.0f) != 0.0f ||
+      params.presence_penalty.value_or(0.0f) != 0.0f) {
+    return ErrorResponse(Status::CODE_400, "Unsupported parameter",
+                         "nonzero frequency_penalty and presence_penalty are not supported");
   }
 
   return nullptr;
@@ -85,7 +184,7 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::ResolveM
     return ErrorResponse(Status::CODE_404, "Model not found", "No model matching '" + model_name + "'");
   }
 
-  loaded = ctx_.model_load_manager.GetLoadedModel(model->Id());
+  loaded = ctx_.model_load_manager.GetLoadedModel(model->Id(), model->GetPath());
   if (!loaded) {
     return ErrorResponse(Status::CODE_400, "Model not loaded",
                          "Model '" + model_name + "' must be loaded before inference");
@@ -94,53 +193,105 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::ResolveM
   return nullptr;
 }
 
-void ResponsesHandler::LoadPreviousContext(const ResponseCreateParams& params,
-                                           const nlohmann::json*& previous_input,
-                                           const nlohmann::json*& previous_output,
-                                           nlohmann::json& prev_input_storage,
-                                           nlohmann::json& prev_output_storage) {
-  previous_input = nullptr;
-  previous_output = nullptr;
+std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::BeginResponse(
+    const ResponseCreateParams& params, const std::string& model_id, ResponseLease& lease) {
+  const std::string previous_id = params.previous_response_id.value_or("");
+  auto continuation = ctx_.response_store.BeginResponse(previous_id, model_id);
+
+  switch (continuation.status) {
+    case ContinuationStatus::kChainUnavailable:
+      // Reported the same way whether or not a session is still cached: without its stored hops the conversation
+      // cannot survive the session's eviction, so continuing it would silently truncate later.
+      ctx_.logger.Log(LogLevel::Warning,
+                      fmt::format("Cannot reconstruct conversation from previous response {}", previous_id));
+      return ErrorResponse(Status::CODE_404, "Previous response not found",
+                           "Conversation history for '" + previous_id +
+                               "' is no longer available; resend the full conversation in 'input'");
+
+    case ContinuationStatus::kModelMismatch:
+      ctx_.logger.Log(LogLevel::Warning,
+                      fmt::format("Rejected continuation of {} with model {}: it was produced by model {}",
+                                  previous_id, model_id, continuation.parent_model_id));
+      return ErrorResponse(Status::CODE_400, "Model mismatch",
+                           "Previous response '" + previous_id +
+                               "' was produced by a different model; continue "
+                               "the conversation with that model or start a new one");
+
+    case ContinuationStatus::kOk:
+      break;
+  }
+
+  lease = std::move(continuation.lease);
+  return nullptr;
+}
+
+std::unique_ptr<ChatSession> ResponsesHandler::CheckOutCachedSession(const ResponseCreateParams& params) {
+  if (!params.previous_response_id) {
+    return nullptr;
+  }
+
+  // Safe to reuse without re-checking the session's own model: the lease already established that this conversation
+  // belongs to the resolved model, and a cached session pins its model loaded, so the id cannot have been rebound to
+  // a different instance underneath it.
+  auto session = ctx_.session_manager.CheckOut(*params.previous_response_id);
+  if (session) {
+    ctx_.logger.Log(LogLevel::Information,
+                    fmt::format("CreateResponse: reusing cached session from '{}'", *params.previous_response_id));
+  }
+
+  return session;
+}
+
+std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::LoadPreviousContext(
+    const ResponseCreateParams& params,
+    ResponseChainContext& context_storage,
+    const ResponseChainContext*& previous_context) {
+  previous_context = nullptr;
 
   if (!params.previous_response_id.has_value()) {
-    return;
+    return nullptr;
   }
 
   const std::string& prev_id = *params.previous_response_id;
-  auto prev_response = ctx_.response_store.Get(prev_id);
 
-  if (!prev_response) {
-    ctx_.logger.Log(LogLevel::Warning, fmt::format("Previous response {} not found", prev_id));
-    return;
+  // Each stored response keeps only its own request's input items, so the whole chain has to be walked to rebuild
+  // the conversation. A truncated replay would drop the assistant tool calls that this request's tool results
+  // answer, so a broken chain is reported rather than silently shortened.
+  auto context = ctx_.response_store.BuildChainContext(prev_id);
+  if (!context) {
+    ctx_.logger.Log(LogLevel::Warning,
+                    fmt::format("Cannot reconstruct conversation from previous response {}", prev_id));
+    return ErrorResponse(Status::CODE_404, "Previous response not found",
+                         "Conversation history for '" + prev_id +
+                             "' is no longer available; resend the full conversation in 'input'");
   }
 
-  auto prev_items = ctx_.response_store.GetInputItems(prev_id);
-  if (prev_items) {
-    prev_input_storage = *prev_items;
-    previous_input = &prev_input_storage;
-  }
-
-  if (prev_response->contains("output")) {
-    prev_output_storage = (*prev_response)["output"];
-    previous_output = &prev_output_storage;
-  }
+  context_storage = std::move(*context);
+  previous_context = &context_storage;
+  return nullptr;
 }
 
 // --- Main handler ---
 
 std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::handle(
     const std::shared_ptr<IncomingRequest>& request) {
-  ActionTracker tracker(Action::kOpenAIResponsesCreate, ctx_.telemetry);
+  const auto route_context = InvocationContext::Direct(GetUserAgent(request));
+  auto tracker = std::make_unique<ActionTracker>(Action::kOpenAIResponsesCreate, ctx_.telemetry, route_context);
 
   auto body_str = request->readBodyToString();
   if (!body_str || body_str->empty()) {
+    tracker->SetStatus(ActionStatus::kClientError);
     return ErrorResponse(Status::CODE_400, "Empty request body");
   }
 
   // 1. Parse & validate
   nlohmann::json req_json;
   ResponseCreateParams params;
-  if (auto err = ParseAndValidateRequest(body_str->c_str(), req_json, params)) {
+  Request prepared_request;
+  std::vector<fl::ToolDefinition> tool_definitions;
+  if (auto err = ParseAndValidateRequest(body_str->c_str(), req_json, params, prepared_request,
+                                         tool_definitions)) {
+    tracker->SetStatus(ActionStatus::kClientError);
     return err;
   }
 
@@ -155,79 +306,115 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::handle(
   Model* model = nullptr;
   GenAIModelInstance* loaded = nullptr;
   if (auto err = ResolveModel(model_name, model, loaded)) {
+    tracker->SetStatus(ActionStatus::kClientError);
     return err;
   }
 
-  tracker.SetModelId(model_name);
+  tracker->SetModelId(model_name);
 
-  // 3. Load previous context if chaining via previous_response_id
-  const nlohmann::json* previous_input = nullptr;
-  const nlohmann::json* previous_output = nullptr;
-  nlohmann::json prev_input_storage;
-  nlohmann::json prev_output_storage;
-  LoadPreviousContext(params, previous_input, previous_output, prev_input_storage, prev_output_storage);
+  // 3. Open the response lease. For a continuation this validates the chain and its model before anything is reused,
+  //    and registers the request so a concurrent DELETE of any ancestor can refuse its result.
+  ResponseLease lease;
+  if (auto err = BeginResponse(params, model->Id(), lease)) {
+    tracker->SetStatus(ActionStatus::kClientError);
+    return err;
+  }
 
   // 4. Obtain or reuse cached session
   auto now = std::chrono::system_clock::now();
-  int64_t created_at = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
-  std::string response_id = ResponseConverter::GenerateId("resp");
+  ResponseTurn turn{.response_id = ResponseConverter::GenerateId("resp"),
+                    .created_at = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count(),
+                    .model_name = model_name,
+                    .model_id = model->Id()};
 
-  std::unique_ptr<ChatSession> session;
+  std::unique_ptr<ChatSession> session = CheckOutCachedSession(params);
 
-  if (params.previous_response_id) {
-    session = ctx_.session_manager.CheckOut(*params.previous_response_id);
-
-    if (session) {
-      ctx_.logger.Log(LogLevel::Information,
-                      fmt::format("CreateResponse: reusing cached session from '{}'", *params.previous_response_id));
-    }
-  }
-
-  // 5. Build session request — skip previous context if session was reused (it's already in the KV cache)
-  const nlohmann::json* effective_prev_input = session ? nullptr : previous_input;
-  const nlohmann::json* effective_prev_output = session ? nullptr : previous_output;
-  Request session_request = ResponseConverter::ToSessionRequest(params, effective_prev_input, effective_prev_output);
-
-  // Extract tools + tool_choice. Done outside ToSessionRequest to mirror the chat-completions
-  // path (BuildRequestItems / ExtractToolDefinitions split) and so attachment to the session
-  // happens here in the handler that owns the session lifetime.
-  std::string tools_json = ResponseConverter::ExtractResponsesToolDefinitions(params, session_request);
-
+  const auto session_context = route_context.AsIndirect();
   try {
+    // 5. Rebuild previous context only on a session-cache miss — a live session already holds the conversation in its
+    //    transcript and KV cache, so a chain that can no longer be reconstructed from the store is irrelevant there.
+    ResponseChainContext previous_context_storage;
+    const ResponseChainContext* previous_context = nullptr;
+
     if (!session) {
-      session = std::make_unique<ChatSession>(*model, *loaded, ctx_.logger, ctx_.telemetry);
+      if (auto err = LoadPreviousContext(params, previous_context_storage, previous_context)) {
+        tracker->SetStatus(ActionStatus::kClientError);
+        return err;
+      }
+    }
+
+    // 6. Build session request
+    Request session_request = ResponseConverter::ToSessionRequest(params, previous_context);
+    session_request.forced_tool_choice = prepared_request.forced_tool_choice;
+    session_request.raw_envelope_descriptor = prepared_request.raw_envelope_descriptor;
+    for (const auto& [key, value] : prepared_request.options) {
+      session_request.options[key] = value;
+    }
+
+    if (!session) {
+      session = CreateSessionWithTelemetry<ChatSession>(*model, *loaded, ctx_, session_context);
+    } else {
+      // A cached session must take this route's context, not the previous turn's.
+      session->SetInvocationContext(session_context);
     }
 
     // Sessions can be reused via previous_response_id; clear any stale tool defs from the prior
     // turn before applying this request's tools so the request stays self-contained.
     session->ClearToolDefinitions();
-    if (!tools_json.empty()) {
-      session->AddToolDefinition({{}, {}, std::move(tools_json)});
+    for (auto& definition : tool_definitions) {
+      session->AddToolDefinition(std::move(definition));
     }
 
     if (params.stream) {
       ctx_.logger.Log(LogLevel::Debug,
-                      fmt::format("Creating streaming response {} for model {}", response_id, model_name));
-      tracker.SetStatus(ActionStatus::kSuccess);
+                      fmt::format("Creating streaming response {} for model {}", turn.response_id, model_name));
 
-      return HandleStreaming(std::move(session), std::move(session_request), model_name,
-                             response_id, created_at, params, req_json);
+      return HandleStreaming(std::move(session), std::move(session_request), turn, std::move(lease), params,
+                             req_json, std::move(tracker));
     } else {
       ctx_.logger.Log(LogLevel::Debug,
-                      fmt::format("Creating response {} for model {}", response_id, model_name));
+                      fmt::format("Creating response {} for model {}", turn.response_id, model_name));
 
-      auto response = HandleNonStreaming(std::move(session), session_request, model_name,
-                                         response_id, created_at, params, req_json);
-      tracker.SetStatus(ActionStatus::kSuccess);
+      auto response = HandleNonStreaming(std::move(session), session_request, turn, std::move(lease), params,
+                                         req_json);
+      tracker->SetStatus(ResponseToActionStatus(response));
 
       return response;
     }
+  } catch (const fl::Exception& ex) {
+    if (tracker) {
+      tracker->RecordException(ex);
+    }
+
+    const auto status = StatusForException(ex);
+
+    if (status.code == Status::CODE_400.code) {
+      // An incoherent conversation — an unknown or duplicate tool call ID, or tool arguments that are not a JSON
+      // object — is the caller's mistake, so report it the same way the other request validation failures are.
+      if (tracker) {
+        tracker->SetStatus(ActionStatus::kClientError);
+      }
+
+      ctx_.logger.Log(LogLevel::Warning, fmt::format("Response {} rejected: {}", turn.response_id, ex.what()));
+      return ErrorResponse(status, "Invalid request", ex.what());
+    }
+
+    ctx_.logger.Log(LogLevel::Error, fmt::format("Response {} failed: {}", turn.response_id, ex.what()));
+
+    auto failed = ResponseConverter::BuildFailedResponseObject(turn.response_id, turn.created_at, model_name, params,
+                                                               "server_error", ex.what());
+    nlohmann::json failed_json = failed;
+    return JsonResponse(status, failed_json);
   } catch (const std::exception& ex) {
-    tracker.RecordException(ex);
+    // Not an fl::Exception, so it carries no error code to classify: nothing below reports a client mistake this
+    // way, which makes it a service failure by construction.
+    if (tracker) {
+      tracker->RecordException(ex);
+    }
 
-    ctx_.logger.Log(LogLevel::Error, fmt::format("Response {} failed: {}", response_id, ex.what()));
+    ctx_.logger.Log(LogLevel::Error, fmt::format("Response {} failed: {}", turn.response_id, ex.what()));
 
-    auto failed = ResponseConverter::BuildFailedResponseObject(response_id, created_at, model_name, params,
+    auto failed = ResponseConverter::BuildFailedResponseObject(turn.response_id, turn.created_at, model_name, params,
                                                                "server_error", ex.what());
     nlohmann::json failed_json = failed;
     return JsonResponse(Status::CODE_500, failed_json);
@@ -237,53 +424,46 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::handle(
 // --- Inference dispatch ---
 
 std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::HandleNonStreaming(
-    std::unique_ptr<ChatSession> session, Request& session_request,
-    const std::string& model_name, const std::string& response_id,
-    int64_t created_at, const ResponseCreateParams& params,
-    const nlohmann::json& req_json) {
+    std::unique_ptr<ChatSession> session, Request& session_request, const ResponseTurn& turn,
+    ResponseLease lease, const ResponseCreateParams& params, const nlohmann::json& req_json) {
   SessionRegistration reg(ctx_.session_manager, *session);
 
   fl::Response session_response;
   session->ProcessRequest(session_request, session_response);
 
   auto [output, output_text] = ResponseConverter::FromSessionResponse(session_response);
-
-  auto response = ResponseConverter::BuildResponseObject(response_id, created_at, model_name, params,
-                                                         std::move(output), output_text, session_response.usage);
+  auto response = ResponseConverter::BuildResponseObject(turn.response_id, turn.created_at, turn.model_name, params,
+                                                         std::move(output), output_text, session_response);
 
   nlohmann::json response_json = response;
 
-  // Store if requested
   if (params.store) {
-    auto input_items = ResponseConverter::ToInputItems(req_json);
-    ctx_.response_store.Store(response_id, response_json, std::move(input_items));
-
-    // Deregister before caching — session is idle, not actively working.
-    // Must happen before CheckIn to prevent a race where another thread
-    // checks out the session while it's still registered by this guard.
-    reg.Release();
-
-    // Clear per-request streaming callback before caching. The callback
-    // captures stack-local state (SSE body, accumulators) that won't survive
-    // past this scope. Without this, a reused session would fire a stale
-    // callback into a dead stack frame.
-    session->SetStreamingCallback(nullptr);
-
-    // Cache the session for potential reuse on the next turn
-    ctx_.session_manager.CheckIn(response_id, std::move(session));
+    PublishResponse(PublishRequest{.store = ctx_.response_store,
+                                   .session_manager = ctx_.session_manager,
+                                   .logger = ctx_.logger,
+                                   .lease = lease,
+                                   .registration = reg,
+                                   .session = std::move(session),
+                                   .response_id = turn.response_id,
+                                   .model_id = turn.model_id,
+                                   .response = response_json,
+                                   .input_items = ResponseConverter::ToInputItems(req_json)});
   }
 
   return JsonResponse(Status::CODE_200, response_json);
 }
 
 std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::HandleStreaming(
-    std::unique_ptr<ChatSession> session, Request session_request,
-    const std::string& model_name, const std::string& response_id,
-    int64_t created_at, const ResponseCreateParams& params,
-    const nlohmann::json& req_json) {
+    std::unique_ptr<ChatSession> session, Request session_request, const ResponseTurn& turn,
+    ResponseLease lease, const ResponseCreateParams& params, const nlohmann::json& req_json,
+    std::unique_ptr<ActionTracker> route_tracker) {
   auto body = std::make_shared<SseStreamBody>();
+  auto stream = body->Stream();
+  auto req = std::make_shared<Request>(std::move(session_request));
+  stream->BindRequest(req);
 
-  auto initial_response = ResponseConverter::BuildInitialResponseObject(response_id, created_at, model_name, params);
+  auto initial_response =
+      ResponseConverter::BuildInitialResponseObject(turn.response_id, turn.created_at, turn.model_name, params);
 
   // IDs for the assistant message and any reasoning items are minted lazily by the streaming thread, one per item,
   // because the model may emit interleaved reasoning/visible runs and each contiguous run becomes its own
@@ -308,7 +488,6 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::HandleSt
   // visible text can start a fresh item with its own id and output_index.
 
   // Capture for background thread
-  auto body_ptr = body;
   bool should_store = params.store;
   auto& store = ctx_.response_store;
   nlohmann::json req_copy = req_json;
@@ -319,16 +498,18 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::HandleSt
 
   // Background thread is required: oatpp needs the Response returned immediately so it can
   // start writing SSE events. ProcessRequest blocks until generation completes.
-  std::thread streaming_thread([body_ptr, &logger, &session_manager,
-                                session = std::move(session),
-                                req = std::move(session_request),
-                                model_name, response_id, created_at,
-                                should_store, &store,
-                                req_copy = std::move(req_copy),
-                                params_copy = std::move(params_copy),
-                                &tracker]() mutable {
-    SessionRegistration reg(session_manager, *session);
-
+  //
+  // The lease travels into the thread: the request stays in flight until the response is committed there, so a
+  // DELETE arriving mid-stream still refuses the result.
+  tracker.Start([stream, &logger, &session_manager,
+                 session = std::move(session),
+                 req,
+                 turn,
+                 lease = std::move(lease),
+                 should_store, &store,
+                 req_copy = std::move(req_copy),
+                 params_copy = std::move(params_copy),
+                 route_tracker = std::move(route_tracker)]() mutable {
     int seq = 2;
     std::string full_text;  // concatenation of all visible runs, used for output_text in completed_response
 
@@ -349,10 +530,10 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::HandleSt
     std::vector<ResponseOutputItem> closed_items;
 
     auto push_event = [&](const std::string& event_name, const StreamEvent& ev) {
-      body_ptr->Push("event: " + event_name + "\ndata: " + nlohmann::json(ev).dump() + "\n\n");
+      stream->Push("event: " + event_name + "\ndata: " + nlohmann::json(ev).dump() + "\n\n");
     };
 
-    auto close_current = [&]() {
+    auto close_current = [&](ResponseStatus status) {
       if (!current_kind.has_value()) {
         return;
       }
@@ -370,7 +551,7 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::HandleSt
         // Emit: response.output_item.done
         ReasoningOutputItem rs;
         rs.id = current_id;
-        rs.status = ResponseStatus::kCompleted;
+        rs.status = status;
         rs.summary.push_back(ReasoningSummaryText{current_text});
 
         StreamEvent item_done;
@@ -406,7 +587,7 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::HandleSt
         ResponseOutputMessage done_msg;
         done_msg.id = current_id;
         done_msg.role = "assistant";
-        done_msg.status = ResponseStatus::kCompleted;
+        done_msg.status = status;
         done_msg.content.push_back(OutputTextContent{current_text});
 
         StreamEvent item_done;
@@ -473,7 +654,24 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::HandleSt
       push_event("response.content_part.added", part_added);
     };
 
+    auto emit_tool_call = [&](const fl::ToolCallItem& call) {
+      close_current(ResponseStatus::kCompleted);
+
+      const int output_index = next_output_index++;
+      auto output = ResponseConverter::BuildToolCallStreamOutput(call, output_index, seq);
+
+      for (const auto& event : output.events) {
+        push_event(StreamEventTypeToString(event.type), event);
+      }
+
+      closed_items.push_back(std::move(output.completed_item));
+    };
+
     try {
+      // Register inside the try so a shutdown rejection (Register throws) is reported as a stream failure
+      // instead of escaping this raw std::thread and calling std::terminate.
+      SessionRegistration reg(session_manager, *session);
+
       fl::Response bg_response;
       fl::Session::StreamingCallbackFn callback_fn = [&](flStreamingCallbackData event, void* /*user_data*/) -> int {
         fl::ItemQueue* queue = reinterpret_cast<fl::ItemQueue*>(event.item_queue);
@@ -484,7 +682,18 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::HandleSt
           return 0;
         }
 
-        assert(item->type == FOUNDRY_LOCAL_ITEM_TEXT);
+        if (item->type == FOUNDRY_LOCAL_ITEM_TOOL_CALL) {
+          emit_tool_call(static_cast<const fl::ToolCallItem&>(*item));
+          return 0;
+        }
+
+        if (item->type != FOUNDRY_LOCAL_ITEM_TEXT) {
+          logger.Log(LogLevel::Debug,
+                     fmt::format("Responses streaming: skipping non-text item type {}",
+                                 static_cast<int>(item->type)));
+          return 0;
+        }
+
         auto* text_item = static_cast<fl::TextItem*>(item.get());
 
         ItemKind incoming = (text_item->text_type == FOUNDRY_LOCAL_TEXT_ITEM_TYPE_REASONING)
@@ -493,7 +702,7 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::HandleSt
 
         // Type transition (or first segment): close the open item and open a fresh one of the new kind.
         if (!current_kind.has_value() || *current_kind != incoming) {
-          close_current();
+          close_current(ResponseStatus::kCompleted);
 
           if (incoming == ItemKind::Reasoning) {
             open_reasoning();
@@ -530,58 +739,84 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::HandleSt
 
       session->SetStreamingCallback(callback_fn);
 
-      session->ProcessRequest(req, bg_response);
-
-      // Close whatever item is still open at end-of-generation so the SSE stream is well-formed.
-      close_current();
-
-      auto completed_response = ResponseConverter::BuildResponseObject(
-          response_id, created_at, model_name, params_copy, std::move(closed_items), full_text, bg_response.usage);
-
-      StreamEvent completed;
-      completed.type = StreamEventType::kResponseCompleted;
-      completed.sequence_number = seq++;
-      completed.response = completed_response;
-      push_event("response.completed", completed);
-
-      // Store if requested
-      if (should_store) {
-        auto input_items = ResponseConverter::ToInputItems(req_copy);
-        nlohmann::json response_json = completed_response;
-        store.Store(response_id, response_json, std::move(input_items));
-
-        // Deregister before caching — see non-streaming path comment.
+      if (stream->IsDisconnected()) {
+        route_tracker->SetStatus(ActionStatus::kCanceled);
+        lease.Release();
+        stream->Finish();
         reg.Release();
-
-        // Clear per-request streaming callback before caching — see non-streaming path comment.
-        session->SetStreamingCallback(nullptr);
-
-        // Cache the session for potential reuse on the next turn
-        session_manager.CheckIn(response_id, std::move(session));
+        return;
       }
 
+      session->ProcessRequest(*req, bg_response);
+
+      // Close whatever item is still open at end-of-generation so the SSE stream is well-formed.
+      close_current(bg_response.finish_reason == FOUNDRY_LOCAL_FINISH_LENGTH
+                        ? ResponseStatus::kIncomplete
+                        : ResponseStatus::kCompleted);
+
+      auto completed_response = ResponseConverter::BuildResponseObject(
+          turn.response_id, turn.created_at, turn.model_name, params_copy, std::move(closed_items), full_text,
+          bg_response);
+
+      // The stream lock makes publication and disconnect mutually exclusive. If deletion invalidated the lease,
+      // PublishResponse throws and the stream ends with response.failed instead of claiming an unstored completion.
+      if (should_store && !stream->RunIfConnected([&] {
+            nlohmann::json response_json = completed_response;
+            PublishResponse(PublishRequest{.store = store,
+                                           .session_manager = session_manager,
+                                           .logger = logger,
+                                           .lease = lease,
+                                           .registration = reg,
+                                           .session = std::move(session),
+                                           .response_id = turn.response_id,
+                                           .model_id = turn.model_id,
+                                           .response = std::move(response_json),
+                                           .input_items = ResponseConverter::ToInputItems(req_copy)});
+          })) {
+        stream->Finish();
+        return;
+      }
+
+      const bool incomplete = completed_response.status == ResponseStatus::kIncomplete;
+      StreamEvent terminal;
+      terminal.type = incomplete ? StreamEventType::kResponseIncomplete : StreamEventType::kResponseCompleted;
+      terminal.sequence_number = seq++;
+      terminal.response = completed_response;
+      push_event(incomplete ? "response.incomplete" : "response.completed", terminal);
+
+      route_tracker->SetStatus(ActionStatus::kSuccess);
     } catch (const std::exception& ex) {
-      logger.Log(LogLevel::Error, fmt::format("Response {} failed during streaming: {}", response_id, ex.what()));
+      route_tracker->RecordException(ex);
+      logger.Log(LogLevel::Error,
+                 fmt::format("Response {} failed during streaming: {}", turn.response_id, ex.what()));
+
+      // The status line is already sent, so a rejected request can only be reported in the failure event. Keep the
+      // error code honest so the caller can tell a client mistake from a service failure.
+      const auto* request_error = dynamic_cast<const fl::Exception*>(&ex);
+      const char* error_code = request_error != nullptr ? ErrorTypeForStatus(StatusForException(*request_error))
+                                                        : "server_error";
+      if (request_error != nullptr && StatusForException(*request_error).code == Status::CODE_400.code) {
+        route_tracker->SetStatus(ActionStatus::kClientError);
+      }
 
       auto error_response = ResponseConverter::BuildFailedResponseObject(
-          response_id, created_at, model_name, params_copy,
-          "server_error", ex.what());
+          turn.response_id, turn.created_at, turn.model_name, params_copy,
+          error_code, ex.what());
 
       StreamEvent failed;
       failed.type = StreamEventType::kResponseFailed;
       failed.sequence_number = seq++;
       failed.response = error_response;
-      body_ptr->Push("event: response.failed\ndata: " + nlohmann::json(failed).dump() + "\n\n");
+      stream->Push("event: response.failed\ndata: " + nlohmann::json(failed).dump() + "\n\n");
     }
 
     // Terminal event per spec
-    body_ptr->Push("data: [DONE]\n\n");
-    body_ptr->Finish();
+    stream->Push("data: [DONE]\n\n");
+    stream->Finish();
 
-    tracker.Remove(std::this_thread::get_id());
+    // Release the lease before the tracker destroys the worker captures and untracks the thread.
+    lease.Release();
   });
-
-  tracker.Track(std::move(streaming_thread));
 
   auto response = oatpp::web::protocol::http::outgoing::Response::createShared(
       Status::CODE_200, body);
@@ -598,10 +833,12 @@ GetResponseHandler::GetResponseHandler(ServiceContext& ctx) : ctx_(ctx) {}
 
 std::shared_ptr<HttpRequestHandler::OutgoingResponse> GetResponseHandler::handle(
     const std::shared_ptr<IncomingRequest>& request) {
-  ActionTracker tracker(Action::kOpenAIResponsesGet, ctx_.telemetry);
+  ActionTracker tracker(Action::kOpenAIResponsesGet, ctx_.telemetry,
+                        InvocationContext::Direct(GetUserAgent(request)));
 
   auto id = request->getPathVariable("id");
   if (!id) {
+    tracker.SetStatus(ActionStatus::kClientError);
     return ErrorResponse(Status::CODE_400, "Missing response ID");
   }
 
@@ -609,6 +846,7 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> GetResponseHandler::handle
 
   auto response = ctx_.response_store.Get(id->c_str());
   if (!response) {
+    tracker.SetStatus(ActionStatus::kClientError);
     nlohmann::json error_body = {
         {"error", {
                       {"message", "The response '" + std::string(id->c_str()) + "' does not exist."},
@@ -633,7 +871,8 @@ ListResponsesHandler::ListResponsesHandler(ServiceContext& ctx) : ctx_(ctx) {}
 
 std::shared_ptr<HttpRequestHandler::OutgoingResponse> ListResponsesHandler::handle(
     const std::shared_ptr<IncomingRequest>& request) {
-  ActionTracker tracker(Action::kOpenAIResponsesList, ctx_.telemetry);
+  ActionTracker tracker(Action::kOpenAIResponsesList, ctx_.telemetry,
+                        InvocationContext::Direct(GetUserAgent(request)));
 
   // Parse query parameters
   auto limit_str = request->getQueryParameter("limit", "20");
@@ -656,17 +895,17 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ListResponsesHandler::hand
 
   ctx_.logger.Log(LogLevel::Debug, fmt::format("ListResponses: limit={}", limit));
 
-  auto data = ctx_.response_store.List(limit, after->c_str(), order->c_str());
+  auto page = ctx_.response_store.List(limit, after->c_str(), order->c_str());
 
   nlohmann::json result = {
       {"object", "list"},
       {"data", nlohmann::json::array()},
       {"first_id", nullptr},
       {"last_id", nullptr},
-      {"has_more", static_cast<int>(data.size()) == limit},
+      {"has_more", page.has_more},
   };
 
-  for (auto& item : data) {
+  for (auto& item : page.data) {
     result["data"].push_back(std::move(item));
   }
 
@@ -688,17 +927,23 @@ DeleteResponseHandler::DeleteResponseHandler(ServiceContext& ctx) : ctx_(ctx) {}
 
 std::shared_ptr<HttpRequestHandler::OutgoingResponse> DeleteResponseHandler::handle(
     const std::shared_ptr<IncomingRequest>& request) {
-  ActionTracker tracker(Action::kOpenAIResponsesDelete, ctx_.telemetry);
+  ActionTracker tracker(Action::kOpenAIResponsesDelete, ctx_.telemetry,
+                        InvocationContext::Direct(GetUserAgent(request)));
 
   auto id = request->getPathVariable("id");
   if (!id) {
+    tracker.SetStatus(ActionStatus::kClientError);
     return ErrorResponse(Status::CODE_400, "Missing response ID");
   }
 
   ctx_.logger.Log(LogLevel::Debug, fmt::format("DeleteResponse: responseId={}", std::string(id->c_str())));
 
-  bool deleted = ctx_.response_store.Delete(id->c_str());
-  if (!deleted) {
+  // Deleting the response also removes every retained descendant and drops their cached sessions, so deleted input
+  // cannot survive in a warm transcript after the store has purged it. Both happen inside the store's delete, which
+  // also refuses any continuation of this conversation that is generating right now.
+  auto deleted_ids = ctx_.response_store.DeleteWithDependents(id->c_str());
+  if (deleted_ids.empty()) {
+    tracker.SetStatus(ActionStatus::kClientError);
     nlohmann::json error_body = {
         {"error", {
                       {"message", "The response '" + std::string(id->c_str()) + "' does not exist."},
@@ -709,10 +954,6 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> DeleteResponseHandler::han
     };
     return JsonResponse(Status::CODE_404, error_body);
   }
-
-  // Drop any cached ChatSession keyed on this response id so it stops pinning the model.
-  // A miss here is fine — chained calls with store=false never cache.
-  ctx_.session_manager.EvictCached(id->c_str());
 
   nlohmann::json result = {
       {"id", std::string(id->c_str())},
@@ -733,10 +974,12 @@ GetInputItemsHandler::GetInputItemsHandler(ServiceContext& ctx) : ctx_(ctx) {}
 
 std::shared_ptr<HttpRequestHandler::OutgoingResponse> GetInputItemsHandler::handle(
     const std::shared_ptr<IncomingRequest>& request) {
-  ActionTracker tracker(Action::kOpenAIResponsesGetInputItems, ctx_.telemetry);
+  ActionTracker tracker(Action::kOpenAIResponsesGetInputItems, ctx_.telemetry,
+                        InvocationContext::Direct(GetUserAgent(request)));
 
   auto id = request->getPathVariable("id");
   if (!id) {
+    tracker.SetStatus(ActionStatus::kClientError);
     return ErrorResponse(Status::CODE_400, "Missing response ID");
   }
 
@@ -745,6 +988,7 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> GetInputItemsHandler::hand
   // Check that response exists
   auto response = ctx_.response_store.Get(id->c_str());
   if (!response) {
+    tracker.SetStatus(ActionStatus::kClientError);
     nlohmann::json error_body = {
         {"error", {
                       {"message", "The response '" + std::string(id->c_str()) + "' does not exist."},

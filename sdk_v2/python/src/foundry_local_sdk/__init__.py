@@ -10,11 +10,12 @@ from foundry_local_sdk.version import __version__
 from foundry_local_sdk.logging_helper import LogLevel
 from foundry_local_sdk.configuration import Configuration
 from foundry_local_sdk.foundry_local_manager import FoundryLocalManager
-from foundry_local_sdk.catalog import Catalog
+from foundry_local_sdk.catalog import Catalog, CatalogType
 from foundry_local_sdk.imodel import IModel
 from foundry_local_sdk.ep_types import EpInfo, EpDownloadResult
 from foundry_local_sdk.model_info import (
     ModelInfo,
+    ModelInfoBuilder,
     PromptTemplate,
     Runtime,
     Parameter,
@@ -41,8 +42,25 @@ from foundry_local_sdk.items import (
     TensorDataType,
 )
 from foundry_local_sdk.session_types import (
+    ChoiceDecisionAnswer,
+    ChoiceDecisionQuestion,
+    DecisionAnswer,
+    DecisionQuestion,
+    DecisionQuestionType,
+    DecisionRequest,
+    DecisionResult,
+    DecisionUsage,
     FinishReason,
+    JSONValue,
+    NoulDecisionAnswer,
+    NoulDecisionQuestion,
+    RankedCandidate,
+    RankingRequest,
+    RankingResult,
     RequestOptions,
+    RequestPreflightResult,
+    ScoreDecisionAnswer,
+    ScoreDecisionQuestion,
     SearchOptions,
     TokenUsage,
     ToolChoice,
@@ -50,7 +68,15 @@ from foundry_local_sdk.session_types import (
 from foundry_local_sdk.item_queue import ItemQueue
 from foundry_local_sdk.request import Request
 from foundry_local_sdk.response import Response
-from foundry_local_sdk.session import Session, ChatSession, AudioSession, EmbeddingsSession, StreamingResponse
+from foundry_local_sdk.session import (
+    AudioSession,
+    ChatSession,
+    DecisionSession,
+    EmbeddingsSession,
+    RankingSession,
+    Session,
+    StreamingResponse,
+)
 
 _logger = logging.getLogger(__name__)
 _logger.setLevel(logging.WARNING)
@@ -73,9 +99,11 @@ __all__ = [
     "Configuration",
     "FoundryLocalManager",
     "Catalog",
+    "CatalogType",
     "IModel",
     "Model",
     "ModelInfo",
+    "ModelInfoBuilder",
     "PromptTemplate",
     "Runtime",
     "Parameter",
@@ -102,9 +130,26 @@ __all__ = [
     "TensorDataType",
     "ItemQueue",
     "FinishReason",
+    "JSONValue",
+    "DecisionQuestion",
+    "NoulDecisionQuestion",
+    "ChoiceDecisionQuestion",
+    "ScoreDecisionQuestion",
+    "DecisionQuestionType",
+    "DecisionAnswer",
+    "NoulDecisionAnswer",
+    "ChoiceDecisionAnswer",
+    "ScoreDecisionAnswer",
+    "DecisionUsage",
+    "RankingRequest",
+    "RankedCandidate",
+    "RankingResult",
+    "DecisionRequest",
+    "DecisionResult",
     "TokenUsage",
     "SearchOptions",
     "RequestOptions",
+    "RequestPreflightResult",
     "ToolChoice",
     "Request",
     "Response",
@@ -112,5 +157,7 @@ __all__ = [
     "ChatSession",
     "AudioSession",
     "EmbeddingsSession",
+    "RankingSession",
+    "DecisionSession",
     "StreamingResponse",
 ]

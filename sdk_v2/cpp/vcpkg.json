@@ -2,28 +2,35 @@
   "name": "foundry-local",
   "version-semver": "0.1.0",
   "description": "Foundry Local C++ SDK",
-  "builtin-baseline": "256acc64012b23a13041d8705805e1f23b43a024",
+  "builtin-baseline": "65886d79ccce671dc24ffbf9a348836beacb7f6f",
   "dependencies": [
-    "azure-storage-blobs-cpp",
+    "azure-identity-cpp",
     {
       "name": "azure-core-cpp",
       "default-features": false,
-      "features": ["winhttp"],
-      "platform": "windows & !uwp"
-    },
-    {
-      "name": "azure-core-cpp",
-      "default-features": false,
-      "features": ["curl"],
+      "features": [
+        "curl"
+      ],
       "platform": "!windows | uwp"
     },
-    "ms-gsl",
+    {
+      "name": "azure-core-cpp",
+      "default-features": false,
+      "features": [
+        "winhttp"
+      ],
+      "platform": "windows & !uwp"
+    },
+    "azure-storage-blobs-cpp",
+    {
+      "name": "libarchive",
+      "default-features": false
+    },
     "nlohmann-json",
-    "spdlog"
-  ],
-  "overrides": [
-    { "name": "nlohmann-json", "version": "3.11.3" },
-    { "name": "oatpp", "version": "1.3.0" }
+    "jsoncons",
+    "spdlog",
+    "z4kn4fein-semver",
+    "zlib"
   ],
   "features": {
     "service": {
@@ -32,15 +39,46 @@
         "oatpp"
       ]
     },
+    "telemetry": {
+      "description": "Build with 1DS (cpp-client-telemetry) telemetry uploads",
+      "dependencies": [
+        {
+          "name": "cpp-client-telemetry",
+          "default-features": false,
+          "features": [
+            "curl-openssl",
+            "minimal-sqlite",
+            "no-logging"
+          ],
+          "platform": "!uwp"
+        }
+      ]
+    },
     "tests": {
       "description": "Build unit tests",
       "dependencies": [
-        "gtest",
         {
           "name": "cpp-httplib",
-          "features": ["openssl"]
-        }
+          "features": [
+            "openssl"
+          ]
+        },
+        "gtest"
       ]
     }
-  }
+  },
+  "overrides": [
+    {
+      "name": "cpp-client-telemetry",
+      "version": "3.10.309.1"
+    },
+    {
+      "name": "nlohmann-json",
+      "version": "3.11.3"
+    },
+    {
+      "name": "oatpp",
+      "version": "1.3.1"
+    }
+  ]
 }

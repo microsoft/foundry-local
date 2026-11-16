@@ -9,6 +9,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <foundry_local/foundry_local_c.h>
@@ -23,6 +24,7 @@ struct OrtEnv;
 namespace fl {
 
 class ILogger;
+class ITelemetry;
 
 /// Interface for detecting available hardware devices and execution providers.
 class IEpDetector {
@@ -61,6 +63,9 @@ class IEpDetector {
   /// Whether an EP download/registration operation is currently in progress.
   /// Default: false.
   virtual bool IsDownloadInProgress() const { return false; }
+
+  /// Prepare the registered EP for model loading.
+  virtual bool PrepareForModelLoad(std::string_view /*ep_name*/) { return true; }
 };
 
 /// Real EP detector that orchestrates bootstrappers for EP discovery and registration.
@@ -73,7 +78,7 @@ class EpDetector : public IEpDetector {
   /// @param logger  Logger instance.
   EpDetector(const OrtApi& ort_api, OrtEnv& ort_env,
              std::vector<std::unique_ptr<IEpBootstrapper>> bootstrappers,
-             ILogger& logger);
+             ILogger& logger, ITelemetry& telemetry);
   ~EpDetector() override = default;
 
   // Non-copyable, non-movable (owns bootstrappers and mutex state)
@@ -86,12 +91,14 @@ class EpDetector : public IEpDetector {
   EpDownloadResult DownloadAndRegisterEps(const std::vector<std::string>* names,
                                           const IEpBootstrapper::ProgressCallback& progress_cb) override;
   bool IsDownloadInProgress() const override;
+  bool PrepareForModelLoad(std::string_view ep_name) override;
 
  private:
   const OrtApi& ort_api_;
   OrtEnv& ort_env_;
   std::vector<std::unique_ptr<IEpBootstrapper>> bootstrappers_;
   ILogger& logger_;
+  ITelemetry& telemetry_;
   std::mutex download_mutex_;
   std::atomic<bool> download_in_progress_{false};
   mutable std::mutex cache_mutex_;

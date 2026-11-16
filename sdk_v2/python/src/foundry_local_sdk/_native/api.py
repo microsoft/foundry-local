@@ -16,8 +16,9 @@ import os
 from foundry_local_sdk._native.lib_loader import find_library, prepare_native_dependencies
 from foundry_local_sdk.exception import FoundryLocalException
 
-# FOUNDRY_LOCAL_API_VERSION = 1 (from foundry_local_c.h)
-_FOUNDRY_LOCAL_API_VERSION: int = 1
+# Function tables negotiate separately from versioned payload layouts, which remain at v2.
+_FOUNDRY_LOCAL_API_VERSION: int = 4
+_MINIMUM_API_VERSION: int = 2
 
 _lib_path = find_library()
 
@@ -73,10 +74,13 @@ class _Api:
     """
 
     def __init__(self) -> None:
-        root_ptr = _lib.FoundryLocalGetApi(_FOUNDRY_LOCAL_API_VERSION)
+        for self.api_version in range(_FOUNDRY_LOCAL_API_VERSION, _MINIMUM_API_VERSION - 1, -1):
+            root_ptr = _lib.FoundryLocalGetApi(self.api_version)
+            if root_ptr != ffi.NULL:
+                break
         if root_ptr == ffi.NULL:
             raise FoundryLocalException(
-                f"FoundryLocalGetApi({_FOUNDRY_LOCAL_API_VERSION}) returned NULL — "
+                f"FoundryLocalGetApi({self.api_version}) returned NULL — "
                 "library version mismatch or corrupt binary.",
                 error_code=0,
             )

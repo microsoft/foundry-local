@@ -19,6 +19,9 @@
 		"dev": "vite dev",
 		"build": "vite build",
 		"preview": "vite preview",
+		"test:a11y": "node --test test/accessibility.test.mjs",
+		"test:cli": "node --test test/cli-release.test.mjs",
+		"test:privacy": "node --test test/cookie-consent.test.mjs",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"format": "prettier --write .",
@@ -26,7 +29,7 @@
 	},
 	"devDependencies": {
 		"@sveltejs/adapter-vercel": "^6.3.3",
-		"@sveltejs/kit": "^2.60.1",
+		"@sveltejs/kit": "^2.70.2",
 		"@sveltejs/vite-plugin-svelte": "^7.1.2",
 		"@tailwindcss/postcss": "^4.2.2",
 		"@tailwindcss/typography": "^0.5.19",
@@ -48,10 +51,13 @@
 		"tailwindcss": "^4.2.2",
 		"tailwindcss-animate": "^1.0.7",
 		"typescript": "^5.9.3",
-		"vite": "^8.0.16"
+		"vite": "^8.3.8"
 	},
 	"dependencies": {
 		"@vercel/analytics": "^2.0.1"
+	},
+	"overrides": {
+		"cookie": "^0.7.0"
 	},
 	"keywords": [
 		"microsoft",

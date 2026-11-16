@@ -17,23 +17,7 @@ using namespace fl;
 
 namespace {
 
-class TempDir {
- public:
-  TempDir() {
-    path_ = fl::test::MakeUniqueTempPath("fl_dlstate_test_");
-    fs::create_directories(path_);
-  }
-
-  ~TempDir() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  const fs::path& path() const { return path_; }
-
- private:
-  fs::path path_;
-};
+using fl::test::TempPath;
 
 constexpr int64_t kBlobSize = 20 * 1024 * 1024;  // 20 MiB
 constexpr int32_t kChunkSize = 2 * 1024 * 1024;  // 2 MiB
@@ -48,7 +32,7 @@ TEST(BlobDownloadStateTest, GetStateFilePathAppendsDlstate) {
 }
 
 TEST(BlobDownloadStateTest, CreateNewInitializesEmptyBitmap) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   auto s = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, kNumChunks);
   ASSERT_NE(s, nullptr);
@@ -64,7 +48,7 @@ TEST(BlobDownloadStateTest, CreateNewInitializesEmptyBitmap) {
 }
 
 TEST(BlobDownloadStateTest, MarkChunkCompleteUpdatesBitmapAndCounter) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   auto s = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, kNumChunks);
   s->MarkChunkComplete(3);
@@ -76,7 +60,7 @@ TEST(BlobDownloadStateTest, MarkChunkCompleteUpdatesBitmapAndCounter) {
 }
 
 TEST(BlobDownloadStateTest, MarkChunkCompleteIsIdempotent) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   auto s = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, kNumChunks);
   s->MarkChunkComplete(5);
@@ -86,7 +70,7 @@ TEST(BlobDownloadStateTest, MarkChunkCompleteIsIdempotent) {
 }
 
 TEST(BlobDownloadStateTest, CalculateDownloadedSizeAccountsForPartialFinalChunk) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   constexpr int64_t kOddBlobSize = 4 * 1024 * 1024 + 17;  // 3 chunks of 2 MiB; last chunk is a partial 17 bytes
   constexpr int32_t kOddNumChunks = 3;
@@ -99,7 +83,7 @@ TEST(BlobDownloadStateTest, CalculateDownloadedSizeAccountsForPartialFinalChunk)
 }
 
 TEST(BlobDownloadStateTest, GetPendingChunksReturnsGaps) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   auto s = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, kNumChunks);
   for (int32_t i : {0, 1, 2, 5, 7}) {
@@ -111,13 +95,15 @@ TEST(BlobDownloadStateTest, GetPendingChunksReturnsGaps) {
 }
 
 TEST(BlobDownloadStateTest, SaveAndLoadRoundTrip) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   {
     auto s = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, kNumChunks);
     for (int32_t i : {0, 2, 4, 6, 8}) {
+      s->chunk_md5[static_cast<size_t>(i)].fill(static_cast<uint8_t>(i + 1));
       s->MarkChunkComplete(i);
     }
+    s->etag = "\"blob-etag\"";
     s->SaveState(fl::test::NullLog());
   }
   auto loaded = BlobDownloadState::LoadState("blob", local, kBlobSize, kChunkSize, kNumChunks,
@@ -125,8 +111,10 @@ TEST(BlobDownloadStateTest, SaveAndLoadRoundTrip) {
   ASSERT_NE(loaded, nullptr);
   EXPECT_EQ(loaded->completed_count, 5);
   EXPECT_EQ(loaded->highest_completed_chunk, 8);
+  EXPECT_EQ(loaded->etag, "\"blob-etag\"");
   for (int32_t i : {0, 2, 4, 6, 8}) {
     EXPECT_TRUE(loaded->IsChunkComplete(i)) << "chunk " << i;
+    EXPECT_EQ(loaded->chunk_md5[static_cast<size_t>(i)][0], i + 1);
   }
   for (int32_t i : {1, 3, 5, 7, 9}) {
     EXPECT_FALSE(loaded->IsChunkComplete(i)) << "chunk " << i;
@@ -136,7 +124,7 @@ TEST(BlobDownloadStateTest, SaveAndLoadRoundTrip) {
 }
 
 TEST(BlobDownloadStateTest, SaveStateAdvancesBitmapByteAlignedStart) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   // Use a large enough total that whole-word advance is meaningful.
   constexpr int32_t kBigNumChunks = 200;
@@ -146,6 +134,7 @@ TEST(BlobDownloadStateTest, SaveStateAdvancesBitmapByteAlignedStart) {
   for (int32_t i = 0; i < 80; ++i) {
     s->MarkChunkComplete(i);
   }
+
   s->SaveState(fl::test::NullLog());
   // 64 bits = 1 full word; next 16 bits in word 1. Aligned start lands on
   // 80 (multiple of 8).
@@ -170,7 +159,7 @@ TEST(BlobDownloadStateTest, SaveStateAdvancesBitmapByteAlignedStart) {
 // previously accumulated +64 per word onto the unaligned base and overshot by
 // (start % 64), silently marking never-downloaded chunks complete on reload.
 TEST(BlobDownloadStateTest, SaveStateFromUnalignedStartDoesNotMarkPendingComplete) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   constexpr int32_t kBigNumChunks = 200;
   constexpr int64_t kBigBlobSize = static_cast<int64_t>(kBigNumChunks) * kChunkSize;
@@ -207,21 +196,70 @@ TEST(BlobDownloadStateTest, SaveStateFromUnalignedStartDoesNotMarkPendingComplet
   EXPECT_EQ(pending.front(), 65);
 }
 
+TEST(BlobDownloadStateTest, InvalidationReopensImplicitPrefixAndSurvivesReload) {
+  auto dir = TempPath::CreateTempDir();
+  const auto local = dir.path() / "blob.bin";
+  auto state = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, kNumChunks);
+  for (int32_t i = 0; i < kNumChunks; ++i) {
+    state->MarkChunkComplete(i);
+  }
+
+  ASSERT_TRUE(state->SaveState(fl::test::NullLog()));
+  state->MarkChunkIncomplete(2);
+  state->MarkChunkIncomplete(9);
+  ASSERT_TRUE(state->SaveState(fl::test::NullLog()));
+
+  auto loaded = BlobDownloadState::LoadState("blob", local, kBlobSize, kChunkSize, kNumChunks, fl::test::NullLog());
+  ASSERT_NE(loaded, nullptr);
+  EXPECT_EQ(loaded->GetPendingChunks(), (std::vector<int32_t>{2, 9}));
+  EXPECT_EQ(loaded->completed_count, 8);
+  EXPECT_EQ(loaded->highest_completed_chunk, 8);
+}
+
+TEST(BlobDownloadStateTest, RejectsLegacyStateWithoutChecksums) {
+  auto dir = TempPath::CreateTempDir();
+  const auto local = dir.path() / "blob.bin";
+  auto state = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, kNumChunks);
+  ASSERT_TRUE(state->SaveState(fl::test::NullLog()));
+  {
+    std::fstream file(BlobDownloadState::GetStateFilePath(local), std::ios::binary | std::ios::in | std::ios::out);
+    file.seekp(4);
+    file.put(1);
+  }
+
+  EXPECT_EQ(BlobDownloadState::LoadState("blob", local, kBlobSize, kChunkSize, kNumChunks, fl::test::NullLog()), nullptr);
+}
+
+TEST(BlobDownloadStateTest, RejectsTruncatedChecksumsAndInconsistentCompletionCount) {
+  auto dir = TempPath::CreateTempDir();
+  const auto local = dir.path() / "blob.bin";
+  auto state = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, kNumChunks);
+  state->MarkChunkComplete(0);
+  ASSERT_TRUE(state->SaveState(fl::test::NullLog()));
+  const auto sidecar = BlobDownloadState::GetStateFilePath(local);
+  fs::resize_file(sidecar, fs::file_size(sidecar) - 1);
+  EXPECT_EQ(BlobDownloadState::LoadState("blob", local, kBlobSize, kChunkSize, kNumChunks, fl::test::NullLog()), nullptr);
+
+  state->completed_count = 2;
+  ASSERT_TRUE(state->SaveState(fl::test::NullLog()));
+  EXPECT_EQ(BlobDownloadState::LoadState("blob", local, kBlobSize, kChunkSize, kNumChunks, fl::test::NullLog()), nullptr);
+}
+
 TEST(BlobDownloadStateTest, LoadStateReturnsNullWhenFileMissing) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   auto s = BlobDownloadState::LoadState("blob", local, kBlobSize, kChunkSize, kNumChunks, fl::test::NullLog());
   EXPECT_EQ(s, nullptr);
 }
 
 TEST(BlobDownloadStateTest, LoadStateRejectsBadMagic) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   auto sidecar = BlobDownloadState::GetStateFilePath(local);
   {
     std::ofstream f(sidecar, std::ios::binary);
-    f << "ZZZZ";  // wrong magic
-    f.put(static_cast<char>(0));  // version
+    f << "ZZZZ";                            // wrong magic
+    f.put(static_cast<char>(0));            // version
     for (int i = 0; i < 64; ++i) f.put(0);  // padding
   }
   auto s = BlobDownloadState::LoadState("blob", local, kBlobSize, kChunkSize, kNumChunks, fl::test::NullLog());
@@ -229,7 +267,7 @@ TEST(BlobDownloadStateTest, LoadStateRejectsBadMagic) {
 }
 
 TEST(BlobDownloadStateTest, LoadStateRejectsBlobSizeMismatch) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   {
     auto s = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, kNumChunks);
@@ -243,7 +281,7 @@ TEST(BlobDownloadStateTest, LoadStateRejectsBlobSizeMismatch) {
 }
 
 TEST(BlobDownloadStateTest, LoadStateRejectsChunkSizeMismatch) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   {
     auto s = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, kNumChunks);
@@ -256,7 +294,7 @@ TEST(BlobDownloadStateTest, LoadStateRejectsChunkSizeMismatch) {
 }
 
 TEST(BlobDownloadStateTest, LoadStateRejectsTotalChunksMismatch) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   {
     auto s = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, kNumChunks);
@@ -269,7 +307,7 @@ TEST(BlobDownloadStateTest, LoadStateRejectsTotalChunksMismatch) {
 }
 
 TEST(BlobDownloadStateTest, DeleteStateRemovesSidecar) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   {
     auto s = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, kNumChunks);
@@ -284,7 +322,7 @@ TEST(BlobDownloadStateTest, DeleteStateRemovesSidecar) {
 }
 
 TEST(BlobDownloadStateTest, IsCompleteFlipsTrueWhenAllChunksMarked) {
-  TempDir d;
+  auto d = TempPath::CreateTempDir();
   auto local = d.path() / "blob.bin";
   auto s = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, kNumChunks);
   for (int32_t i = 0; i < kNumChunks; ++i) {

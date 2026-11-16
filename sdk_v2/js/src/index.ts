@@ -4,9 +4,19 @@ export { FoundryLocalManager } from "./foundryLocalManager.js";
 export type { FoundryLocalConfig } from "./configuration.js";
 export { Catalog } from "./catalog.js";
 export { Model } from "./model.js";
-export type { IModel } from "./imodel.js";
+export {
+  MutableModelInfo,
+  MutableModelInfo as ModelInfoBuilder,
+  ModelInfoIntProperty,
+  ModelInfoStringProperty,
+} from "./modelInfo.js";
 export type {
-  DeviceType,
+  ModelInfoIntProperty as ModelInfoIntPropertyKey,
+  ModelInfoStringProperty as ModelInfoStringPropertyKey,
+} from "./modelInfo.js";
+export type { IModel } from "./imodel.js";
+export { CatalogType, DeviceType } from "./types.js";
+export type {
   EpDownloadResult,
   EpInfo,
   ModelInfo,
@@ -18,9 +28,25 @@ export type {
   ToolChoice,
 } from "./types.js";
 
+/**
+ * @deprecated Use ChatSession instead. The OpenAI direct client will be removed at the end of 2026.
+ * OpenAI types remain supported for the web-server path.
+ */
 export { ChatClient, ChatClientSettings } from "./openai/chatClient.js";
+/**
+ * @deprecated Use AudioSession instead. The OpenAI direct client will be removed at the end of 2026.
+ * OpenAI types remain supported for the web-server path.
+ */
 export { AudioClient, AudioClientSettings } from "./openai/audioClient.js";
+/**
+ * @deprecated Use EmbeddingsSession instead. The OpenAI direct client will be removed at the end of 2026.
+ * OpenAI types remain supported for the web-server path.
+ */
 export { EmbeddingClient } from "./openai/embeddingClient.js";
+/**
+ * @deprecated Use AudioSession streaming instead. The OpenAI direct client will be removed at the end of 2026.
+ * OpenAI types remain supported for the web-server path.
+ */
 export {
   LiveAudioTranscriptionOptions,
   LiveAudioTranscriptionSession,
@@ -38,10 +64,31 @@ export {
   ChatSession,
   EmbeddingsSession,
   AudioSession,
+  RankingSession,
+  DecisionSession,
+  TypedDecisionSession,
   type ToolDefinition,
+  type ToolKind,
   type StreamOptions,
   type StreamingResponse,
+  type RequestPreflightResult,
 } from "./session.js";
+export type {
+  DecisionAnswer,
+  DecisionQuestion,
+  DecisionQuestionType,
+  DecisionRequest,
+  DecisionResult,
+  RankedCandidate,
+  RankingRequest,
+  RankingResult,
+  StructuredValue,
+  TypedDecisionAnswer,
+  TypedDecisionQuestion,
+  TypedDecisionQuestionType,
+  TypedDecisionRequest,
+  TypedDecisionResult,
+} from "./non-generative.js";
 export { Request, type RequestOptions, type RequestToolChoice, type SearchOptions } from "./request.js";
 export type { Response, FinishReason, TokenUsage } from "./response.js";
 export { ItemQueue } from "./item-queue.js";

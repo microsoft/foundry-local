@@ -4,11 +4,60 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_set>
+#include <vector>
 
 namespace fl {
+
+inline bool IsJsonWithinDepthLimit(std::string_view source, std::size_t max_depth) {
+  std::size_t depth = 0;
+  bool quoted = false;
+  bool escaped = false;
+  for (const char c : source) {
+    if (quoted) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        quoted = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      quoted = true;
+    } else if (c == '{' || c == '[') {
+      if (++depth > max_depth) {
+        return false;
+      }
+    } else if ((c == '}' || c == ']') && depth > 0) {
+      --depth;
+    }
+  }
+  return true;
+}
+
+/// Preserve declaration order and reject ambiguous objects before DOM parsing can overwrite their duplicate keys.
+inline nlohmann::ordered_json ParseJsonStrict(std::string_view source) {
+  using Json = nlohmann::ordered_json;
+  std::vector<std::unordered_set<std::string>> objects;
+  return Json::parse(source, [&](int, Json::parse_event_t event, Json& value) {
+    if (event == Json::parse_event_t::object_start) {
+      objects.emplace_back();
+    } else if (event == Json::parse_event_t::object_end) {
+      objects.pop_back();
+    } else if (event == Json::parse_event_t::key &&
+               !objects.back().insert(value.get<std::string>()).second) {
+      throw Json::parse_error::create(101, 0, "Duplicate JSON object member: " + value.dump(), &value);
+    }
+    return true;
+  });
+}
 
 /// Generic optional field extraction from JSON.
 /// Extracts the value at `key` if present and non-null.

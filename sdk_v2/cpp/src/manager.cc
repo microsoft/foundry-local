@@ -7,23 +7,34 @@
 #include <ort_genai_c.h>
 
 #include <atomic>
-#include <set>
+#include <DebugEvents.hpp>
+#include <charconv>
+#include <limits>
 #include <string_view>
 
 #include "catalog.h"
 #include "catalog/azure_model_catalog.h"
+#include "catalog/local_model_catalog.h"
+#include "catalog/azure_registry_catalog.h"
 #include "download/download_manager.h"
+#if FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS
 #include "ep_detection/cuda_ep_bootstrapper.h"
+#endif
 #include "ep_detection/ep_detector.h"
 #include "ep_detection/ep_types.h"
 #include "ep_detection/runtime_version_info.h"
+#if FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS
 #include "ep_detection/webgpu_ep_bootstrapper.h"
+#endif
 #include "exception.h"
 #include "inferencing/model_load_manager.h"
 #include "inferencing/session/session_manager.h"
 #include "spdlog_logger.h"
 #include "telemetry/telemetry_action_tracker.h"
-#include "telemetry/telemetry_logger.h"
+#include "telemetry/one_ds_telemetry.h"
+#include "telemetry/telemetry_environment.h"
+#include "telemetry/telemetry_metadata.h"
+#include "util/process_shutdown.h"
 #include "util/string_utils.h"
 #include "utils.h"
 
@@ -65,6 +76,21 @@ bool IsAdditionalOptionEnabled(const Configuration& config, const std::string& o
   return it != config.additional_options.cend() && IsTruthyConfigValue(it->second);
 }
 
+uint64_t UnsignedAdditionalOption(const Configuration& config,
+                                  const std::string& name,
+                                  uint64_t fallback) {
+  const auto found = config.additional_options.find(name);
+  if (found == config.additional_options.end()) return fallback;
+  uint64_t value{};
+  const auto& text = found->second;
+  const auto [end, error] =
+      std::from_chars(text.data(), text.data() + text.size(), value);
+  if (error != std::errc{} || end != text.data() + text.size() || !value)
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, name,
+             " must be a positive integer");
+  return value;
+}
+
 OrtLoggingLevel GetDefaultOrtLoggingLevel(bool genai_verbose_logging_enabled) {
   // If someone explicitly enables ORTGENAI_ORT_VERBOSE_LOGGING, treat this as
   // a debug scenario and default ORT logging to verbose as well.
@@ -88,12 +114,8 @@ LogLevel MapOrtLogLevel(OrtLoggingLevel severity) {
   }
 }
 
-void ORT_API_CALL OrtLogCallback(void* /*logger_param*/,
-                                 OrtLoggingLevel severity,
-                                 const char* category,
-                                 const char* logid,
-                                 const char* code_location,
-                                 const char* message) {
+void ORT_API_CALL OrtLogCallback(void* /*logger_param*/, OrtLoggingLevel severity, const char* category,
+                                 const char* logid, const char* code_location, const char* message) {
   auto* logger = s_ort_logger.load(std::memory_order_acquire);
   if (logger == nullptr) {
     return;
@@ -161,24 +183,80 @@ void SetOgaLogCallback(ILogger* logger) {
     return;
   }
 
+  if (logger == nullptr) {
+    OgaDestroyResult(result);
+    s_oga_logger.store(nullptr, std::memory_order_release);
+    return;
+  }
+
   const char* err = OgaResultGetError(result);
   std::string err_msg = err ? err : "unknown";
   OgaDestroyResult(result);
 
-  if (logger != nullptr) {
-    logger->Log(LogLevel::Warning, "Failed to set GenAI log callback: " + err_msg);
-    s_oga_logger.store(nullptr, std::memory_order_release);
-  }
+  logger->Log(LogLevel::Warning, "Failed to set GenAI log callback: " + err_msg);
+  s_oga_logger.store(nullptr, std::memory_order_release);
 }
 
 }  // namespace
 
 std::mutex Manager::s_mutex_;
-std::unique_ptr<Manager> Manager::s_instance_;
+Manager::InstanceOwner* Manager::s_owner_ = nullptr;
+bool Manager::s_destroyed_ = false;
 
-Manager::Manager(const Configuration& config)
-    : config_(config) {
+struct Manager::InstanceOwner {
+  explicit InstanceOwner(std::unique_ptr<Manager> initial_instance) : instance(std::move(initial_instance)) {
+    // Prime the mutex even when the first Manager suppresses telemetry and a later Create enables it.
+    // An empty diagnostic source starts no uploader and emits no collector event.
+    ::Microsoft::Applications::Events::DebugEventSource source;
+    source.DispatchEvent({});
+  }
+
+  ~InstanceOwner() {
+    // DLL process detach runs after Windows terminates other threads, which may still own our locks.
+    // Leave the Manager and its workers to process reclamation; ordinary Destroy/FreeLibrary still clean up.
+    if (IsDllShutdownInProgress()) {
+      (void)instance.release();
+      return;
+    }
+
+    std::lock_guard<std::mutex> lock(s_mutex_);
+    s_destroyed_ = true;
+    instance.reset();
+    s_owner_ = nullptr;
+  }
+
+  std::unique_ptr<Manager> instance;
+};
+
+void Manager::PrepareOrtEnvironment() {
+#ifdef _WIN32
+  // Temporary workaround until our ORT core and EP bundles include microsoft/onnxruntime#33291.
+  // Suppress uploader initialization before any ORT/GenAI calls, including in subsequently loaded EP libraries.
+  if (!::SetEnvironmentVariableW(L"ORT_DISABLE_TELEMETRY", L"1")) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
+             fmt::format("Failed to disable ORT telemetry (Windows error {}).", ::GetLastError()));
+  }
+#endif
+}
+
+Manager::Manager(const Configuration& config) : config_(config) {
   config_.Validate();
+  const auto non_generative_memory_budget_bytes =
+      UnsignedAdditionalOption(
+          config_, "NonGenerativeMemoryBudgetBytes",
+          (std::numeric_limits<uint64_t>::max)());
+  const auto non_generative_readiness_concurrency =
+      UnsignedAdditionalOption(
+          config_, "NonGenerativeReadinessConcurrency", 1);
+  if (non_generative_readiness_concurrency >
+      (std::numeric_limits<size_t>::max)())
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
+             "NonGenerativeReadinessConcurrency exceeds size_t");
+  PrepareOrtEnvironment();
+
+  const auto user_agent = config_.additional_options.find("UserAgent");
+  SetDefaultUserAgent(user_agent == config_.additional_options.end() ? std::string_view{}
+                                                                     : std::string_view(user_agent->second));
 
   const bool genai_verbose_logging = IsGenAIVerboseLoggingEnabled();
   const auto logger_level = genai_verbose_logging ? LogLevel::Verbose : config_.log_level;
@@ -194,8 +272,6 @@ Manager::Manager(const Configuration& config)
   CheckSslCertSetup(*logger_);
 #endif
 
-  // Build the EP registration callback. When a bootstrapper successfully
-  // prepares an EP, this callback registers it with ORT via the C API.
   // OrtEnv is a singleton — CreateEnv returns the existing instance if GenAI
   // (or any other ORT consumer) already created one, with a bumped refcount.
   // We own one refcount and release it (plus unregister each EP we registered)
@@ -218,84 +294,122 @@ Manager::Manager(const Configuration& config)
 
   LogRuntimeVersions(*logger_);
 
-  EpRegistrationCallback register_ep = [this, &log = *logger_](
-                                           const std::string& registration_name,
-                                           const std::filesystem::path& library_path) -> bool {
-    OrtStatus* status = ort_api_->RegisterExecutionProviderLibrary(
-        ort_env_, registration_name.c_str(), library_path.c_str());
+#if FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS
+  // Build the EP registration callback. When a bootstrapper successfully
+  // prepares an EP, this callback registers it with ORT via the C API.
+  EpRegistrationCallback register_ep = [this, &log = *logger_](const std::string& registration_name,
+                                                               const std::filesystem::path& library_path) -> bool {
+    OrtStatus* status =
+        ort_api_->RegisterExecutionProviderLibrary(ort_env_, registration_name.c_str(), library_path.c_str());
     if (status != nullptr) {
       const char* msg = ort_api_->GetErrorMessage(status);
-      log.Log(LogLevel::Warning,
-              std::string("EP registration: RegisterExecutionProviderLibrary failed for '") +
-                  registration_name + "': " + (msg ? msg : "unknown"));
+      log.Log(LogLevel::Warning, std::string("EP registration: RegisterExecutionProviderLibrary failed for '") +
+                                     registration_name + "': " + (msg ? msg : "unknown"));
       ort_api_->ReleaseStatus(status);
       return false;
     }
 
     registered_ep_libraries_.push_back(registration_name);
+    if (registration_name == "Foundry.WebGPU") {
+      constexpr std::string_view oga_registration_name =
+          "WebGpuExecutionProvider";
+      try {
+        OgaRegisterExecutionProviderLibrary(oga_registration_name.data(),
+                                            library_path.string().c_str());
+        oga_registered_ep_libraries_.emplace_back(oga_registration_name);
+      } catch (const std::exception& error) {
+        OrtStatus* unregister_status =
+            ort_api_->UnregisterExecutionProviderLibrary(
+                ort_env_, registration_name.c_str());
+        if (unregister_status != nullptr)
+          ort_api_->ReleaseStatus(unregister_status);
+        registered_ep_libraries_.pop_back();
+        log.Log(LogLevel::Warning,
+                std::string("EP registration: ORT GenAI registration failed for '") +
+                    registration_name + "': " + error.what());
+        return false;
+      }
+    }
 
     auto version = GetEpVersion(*ort_api_, *ort_env_, registration_name);
-    log.Log(LogLevel::Information,
-            std::string("EP registration: '") + registration_name +
-                "' registered successfully (library=" + library_path.string() +
-                ", version=" + version + ")");
+    log.Log(LogLevel::Information, std::string("EP registration: '") + registration_name +
+                                       "' registered successfully (library=" + library_path.string() +
+                                       ", version=" + version + ")");
     return true;
   };
+#endif
 
   // Discover bootstrappers from available EP sources
   std::vector<std::unique_ptr<IEpBootstrapper>> bootstrappers;
 
-  // Detected once and reused below for both the WinML-catalog skip-list and the
-  // Foundry CUDA bootstrapper. HasNvidiaGpu() shells out to nvidia-smi, so caching
-  // the result here avoids a second subprocess spawn.
-  const bool has_nvidia_gpu = CudaEpBootstrapper::HasNvidiaGpu();
+#if FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS
+  // Detected once and reused below for the WinML catalog skip-list and CUDA bootstrapper.
+  // Avoid probing NVML on platforms where Foundry Local does not publish a CUDA bundle.
+  const bool has_nvidia_gpu =
+      CudaEpBootstrapper::IsSupportedPlatform() && CudaEpBootstrapper::HasNvidiaGpu(*logger_);
 
 #if FOUNDRY_LOCAL_HAS_EP_CATALOG
   // WinML EPs — enumerate from the OS EP catalog (Windows 10 19H1+ reg-free runtime).
   // Only present when the WinML EP catalog NuGet package was successfully resolved
   // at CMake time (gated on WinMLEpCatalog_FOUND in sdk_v2/cpp/CMakeLists.txt).
-  //
-  // Skip catalog entries for EPs that Foundry installs and registers itself through
-  // the CDN bootstrappers below — WebGPU always, and CUDA when an NVIDIA GPU is
-  // present. For WebGPU the catalog reports a library path next to onnxruntime.dll
-  // rather than the Foundry cache where the EP is actually installed; that path is
-  // absent in our deployments, so keeping the catalog entry would add a second
-  // bootstrapper for the same provider with a non-existent path and leave
-  // GetDiscoverableEps reporting the EP as unregistered even after the Foundry
-  // bootstrapper registered it under the correct cache path. Names are stored
-  // lowercase and matched case-insensitively because the provider name's casing
-  // ("WebGpu" vs "WebGPU") is not consistent across sources.
-  std::set<std::string> foundry_managed_ep_names;
-  foundry_managed_ep_names.insert("webgpuexecutionprovider");
-  if (has_nvidia_gpu) {
-    foundry_managed_ep_names.insert("cudaexecutionprovider");
-  }
 
   auto winml_providers = WinMLEpBootstrapper::DiscoverProviders(register_ep, *logger_);
   for (auto& p : winml_providers) {
-    if (foundry_managed_ep_names.count(ToLower(p->Name())) != 0) {
-      logger_->Log(LogLevel::Information,
-                   "WinML EP skipped: " + p->Name() +
-                       " (Foundry installs and registers this EP via its own bootstrapper)");
-      continue;
-    }
     bootstrappers.push_back(std::move(p));
   }
 #endif
 
-  const auto cache_dir = std::filesystem::path(*config_.model_cache_dir).parent_path();
-
-  // CUDA EP — only if an NVIDIA GPU is detected
+  // CUDA EP — only if an NVIDIA GPU is detected. Rooted under app_data_dir (not the model cache
+  // parent) so the install survives a user pointing model_cache_dir somewhere ephemeral.
   if (has_nvidia_gpu) {
-    const auto cuda_ep_dir = cache_dir / "cuda-ep";
-    bootstrappers.push_back(std::make_unique<CudaEpBootstrapper>(cuda_ep_dir.string(), register_ep));
+    const auto cuda_ep_root = std::filesystem::path(*config_.app_data_dir) / "ep" / "cuda-ep";
+    bootstrappers.push_back(std::make_unique<CudaEpBootstrapper>(cuda_ep_root.string(), register_ep));
   }
 
-  // WebGPU EP — always available (no hardware detection needed).
-  const auto webgpu_ep_dir = cache_dir / "webgpu-ep";
-  bootstrappers.push_back(std::make_unique<WebGpuEpBootstrapper>(webgpu_ep_dir.string(), register_ep));
+#if defined(__APPLE__)
+#if defined(__aarch64__)
+  // macOS uses ORT's built-in WebGPU provider, never the separately downloaded plugin.
+  bootstrappers.push_back(std::make_unique<BuiltInWebGpuEpBootstrapper>(*ort_api_, *ort_env_, *logger_));
+#endif
+#else
+  // Avoid downloading WebGPU when ORT's pre-registration hardware inventory has no GPU.
+  if (WebGpuEpBootstrapper::IsSupportedPlatform() &&
+      Utils::HasGpuHardwareDevice(*ort_api_, *ort_env_, *logger_)) {
+    const auto webgpu_ep_root = std::filesystem::path(*config_.app_data_dir) / "ep" / "webgpu-ep";
+    bootstrappers.push_back(std::make_unique<WebGpuEpBootstrapper>(webgpu_ep_root.string(), register_ep));
+  }
+#endif
+#endif
 
-  ep_detector_ = std::make_unique<EpDetector>(*ort_api_, *ort_env_, std::move(bootstrappers), *logger_);
+  const bool disable_nonessential_telemetry =
+      config_.disable_nonessential_telemetry || IsAdditionalOptionEnabled(config_, "DisableNonessentialTelemetry") ||
+      TelemetryEnvironment::IsTelemetryDisabledByEnvVar();
+  const bool telemetry_hard_disabled = TelemetryEnvironment::IsCiEnvironment();
+  auto telemetry = std::make_unique<OneDsTelemetry>(config_.app_name, *logger_, disable_nonessential_telemetry);
+  try {
+    telemetry->RecordProcessInfo(config_);
+  } catch (const std::exception& ex) {
+    logger_->Log(LogLevel::Warning,
+                 fmt::format("telemetry ProcessInfo failed during Manager initialization: {}",
+                             TelemetryInternal::SanitizeTelemetryValue(BoundedTelemetryCString(ex.what()))));
+  } catch (...) {
+    logger_->Log(LogLevel::Warning, "telemetry ProcessInfo failed during Manager initialization.");
+  }
+
+  telemetry_ = std::move(telemetry);
+  ep_detector_ =
+      std::make_unique<EpDetector>(*ort_api_, *ort_env_, std::move(bootstrappers), *logger_, *telemetry_);
+  if (!disable_nonessential_telemetry && !telemetry_hard_disabled) {
+    try {
+      telemetry_->RecordHardwareInfo(BuildHardwareInfo(ep_detector_->GetAvailableDevicesToEPs()));
+    } catch (const std::exception& ex) {
+      logger_->Log(LogLevel::Warning,
+                   fmt::format("telemetry HardwareInfo failed during initialization: {}",
+                               TelemetryInternal::SanitizeTelemetryValue(BoundedTelemetryCString(ex.what()))));
+    } catch (...) {
+      logger_->Log(LogLevel::Warning, "telemetry HardwareInfo failed during initialization.");
+    }
+  }
 
   // Read configurable download concurrency (default 64)
   int download_concurrency = 64;
@@ -315,76 +429,97 @@ Manager::Manager(const Configuration& config)
   // Accepts case-insensitive true/1/yes.
   const bool disable_region_fallback = IsAdditionalOptionEnabled(config_, "DisableRegionFallback");
 
-  download_manager_ = std::make_unique<DownloadManager>(
-      *config_.model_cache_dir,
-      config_.catalog_region.value_or("auto"),
-      download_concurrency,
-      *logger_,
-      disable_region_fallback);
-  model_load_manager_ = std::make_unique<ModelLoadManager>(*ep_detector_, *logger_);
+  download_manager_ =
+      std::make_unique<DownloadManager>(*config_.model_cache_dir, config_.catalog_region.value_or("auto"),
+                                        download_concurrency, *logger_, *telemetry_, disable_region_fallback);
+  model_load_manager_ = std::make_unique<ModelLoadManager>(
+      *ep_detector_, *logger_, non_generative_memory_budget_bytes,
+      static_cast<size_t>(non_generative_readiness_concurrency));
   session_manager_ = std::make_unique<SessionManager>(*logger_);
-  telemetry_ = std::make_unique<TelemetryLogger>(config_.app_name, *logger_);
-  catalog_ = std::make_unique<AzureModelCatalog>(
-      config_.catalog_urls,
+
+  public_catalog_ = std::make_unique<AzureModelCatalog>(
+      config_.catalog_urls, download_manager_->GetCacheDirectory(),
+      [this](ModelInfo info, std::string local_path) { return CreateModel(std::move(info), std::move(local_path)); },
+      *ep_detector_, *logger_, config_.external_service_url.has_value(), *telemetry_);
+  local_catalog_ = std::make_unique<LocalModelCatalog>(
       download_manager_->GetCacheDirectory(),
       [this](ModelInfo info, std::string local_path) {
-        return CreateModel(std::move(info), std::move(local_path));
+        return CreateLocalModel(std::move(info), std::move(local_path));
       },
-      *ep_detector_, *logger_,
-      config_.external_service_url.has_value(),
-      config_.catalog_region.value_or("auto"),
-      disable_region_fallback);
+      *logger_);
 }
 
 Manager::~Manager() {
-  // Signal subsystems to drain before tearing down infrastructure
+  const auto safe_log = [this](LogLevel level, std::string_view message) noexcept {
+    try {
+      if (logger_ != nullptr) {
+        logger_->Log(level, message);
+      }
+    } catch (...) {
+    }
+  };
+
   try {
     Shutdown();
   } catch (const std::exception& e) {
-    logger_->Log(LogLevel::Error,
-                 std::string("Exception while shutting down Manager subsystems during destruction: ") + e.what());
+    safe_log(LogLevel::Error,
+             std::string("Exception while shutting down Manager subsystems during destruction: ") + e.what());
   } catch (...) {
-    // Suppress exceptions during destruction
-    logger_->Log(LogLevel::Error, "Unknown exception while shutting down Manager subsystems during destruction.");
+    safe_log(LogLevel::Error, "Unknown exception while shutting down Manager subsystems during destruction.");
   }
 
-  // Tear down members that hold OrtEnv references / live ORT sessions before
-  // we unregister EPs and release the env. C++ would destroy these in reverse
-  // declaration order after this function returns, but the env release below
-  // requires they be gone *now*.
 #ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
   web_service_.reset();
 #endif
   session_manager_.reset();
+  if (model_load_manager_) {
+    model_load_manager_->WaitForPredictiveRequests();
+    model_load_manager_->ReleasePredictiveSessions();
+  }
   model_load_manager_.reset();
   download_manager_.reset();
-  catalog_.reset();
+  local_catalog_.reset();
+  public_catalog_.reset();
+  azure_registry_catalogs_.clear();
   telemetry_.reset();
-  ep_detector_.reset();
 
-  // Unregister EPs we registered, then drop our OrtEnv refcount. Best-effort:
-  // log failures but don't throw from a destructor.
+  for (auto it = oga_registered_ep_libraries_.rbegin();
+       it != oga_registered_ep_libraries_.rend(); ++it) {
+    try {
+      OgaUnregisterExecutionProviderLibrary(it->c_str());
+    } catch (const std::exception& error) {
+      safe_log(LogLevel::Warning,
+               std::string("EP unregister: ORT GenAI unregister failed for '") +
+                   *it + "': " + error.what());
+    }
+  }
+  oga_registered_ep_libraries_.clear();
+  OgaShutdown();
+
   if (ort_api_ != nullptr && ort_env_ != nullptr) {
-    for (const auto& name : registered_ep_libraries_) {
+    for (auto it = registered_ep_libraries_.rbegin(); it != registered_ep_libraries_.rend(); ++it) {
+      const auto& name = *it;
       OrtStatus* status = ort_api_->UnregisterExecutionProviderLibrary(ort_env_, name.c_str());
       if (status != nullptr) {
         const char* msg = ort_api_->GetErrorMessage(status);
-        logger_->Log(LogLevel::Warning,
-                     std::string("EP unregister: UnregisterExecutionProviderLibrary failed for '") +
-                         name + "': " + (msg ? msg : "unknown"));
+        safe_log(LogLevel::Warning, std::string("EP unregister: UnregisterExecutionProviderLibrary failed for '") +
+                                        name + "': " + (msg ? msg : "unknown"));
         ort_api_->ReleaseStatus(status);
       }
     }
 
+    ep_detector_.reset();
     ort_api_->ReleaseEnv(ort_env_);
     ort_env_ = nullptr;
+  } else {
+    ep_detector_.reset();
   }
 
   if (s_oga_logger.load(std::memory_order_acquire) != nullptr) {
     SetOgaLogCallback(nullptr);
   }
 
-  logger_->Log(LogLevel::Information, "Manager is being disposed.");
+  safe_log(LogLevel::Information, "Manager is being disposed.");
 
   // ORT may still emit late teardown logs from internal static cleanup after Manager destruction
   // due to GenAI keeping the OrtEnv alive until the process exits.
@@ -395,8 +530,12 @@ Manager::~Manager() {
 Manager& Manager::Create(const Configuration& config) {
   std::lock_guard<std::mutex> lock(s_mutex_);
 
-  if (s_instance_ != nullptr) {
-    FL_LOG_AND_THROW(s_instance_->GetLogger(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
+  if (s_destroyed_) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Manager cannot be created during process shutdown.");
+  }
+
+  if (s_owner_ != nullptr && s_owner_->instance != nullptr) {
+    FL_LOG_AND_THROW(s_owner_->instance->GetLogger(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
                      "Manager already created. Call Destroy() first.");
   }
 
@@ -412,33 +551,85 @@ Manager& Manager::Create(const Configuration& config) {
     created->telemetry_->RecordAction(Action::kCoreInitialize, ActionStatus::kSuccess, "", false, 0);
   } catch (const std::exception& ex) {
     created->GetLogger().Log(LogLevel::Error,
-                             fmt::format("telemetry RecordAction failed during Create: {}", ex.what()));
+                             fmt::format("telemetry RecordAction failed during Create: {}",
+                                         TelemetryInternal::SanitizeTelemetryValue(
+                                             BoundedTelemetryCString(ex.what()))));
   }
 
   created->GetLogger().Log(LogLevel::Information, "Manager initialized successfully.");
 
-  s_instance_ = std::move(created);
-  return *s_instance_;
+  if (s_owner_ == nullptr) {
+    // Register the actual owner after Manager's construction has initialized its static dependencies.
+    static InstanceOwner owner(std::move(created));
+    s_owner_ = &owner;
+  } else {
+    s_owner_->instance = std::move(created);
+  }
+  return *s_owner_->instance;
 }
 
 Manager& Manager::Instance() {
   std::lock_guard<std::mutex> lock(s_mutex_);
-  if (s_instance_ == nullptr) {
+  if (s_owner_ == nullptr || s_owner_->instance == nullptr) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
              "Manager not created. Call Create() first. "
              "Manager must remain valid until all Model and Session instances are destroyed.");
   }
 
-  return *s_instance_;
+  return *s_owner_->instance;
 }
 
 void Manager::Destroy() {
   std::lock_guard<std::mutex> lock(s_mutex_);
-  s_instance_.reset();
+  if (s_owner_ != nullptr) {
+    s_owner_->instance.reset();
+  }
 }
 
 ICatalog& Manager::GetCatalog() {
-  return *catalog_;
+  return *public_catalog_;
+}
+
+ICatalog& Manager::GetCatalog(CatalogType type) {
+  switch (type) {
+    case CatalogType::kPublic:
+      return *public_catalog_;
+    case CatalogType::kLocal:
+      return *local_catalog_;
+    case CatalogType::kAzureRegistry:
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
+               "Azure Registry catalog requires option 'name'; call GetCatalog(type, options)");
+    default:
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "unknown catalog type");
+  }
+}
+
+ICatalog& Manager::GetCatalog(CatalogType type, const KeyValuePairs& options) {
+  if (type != CatalogType::kAzureRegistry) {
+    if (!options.empty()) FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "this catalog does not accept options");
+    return GetCatalog(type);
+  }
+  const auto settings = AzureRegistryCatalog::NormalizeOptions(options);
+  std::lock_guard lock(azure_registry_catalogs_mutex_);
+  auto& catalog = azure_registry_catalogs_[settings.Entries()];
+  if (!catalog) {
+    catalog = std::make_unique<AzureRegistryCatalog>(settings.Find("name"), config_, *ep_detector_, *model_load_manager_,
+        *logger_, *telemetry_, nullptr, settings.Find("credential"),
+        IsAdditionalOptionEnabled(config_, "AzureRegistryModelCacheOnly"));
+    if (catalog_runtime_devices_) {
+      static_cast<RemoteModelCatalog&>(*catalog).SetRuntimeDevices(*catalog_runtime_devices_);
+    }
+  }
+  return *catalog;
+}
+
+void Manager::SetCatalogRuntimeDevices(std::map<std::string, std::vector<std::string>> devices) {
+  std::lock_guard lock(azure_registry_catalogs_mutex_);
+  static_cast<RemoteModelCatalog&>(*public_catalog_).SetRuntimeDevices(devices);
+  for (auto& [registry, catalog] : azure_registry_catalogs_) {
+    static_cast<RemoteModelCatalog&>(*catalog).SetRuntimeDevices(devices);
+  }
+  catalog_runtime_devices_ = std::move(devices);
 }
 
 void Manager::StartWebService() {
@@ -454,17 +645,28 @@ void Manager::StartWebService() {
   ActionTracker tracker(Action::kCoreServiceStart, *telemetry_);
 
 #ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
-  web_service_ = std::make_unique<WebService>(*catalog_, *logger_, *config_.model_cache_dir, *model_load_manager_,
-                                              *session_manager_, *telemetry_,
-                                              [this]() { Shutdown(); });
+  web_service_ = std::make_unique<WebService>(*public_catalog_, *local_catalog_, *logger_, *config_.model_cache_dir, *model_load_manager_, *session_manager_, *telemetry_, [this]() { RequestShutdown(); }, shared_host_lifetime_);
 
   auto endpoints = config_.web_service_endpoints;
   if (endpoints.empty()) {
     endpoints.push_back("http://127.0.0.1:0");
   }
 
-  bound_urls_ = web_service_->Start(endpoints);
+  auto urls = web_service_->Start(endpoints);
+  {
+    std::lock_guard lock(urls_mutex_);
+    bound_urls_ = std::move(urls);
+  }
+
   web_service_running_ = true;
+  try {
+    telemetry_->StartSession();
+  } catch (const std::exception& ex) {
+    logger_->Log(LogLevel::Warning, "telemetry StartSession failed: " +
+                                        TelemetryInternal::SanitizeTelemetryValue(BoundedTelemetryCString(ex.what())));
+  } catch (...) {
+    logger_->Log(LogLevel::Warning, "telemetry StartSession failed with unknown error");
+  }
   tracker.SetStatus(ActionStatus::kSuccess);
 #else
   FL_LOG_AND_THROW(*logger_, FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
@@ -472,11 +674,19 @@ void Manager::StartWebService() {
 #endif
 }
 
+void Manager::SetSharedHostLifetime(std::shared_ptr<hosting::HostLifetime> lifetime) {
+  if (!lifetime || web_service_running_ ||
+      (shared_host_lifetime_ && shared_host_lifetime_ != lifetime)) {
+    FL_LOG_AND_THROW(*logger_, FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
+                     "shared-host HTTP admission must be configured once before starting the web service");
+  }
+
+  shared_host_lifetime_ = std::move(lifetime);
+}
+
 const std::vector<std::string>& Manager::GetWebServiceUrls() const {
-  // No "not running" check: bound_urls_ is cleared in StopWebService() and is empty before
-  // StartWebService(), so the empty vector is the documented "service is not running" signal
-  // (see GetWebServiceEndpoints() docstring in foundry_local_cpp.h).
-  return bound_urls_;
+  std::lock_guard lock(urls_mutex_);
+  return *url_snapshots_.insert(bound_urls_).first;
 }
 
 void Manager::StopWebService() {
@@ -491,9 +701,20 @@ void Manager::StopWebService() {
 
 #ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
   web_service_->Stop();
+  try {
+    telemetry_->EndSession();
+  } catch (const std::exception& ex) {
+    logger_->Log(LogLevel::Warning, "telemetry EndSession failed: " +
+                                        TelemetryInternal::SanitizeTelemetryValue(BoundedTelemetryCString(ex.what())));
+  } catch (...) {
+    logger_->Log(LogLevel::Warning, "telemetry EndSession failed with unknown error");
+  }
   web_service_.reset();
   web_service_running_ = false;
-  bound_urls_.clear();
+  {
+    std::lock_guard lock(urls_mutex_);
+    bound_urls_.clear();
+  }
   tracker.SetStatus(ActionStatus::kSuccess);
 #else
   FL_LOG_AND_THROW(*logger_, FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
@@ -501,7 +722,7 @@ void Manager::StopWebService() {
 #endif
 }
 
-void Manager::Shutdown() {
+void Manager::RequestShutdown() {
   bool expected = false;
   if (!shutdown_requested_.compare_exchange_strong(expected, true)) {
     return;  // already shutting down
@@ -509,74 +730,94 @@ void Manager::Shutdown() {
 
   logger_->Log(LogLevel::Information, "Shutdown requested");
 
-  if (web_service_running_) {
-    StopWebService();
+  model_load_manager_->RejectNewLoads();
+  session_manager_->CancelAll();
+}
+
+void Manager::Shutdown() {
+  RequestShutdown();
+
+  bool expected = false;
+  if (!shutdown_started_.compare_exchange_strong(expected, true)) {
+    return;
   }
 
   // Order matters:
   //   1. Reject new loads so callers gated on IsShutdownRequested can stop early.
-  //   2. Cancel + drain HTTP-tracked sessions (web service path).
-  //   3. Unload all models, polling per-model session refcount for direct-API users
-  //      who haven't dropped their flSession* yet. Bounded by timeout so a stuck
-  //      caller can't block process shutdown indefinitely.
-  model_load_manager_->RejectNewLoads();
-  session_manager_->CancelAll();
+  //   2. Cancel in-flight generations BEFORE stopping the web service. StopWebService() hard-joins
+  //      streaming threads; a generation grinding in ORT GenAI only stops when request cancellation is
+  //      set, so cancelling first is what lets JoinAll() return promptly instead of deadlocking
+  //      process shutdown.
+  //   3. Stop the web service (JoinAll now unblocks), then drain HTTP-tracked sessions.
+  //   4. Unload all models, polling per-model session refcount for direct-API users who haven't
+  //      dropped their flSession* yet. Bounded by timeout so a stuck caller can't block shutdown.
+  if (web_service_running_) {
+    StopWebService();
+  }
+
   session_manager_->WaitForDrain();
   model_load_manager_->UnloadAll();
 }
 
-bool Manager::IsShutdownRequested() const {
-  return shutdown_requested_.load();
-}
+bool Manager::IsShutdownRequested() const { return shutdown_requested_.load(); }
 
-const Configuration& Manager::GetConfiguration() const {
-  return config_;
-}
+const Configuration& Manager::GetConfiguration() const { return config_; }
 
 Model Manager::CreateModel(ModelInfo info, std::string local_path) {
-  return Model::FromModelInfo(std::move(info),
-                              std::move(local_path),
-                              *download_manager_,
-                              *model_load_manager_);
+  return Model::FromModelInfo(std::move(info), std::move(local_path), *download_manager_, *model_load_manager_);
 }
 
-DownloadManager& Manager::GetDownloadManager() {
-  return *download_manager_;
+Model Manager::CreateLocalModel(ModelInfo info, std::string local_path) {
+  return Model::FromLocalRegistration(std::move(info), std::move(local_path), *download_manager_,
+                                      *model_load_manager_);
 }
 
-ModelLoadManager& Manager::GetModelLoadManager() {
-  return *model_load_manager_;
-}
+DownloadManager& Manager::GetDownloadManager() { return *download_manager_; }
 
-SessionManager& Manager::GetSessionManager() {
-  return *session_manager_;
-}
+ModelLoadManager& Manager::GetModelLoadManager() { return *model_load_manager_; }
 
-ILogger& Manager::GetLogger() {
-  return *logger_;
-}
+SessionManager& Manager::GetSessionManager() { return *session_manager_; }
 
-ITelemetry& Manager::GetTelemetry() {
-  return *telemetry_;
-}
+ILogger& Manager::GetLogger() { return *logger_; }
 
-const IEpDetector& Manager::GetEpDetector() const {
-  return *ep_detector_;
-}
+ITelemetry& Manager::GetTelemetry() { return *telemetry_; }
 
-IEpDetector& Manager::GetEpDetector() {
-  return *ep_detector_;
-}
+const IEpDetector& Manager::GetEpDetector() const { return *ep_detector_; }
 
-EpDownloadResult Manager::DownloadAndRegisterEps(
-    const std::vector<std::string>* names,
-    const IEpBootstrapper::ProgressCallback& progress_cb) {
+IEpDetector& Manager::GetEpDetector() { return *ep_detector_; }
+
+EpDownloadResult Manager::DownloadAndRegisterEps(const std::vector<std::string>* names,
+                                                 const IEpBootstrapper::ProgressCallback& progress_cb) {
   auto result = ep_detector_->DownloadAndRegisterEps(names, progress_cb);
 
-  // EP registration changes which device/EP filters the catalog uses.
-  // Invalidate so the next catalog query re-fetches with updated filters.
-  if (result.success && !result.registered_eps.empty()) {
-    catalog_->InvalidateCache();
+  // EP registration changes which device/EP filters the catalog uses. Invalidate whenever at
+  // least one EP registered — including partial success, where result.success is false because
+  // another EP failed — so the next catalog query re-fetches with the updated filters.
+  if (!result.registered_eps.empty()) {
+    public_catalog_->InvalidateCache();
+    std::lock_guard lock(azure_registry_catalogs_mutex_);
+    for (auto& [registry, catalog] : azure_registry_catalogs_) catalog->InvalidateCache();
+  }
+
+  // Warn if any EPs failed to download or register, but keep going: CPU is always available and
+  // any EPs that did register remain usable. This is not treated as an error.
+  if (!result.cancelled && !result.failed_eps.empty()) {
+    const auto join = [](const std::vector<std::string>& eps) {
+      std::string joined;
+      for (size_t i = 0; i < eps.size(); ++i) {
+        joined += (i ? ", " : "") + eps[i];
+      }
+      return joined;
+    };
+
+    std::string message = "Failed to download or register EP(s) [" + join(result.failed_eps) +
+                          "]; continuing with the remaining execution providers (CPU is always "
+                          "available";
+    if (!result.registered_eps.empty()) {
+      message += "; also registered: [" + join(result.registered_eps) + "]";
+    }
+    message += "). See earlier logs for the underlying cause.";
+    logger_->Log(LogLevel::Warning, message);
   }
 
   return result;

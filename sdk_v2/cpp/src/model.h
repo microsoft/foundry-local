@@ -3,10 +3,13 @@
 #pragma once
 
 #include <atomic>
+#include <forward_list>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "inferencing/execution_provider.h"
@@ -14,9 +17,12 @@
 
 namespace fl {
 
+class NonGenerativeAdmissionCoordinator;
+
 class DownloadManager;
 struct Item;
 class ModelLoadManager;
+class LoadedSelectionReservation;
 
 // -----------------------------------------------------------------------
 // Model — a single model entry or a multi-variant container.
@@ -28,13 +34,14 @@ class ModelLoadManager;
 // Model leaves that share the same alias and delegates all operations
 // to a selected variant. Additional variants are added via AddVariant.
 //
-// The C API type (flModel) inherits from this with zero extra members,
-// following the same pattern as flItem : fl::Item.
+// The C API's embedded backend adapts this object behind its opaque flModel handles.
 // -----------------------------------------------------------------------
 
 class Model {
  public:
-  Model() = default;
+  // Every successfully constructed Model is either a leaf with immutable metadata or a container with a selected,
+  // metadata-bearing leaf. A moved-from Model may only be destroyed or assigned a new value.
+  Model() = delete;
   ~Model();
   Model(Model&& other) noexcept;
   Model& operator=(Model&& other) noexcept;
@@ -51,6 +58,12 @@ class Model {
                              DownloadManager& download_manager,
                              ModelLoadManager& model_load_manager);
 
+  /// Create an in-place externally registered model. Assets are never deleted by this Model.
+  static Model FromLocalRegistration(ModelInfo info,
+                                     std::string local_path,
+                                     DownloadManager& download_manager,
+                                     ModelLoadManager& model_load_manager);
+
   // --- Container construction ---
 
   /// Create a container Model wrapping the given variant as its first (and selected) variant.
@@ -66,10 +79,34 @@ class Model {
   /// container has its full variant set.
   void AddVariant(Model variant);
 
+  /// Reconcile with a fresh authoritative container while preserving leaves with matching metadata and local path.
+  /// Returns false without changing either container when unregister is in progress.
+  /// Removed/replaced leaves are deactivated but retained in container-owned storage for outstanding handle safety.
+  bool TryReconcileVariants(Model& incoming);
+
+  /// Deactivate this container for an authoritative refresh unless unregister currently owns its lifecycle lock.
+  bool TryDeactivateForRefresh();
+
+  /// Reserve storage for retiring one variant. Call before persisting an unregister operation so the later
+  /// in-memory commit cannot fail while transferring ownership of an outstanding model handle.
+  bool PrepareRetireVariant(const std::string& model_id);
+
+  /// Retire one variant after PrepareRetireVariant succeeds. Returns true when active variants remain.
+  bool RetireVariant(const std::string& model_id);
+
   /// Choose the default selected variant from the current sorted variant list:
-  /// first cached variant if any, else the best variant.
+  /// first eligible cached variant if any, else the best eligible variant.
+  /// If none are eligible, retain the best variant for catalog display and explicit access.
+  /// Refreshes preserve explicit selections and the artifact currently loaded through an implicit selection.
   /// Requires IsContainer() to be true.
-  void SelectDefaultVariant();
+  /// Returns false when an existing explicit or loaded selection is preserved.
+  bool SelectDefaultVariant(const std::function<bool(const Model&)>& is_eligible = {},
+                            bool preserve_explicit_selection = false) const;
+  bool HasEligibleDefaultVariant() const;
+  void SetDefaultVariantRefresh(std::function<void()> refresh);
+  /// Hosted loads pin the selected artifact without loading weights into the metadata manager.
+  /// Matching ID/path handles share the pin so any of them can release it.
+  bool PreserveLoadedSelection(bool preserve);
 
   /// Best-first comparator: device priority asc, version desc, created-at desc, model_id asc.
   /// Exposed so callers that return Model* lists can produce consistent ordering with Variants().
@@ -101,6 +138,7 @@ class Model {
 
   bool IsCached() const;
   bool IsLoaded() const;
+  Model* SelectedLeaf() const;
 
   /// Get the supported input and output item types for this model, based on its task.
   /// Returns arrays of Item pointers (type-tag-only descriptors) from static storage.
@@ -116,7 +154,7 @@ class Model {
   IOInfo GetInputOutputInfo() const;
 
   /// True if this is a multi-variant container.
-  bool IsContainer() const { return selected_variant_ != nullptr; }
+  bool IsContainer() const { return selected_variant_.load(std::memory_order_acquire) != nullptr; }
 
   // --- Mutation methods ---
 
@@ -126,9 +164,29 @@ class Model {
   /// FOUNDRY_LOCAL_ERROR_OPERATION_CANCELLED.
   void Download(std::function<int(float)> progress_cb = nullptr);
   const std::string& GetPath() const;
-  void Load(ExecutionProvider ep = ExecutionProvider::kDefault);
+  /// Own the selected active leaf's execution metadata/path while admitted work uses it.
+  /// An optional reservation pins exactly that artifact before default selection can move.
+  Model CaptureExecutionModel(std::unique_ptr<LoadedSelectionReservation>* reservation = nullptr) const;
+  /// Observe a completed shared-cache download without downloading or changing an already selected artifact.
+  void RefreshCachedState();
+  /// Publish an authoritative catalog cache path without replacing this handle or changing a loaded artifact.
+  void UpdateCachedState(std::string local_path);
+
+  /// Forget this client's cache publication after an authoritative remote removal; never delete files.
+  void ForgetCachedState();
+  void Load(ExecutionProvider ep = ExecutionProvider::kDefault,
+            std::optional<std::string_view> expected_path = std::nullopt);
   void Unload();
-  void RemoveFromCache();
+  std::shared_ptr<void> AcquireNonGenerativeRuntime();
+  std::shared_ptr<void> AcquireLoadedNonGenerativeRuntime();
+  void RemoveFromCache(std::optional<std::string_view> expected_path = std::nullopt);
+
+  /// Mark this model and its variants inactive while retaining pointer validity.
+  void Deactivate();
+
+  /// Serialize unregister with Load(); EndUnregister releases the lock after success or rollback.
+  void BeginUnregister();
+  void EndUnregister();
 
   /// Select a specific variant within this container. Throws if the variant is
   /// not part of this model, or if this is a leaf.
@@ -142,24 +200,39 @@ class Model {
 
   /// Get the local path if cached, or empty string if not.
   ///
-  /// The returned reference is valid until either Download() or RemoveFromCache()
-  /// is invoked on this Model. In practice these mutations are user-initiated
-  /// one-shot operations, so callers reading the path concurrently with download
-  /// or removal of the same Model are out of contract.
-  const std::string& LocalPath() const { return local_path_; }
+  /// Published paths are immutable and retained for this model's lifetime, including across catalog refresh.
+  const std::string& LocalPath() const;
+  std::string LocalPathSnapshot() const;
 
  private:
-  // Leaf data (default/empty for containers).
+  struct ContainerTag {};
+
+  Model(ModelInfo info,
+        std::string local_path,
+        DownloadManager& download_manager,
+        ModelLoadManager& model_load_manager,
+        bool external_registration);
+  Model(ContainerTag, Model first_variant);
+
+  void RefreshDefaultVariant() const;
+  bool HasPreservedLoadedSelection() const;
+  bool SelectDefaultVariantLocked(const std::function<bool(const Model&)>& is_eligible,
+                                  bool preserve_explicit_selection) const;
+
+  // Leaf data (empty for containers). Construction guarantees this is non-null for every leaf.
   // cached_ is atomic — flipped concurrently by the download path.
   // Loaded state is NOT stored here; it is queried from ModelLoadManager so the load
   // manager remains the single source of truth (Manager::Shutdown clears its map without
   // having to walk every Model and reset a local flag).
-  // local_path_ is set once during Download() (or at construction for already-cached models)
-  // and cleared by RemoveFromCache(). It is intentionally NOT mutex-protected: concurrent
-  // mutation alongside reads on the same Model* is not a supported pattern.
-  ModelInfo info_;
+  // Mutable paths and immutable borrowed-path publications are accessed under state_mutex_.
+  std::unique_ptr<const ModelInfo> info_;
   std::atomic<bool> cached_{false};
+  // Logical tombstone state. Retired models remain allocated so outstanding catalog-owned handles stay address-valid,
+  // but operations that would use the registration reject them.
+  std::atomic<bool> active_{true};
   std::string local_path_;
+  mutable std::forward_list<std::string> published_paths_;
+  bool external_registration_ = false;
 
   // Non-owning service bindings for leaf operations. Set once at construction and never
   // reassigned; guaranteed non-null because FromModelInfo takes them by reference.
@@ -169,11 +242,24 @@ class Model {
   // Container data (empty/null for leaves). unique_ptr keeps Model addresses
   // stable across vector growth/reordering.
   std::vector<std::unique_ptr<Model>> variants_;
-  Model* selected_variant_ = nullptr;  // non-null = this is a container
+  std::vector<std::unique_ptr<Model>> retired_variants_;
+  mutable std::atomic<Model*> selected_variant_{nullptr};                  // non-null = this is a container
+  mutable bool selection_is_explicit_ = false;                             // guarded by state_mutex_
+  mutable bool has_eligible_default_variant_ = true;                       // guarded by state_mutex_
+  mutable Model* loading_variant_ = nullptr;                               // guarded by state_mutex_
+  mutable std::function<bool(const Model&)> default_variant_eligibility_;  // guarded by state_mutex_
+  std::function<void()> default_variant_refresh_;                          // guarded by state_mutex_
 
   // Guards variants_ across reader/writer threads (catalog refresh adding variants
   // while another thread enumerates via Variants()).
   mutable std::mutex state_mutex_;
+
+  // Lifecycle state. Containers acquire this before a leaf's lifecycle lock, never while holding state_mutex_.
+  // A Model must not be moved while a download, load, unload, or unregister operation is active.
+  mutable std::mutex lifecycle_mutex_;
+  std::atomic<size_t> active_downloads_{0};
+  bool unregistering_ = false;
+  std::vector<Model*> unregistering_variants_;  // exact container snapshot locked by BeginUnregister
 };
 
 }  // namespace fl

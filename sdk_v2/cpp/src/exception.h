@@ -25,6 +25,9 @@ namespace fl {
 #define FL_THROW(code, ...) \
   throw ::fl::Exception(FL_WHERE_WITH_STACK, ::fl::MakeString(__VA_ARGS__), code)
 
+#define FL_THROW_TIMEOUT(code, ...) \
+  throw ::fl::TimeoutException(FL_WHERE_WITH_STACK, ::fl::MakeString(__VA_ARGS__), code)
+
 /// Exception type for all Foundry Local errors.
 class Exception : public std::runtime_error {
  public:
@@ -36,6 +39,19 @@ class Exception : public std::runtime_error {
 
  private:
   flErrorCode code_;
+};
+
+/// Internal timeout distinction that preserves the existing public error code.
+class TimeoutException : public Exception {
+ public:
+  using Exception::Exception;
+};
+
+/// Internal context-budget distinction; original requests remain invalid arguments.
+class ContextLengthException : public Exception {
+ public:
+  ContextLengthException(const CodeLocation& location, const std::string& message)
+      : Exception(location, message, FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT) {}
 };
 
 }  // namespace fl

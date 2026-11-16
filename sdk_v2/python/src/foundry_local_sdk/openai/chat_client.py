@@ -7,16 +7,20 @@ from __future__ import annotations
 
 import json
 import logging
+import warnings
 from typing import TYPE_CHECKING, Any, Generator
 
 from openai.types.chat.chat_completion_message_param import ChatCompletionMessageParam
 from openai.types.chat import ChatCompletion
 from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
 from pydantic import ValidationError
+from typing_extensions import deprecated
 
 from foundry_local_sdk.exception import FoundryLocalException
 
 if TYPE_CHECKING:
+    import threading
+
     from foundry_local_sdk.imodel import IModel
 
 logger = logging.getLogger(__name__)
@@ -53,24 +57,22 @@ def _drop_malformed_tool_calls(payload: Any) -> None:
     for choice in payload.get("choices") or []:
         if not isinstance(choice, dict):
             continue
-        # Non-streaming responses carry tool calls under "message"; streaming under "delta".
-        for key in ("message", "delta"):
-            message = choice.get(key)
-            if not isinstance(message, dict):
-                continue
-            tool_calls = message.get("tool_calls")
-            if not isinstance(tool_calls, list):
-                continue
-            valid = [tc for tc in tool_calls if _tool_call_is_valid(tc)]
-            if len(valid) == len(tool_calls):
-                continue
-            for tc in tool_calls:
-                if not _tool_call_is_valid(tc):
-                    logger.warning("Dropping malformed tool call from Foundry Local response: %r", tc)
-            if valid:
-                message["tool_calls"] = valid
-            else:
-                message.pop("tool_calls", None)
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            continue
+        tool_calls = message.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            continue
+        valid = [tc for tc in tool_calls if _tool_call_is_valid(tc)]
+        if len(valid) == len(tool_calls):
+            continue
+        for tc in tool_calls:
+            if not _tool_call_is_valid(tc):
+                logger.warning("Dropping malformed tool call from Foundry Local response")
+        if valid:
+            message["tool_calls"] = valid
+        else:
+            message.pop("tool_calls", None)
 
 
 class ChatClientSettings:
@@ -172,8 +174,17 @@ class ChatClientSettings:
             raise ValueError(f'ToolChoice with type "{choice_type}" should not have a name property.')
 
 
+@deprecated(
+    "The OpenAI direct client is deprecated and will be removed at the end of 2026; use ChatSession. "
+    "OpenAI types remain supported for the web-server path."
+)
 class ChatClient:
     """OpenAI-compatible chat completions client backed by Foundry Local Core.
+
+    .. deprecated::
+        The OpenAI direct client is deprecated and will be removed at the end of 2026; use
+        :class:`foundry_local_sdk.session.ChatSession`. OpenAI types remain
+        supported for the web-server path.
 
     Each call creates a fresh native session (stateless — no turn history).
     Supports non-streaming and streaming completions with optional tool calling.
@@ -184,6 +195,12 @@ class ChatClient:
     """
 
     def __init__(self, model_id: str, model: IModel) -> None:
+        warnings.warn(
+            "The OpenAI direct client is deprecated and will be removed at the end of 2026; use "
+            "ChatSession. OpenAI types remain supported for the web-server path.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.model_id = model_id
         # Hold the IModel reference so the underlying native model pointer
         # cannot be released out from under us.
@@ -240,7 +257,7 @@ class ChatClient:
         }
         return json.dumps(request_dict)
 
-    def _run_native_request(self, request_json: str) -> str:
+    def _run_native_request(self, request_json: str, cancel_event: threading.Event | None = None) -> str:
         """Create a fresh ChatSession, process the request, return the response JSON string."""
         from foundry_local_sdk.items import TextItem, TextItemType
         from foundry_local_sdk.request import Request
@@ -251,7 +268,7 @@ class ChatClient:
             Request() as request,
         ):
             request.add_item(TextItem(request_json, TextItemType.OPENAI_JSON))
-            with session.process_request(request) as response:
+            with session.process_request(request, cancel_event=cancel_event) as response:
                 # Copy the text out of the (response-owned) item before the response is released.
                 return response.get_item(0).text
 
@@ -259,12 +276,15 @@ class ChatClient:
         self,
         messages: list[ChatCompletionMessageParam],
         tools: list[dict[str, Any]] | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> ChatCompletion:
         """Perform a non-streaming chat completion.
 
         Args:
             messages: Conversation history as a list of OpenAI message dicts.
             tools: Optional list of tool definitions for function calling.
+            cancel_event: Set from another thread to cancel native processing.
 
         Returns:
             A ``ChatCompletion`` response.
@@ -277,19 +297,12 @@ class ChatClient:
         self._validate_tools(tools)
 
         request_json = self._build_request_json(messages, streaming=False, tools=tools)
-        response_json = self._run_native_request(request_json)
+        response_json = self._run_native_request(request_json, cancel_event)
         try:
             payload = json.loads(response_json)
-        except (TypeError, ValueError) as exc:
-            raise FoundryLocalException(
-                f"Foundry Local returned a non-JSON chat completion response: {response_json!r}"
-            ) from exc
-
-        _drop_malformed_tool_calls(payload)
-
-        try:
+            _drop_malformed_tool_calls(payload)
             return ChatCompletion.model_validate(payload)
-        except ValidationError as exc:
+        except (TypeError, ValueError) as exc:
             raise FoundryLocalException(
                 "Failed to parse the chat completion response from Foundry Local. "
                 f"Raw response: {response_json!r}"
@@ -299,8 +312,13 @@ class ChatClient:
         self,
         messages: list[ChatCompletionMessageParam],
         tools: list[dict[str, Any]] | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> Generator[ChatCompletionChunk, None, None]:
         """Perform a streaming chat completion, yielding chunks as they arrive.
+
+        Tool-call fragments are forwarded without complete-call validation;
+        validate the reassembled calls before using them.
 
         Consume with a standard ``for`` loop::
 
@@ -312,6 +330,7 @@ class ChatClient:
         Args:
             messages: Conversation history as a list of OpenAI message dicts.
             tools: Optional list of tool definitions for function calling.
+            cancel_event: Set from another thread to cancel native processing.
 
         Returns:
             A generator of ``ChatCompletionChunk`` objects.
@@ -335,7 +354,7 @@ class ChatClient:
         ):
             session.set_streaming(True)
             request.add_item(TextItem(request_json, TextItemType.OPENAI_JSON))
-            for item in session.process_streaming_request(request):
+            for item in session.process_streaming_request(request, cancel_event=cancel_event):
                 # Each item is a TextItem(OPENAI_JSON) — parse and normalize.
                 try:
                     raw = json.loads(item.text)
@@ -350,7 +369,6 @@ class ChatClient:
                                 tc.setdefault("index", i)
                             choice["delta"] = msg_obj
 
-                    _drop_malformed_tool_calls(raw)
                     chunk = ChatCompletionChunk.model_validate(raw)
                 except (ValidationError, ValueError, TypeError, AttributeError) as exc:
                     raise FoundryLocalException(

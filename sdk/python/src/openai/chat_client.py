@@ -55,24 +55,22 @@ def _drop_malformed_tool_calls(payload: Any) -> None:
     for choice in payload.get("choices") or []:
         if not isinstance(choice, dict):
             continue
-        # Non-streaming responses carry tool calls under "message"; streaming under "delta".
-        for key in ("message", "delta"):
-            message = choice.get(key)
-            if not isinstance(message, dict):
-                continue
-            tool_calls = message.get("tool_calls")
-            if not isinstance(tool_calls, list):
-                continue
-            valid = [tc for tc in tool_calls if _tool_call_is_valid(tc)]
-            if len(valid) == len(tool_calls):
-                continue
-            for tc in tool_calls:
-                if not _tool_call_is_valid(tc):
-                    logger.warning("Dropping malformed tool call from Foundry Local response: %r", tc)
-            if valid:
-                message["tool_calls"] = valid
-            else:
-                message.pop("tool_calls", None)
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            continue
+        tool_calls = message.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            continue
+        valid = [tc for tc in tool_calls if _tool_call_is_valid(tc)]
+        if len(valid) == len(tool_calls):
+            continue
+        for tc in tool_calls:
+            if not _tool_call_is_valid(tc):
+                logger.warning("Dropping malformed tool call from Foundry Local response")
+        if valid:
+            message["tool_calls"] = valid
+        else:
+            message.pop("tool_calls", None)
 
 
 class ChatClientSettings:
@@ -270,16 +268,9 @@ class ChatClient:
 
         try:
             payload = json.loads(response.data)
-        except (TypeError, ValueError) as exc:
-            raise FoundryLocalException(
-                f"Foundry Local returned a non-JSON chat completion response: {response.data!r}"
-            ) from exc
-
-        _drop_malformed_tool_calls(payload)
-
-        try:
+            _drop_malformed_tool_calls(payload)
             completion = ChatCompletion.model_validate(payload)
-        except ValidationError as exc:
+        except (TypeError, ValueError) as exc:
             raise FoundryLocalException(
                 "Failed to parse the chat completion response from Foundry Local. "
                 f"Raw response: {response.data!r}"
@@ -306,7 +297,6 @@ class ChatClient:
                         for i, tc in enumerate(msg.get("tool_calls", [])):
                             tc.setdefault("index", i)
                         choice["delta"] = msg
-                _drop_malformed_tool_calls(raw)
                 chunk = ChatCompletionChunk.model_validate(raw)
             except (ValidationError, ValueError, TypeError, AttributeError) as exc:
                 raise FoundryLocalException(
@@ -341,6 +331,9 @@ class ChatClient:
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Generator[ChatCompletionChunk, None, None]:
         """Perform a streaming chat completion, yielding chunks as they arrive.
+
+        Tool-call fragments are forwarded without complete-call validation;
+        validate the reassembled calls before using them.
 
         Consume with a standard ``for`` loop::
 
