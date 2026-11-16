@@ -16,6 +16,7 @@
 #include "inferencing/session/response.h"
 #include "items/message_item.h"
 #include "util/sha256.h"
+#include "util/utf8_path.h"
 #include "utils/temp_path.h"
 
 #include <gtest/gtest.h>
