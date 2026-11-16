@@ -6,6 +6,7 @@
 #include "ep_detection/nvml_gpu_detector.h"
 #include "logger.h"
 #include "platform/dynlib_loader.h"
+#include "util/utf8_path.h"
 #include "utils.h"
 
 #include <fmt/format.h>
@@ -96,7 +97,7 @@ CudaEpBootstrapper::CudaEpBootstrapper(std::string root_dir, EpRegistrationCallb
     : register_ep_(std::move(register_ep)),
       manifest_factory_(manifest_factory ? std::move(manifest_factory)
                                          : [] { return BuildCudaEpManifest(HostCudaEpPlatform()); }),
-      installer_(std::filesystem::path(root_dir), kLockFileName, "CUDA EP", std::move(download_fn))
+      installer_(PathFromUtf8(root_dir), kLockFileName, "CUDA EP", std::move(download_fn))
 #if defined(__linux__) || defined(_WIN32)
       ,
       cuda_library_loader_(cuda_library_loader ? std::move(cuda_library_loader)
@@ -136,13 +137,13 @@ bool CudaEpBootstrapper::DownloadAndRegister(bool force, const ProgressCallback&
   attempts_++;
 
   try {
-    auto override_path = Utils::GetEnv(kCudaProviderOverrideEnv);
+    auto override_path = Utils::GetPathEnv(kCudaProviderOverrideEnv);
     if (override_path.has_value() && !override_path->empty()) {
-      const auto provider_path = std::filesystem::absolute(*override_path).lexically_normal();
+      const auto provider_path = std::filesystem::absolute(PathFromUtf8(*override_path)).lexically_normal();
 
       if (!std::filesystem::exists(provider_path)) {
         logger.Log(LogLevel::Warning, fmt::format("CUDA EP: {} set but file does not exist ({})",
-                                                  kCudaProviderOverrideEnv, provider_path.string()));
+                                                  kCudaProviderOverrideEnv, PathToUtf8(provider_path)));
         return false;
       }
 
@@ -168,7 +169,7 @@ bool CudaEpBootstrapper::DownloadAndRegister(bool force, const ProgressCallback&
 
       if (!register_ep_(kRegistrationName, provider_path)) {
         logger.Log(LogLevel::Warning, fmt::format("CUDA EP: ORT registration failed for override {}={}",
-                                                  kCudaProviderOverrideEnv, provider_path.string()));
+                                                  kCudaProviderOverrideEnv, PathToUtf8(provider_path)));
         return false;
       }
 
@@ -188,7 +189,7 @@ bool CudaEpBootstrapper::DownloadAndRegister(bool force, const ProgressCallback&
       }
 
       logger.Log(LogLevel::Information, fmt::format("CUDA EP: ready (override_env={} install_path={})",
-                                                    kCudaProviderOverrideEnv, provider_path.string()));
+                                                    kCudaProviderOverrideEnv, PathToUtf8(provider_path)));
       return true;
     }
 
@@ -253,7 +254,7 @@ bool CudaEpBootstrapper::DownloadAndRegister(bool force, const ProgressCallback&
       progress_cb(name_, 100.0f);
     }
 
-    logger.Log(LogLevel::Information, fmt::format("CUDA EP: ready (install_path={})", txn->bin_dir().string()));
+    logger.Log(LogLevel::Information, fmt::format("CUDA EP: ready (install_path={})", PathToUtf8(txn->bin_dir())));
     return true;
   } catch (const std::exception& e) {
     logger.Log(LogLevel::Warning, fmt::format("CUDA EP: error: {}", e.what()));

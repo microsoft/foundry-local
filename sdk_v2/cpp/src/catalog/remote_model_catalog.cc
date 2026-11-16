@@ -5,10 +5,10 @@
 #include "catalog/azure_catalog_client.h"
 #include "inferencing/execution_provider.h"
 #include "inferencing/generative/genai_config.h"
+#include "util/utf8_path.h"
 #include "version.h"
 
 #include <algorithm>
-#include <filesystem>
 #include <fmt/format.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -165,8 +165,7 @@ BaseModelCatalog::VariantEligibility RemoteModelCatalog::MakeVariantEligibility(
         auto [entry, inserted] = configured_providers.try_emplace(path);
         if (inserted) {
           try {
-            entry->second = GenAIConfig::LoadFromFile((std::filesystem::path(path) / "genai_config.json").string())
-                                .DefaultProvider();
+            entry->second = GenAIConfig::LoadFromFile(PathFromUtf8(path) / "genai_config.json").DefaultProvider();
           } catch (const std::exception& ex) {
             logger_.Log(LogLevel::Warning, fmt::format("Cannot determine execution provider for model '{}': {}",
                                                       info.model_id, ex.what()));

@@ -9,11 +9,19 @@
 #include <foundry_local/foundry_local_cpp.h>
 
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <string>
 
 using namespace foundry_local;
+
+#ifdef _WIN32
+static std::string PathToUtf8(const std::filesystem::path& path) {
+  const auto utf8 = path.u8string();
+  return {utf8.begin(), utf8.end()};
+}
+#endif
 
 static void PrintMessageText(const MessageContent& message) {
   std::cout << "Assistant: ";
@@ -140,9 +148,15 @@ int main() {
     // 1. Create a configuration and manager. Manager should be a long-lived object in your app and must remain valid
     // while using the FL SDK.
     Configuration config("basic_chat");
+#ifdef _WIN32
+    if (const wchar_t* cache_dir = _wgetenv(L"FOUNDRY_LOCAL_SAMPLE_CACHE_DIR")) {
+      config.SetModelCacheDir(PathToUtf8(std::filesystem::path(cache_dir)));
+    }
+#else
     if (const char* cache_dir = std::getenv("FOUNDRY_LOCAL_SAMPLE_CACHE_DIR")) {
       config.SetModelCacheDir(cache_dir);
     }
+#endif
     Manager manager(std::move(config));
 
     // 2. Get the catalog and list all available models.

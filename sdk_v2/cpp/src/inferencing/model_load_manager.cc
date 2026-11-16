@@ -10,6 +10,7 @@
 #include "inferencing/generative/genai_config.h"
 #include "inferencing/generative/genai_model_instance.h"
 #include "util/path_safety.h"
+#include "util/utf8_path.h"
 #include "utils.h"
 
 #include <algorithm>
@@ -110,7 +111,9 @@ class ManagedTypedRuntime final
 std::pair<std::string, std::string> SelectionIdentity(std::string_view model_id, std::string_view model_path) {
   auto path = NormalizeModelPath(model_path);
 #ifdef _WIN32
-  path = ToLower(std::move(path));
+  std::transform(path.begin(), path.end(), path.begin(), [](char c) {
+    return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+  });
 #endif
   return {std::string(model_id), std::move(path)};
 }
@@ -232,16 +235,16 @@ void ModelLoadManager::ReleasePredictiveSessions() {
 void ModelLoadManager::RunWithUnloadedModelsInDirectory(std::string_view directory,
                                                         const std::function<void()>& operation) {
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto target = std::filesystem::path(directory);
+  const auto target = PathFromUtf8(directory);
   for (const auto& [key, runtime] : loaded_runtimes_) {
-    if (IsPathWithinDirectory(runtime->ModelPath(), target)) {
+    if (TryIsPathWithinDirectory(PathFromUtf8(runtime->ModelPath()), target).value_or(false)) {
       FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
                "cannot remove a loaded model from cache; unload it first: " +
                    std::string(runtime->ModelId()));
     }
   }
   for (const auto& [key, loading] : loading_runtimes_) {
-    if (IsPathWithinDirectory(loading.model_path, target)) {
+    if (TryIsPathWithinDirectory(PathFromUtf8(loading.model_path), target).value_or(false)) {
       FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
                "cannot remove a loading model from cache: " +
                    loading.model_id);
@@ -249,7 +252,7 @@ void ModelLoadManager::RunWithUnloadedModelsInDirectory(std::string_view directo
   }
   for (auto it = non_generative_packages_.begin();
        it != non_generative_packages_.end();) {
-    if (IsPathWithinDirectory(it->first.second, target))
+    if (TryIsPathWithinDirectory(PathFromUtf8(it->first.second), target).value_or(false))
       it = non_generative_packages_.erase(it);
     else
       ++it;
@@ -278,7 +281,7 @@ std::shared_ptr<void> ModelLoadManager::AcquireNonGenerativeRuntime(
     Model& model,
     const std::function<void()>& on_admitted) {
   const auto canonical =
-      std::filesystem::weakly_canonical(model.GetPath()).string();
+      PathToUtf8(std::filesystem::weakly_canonical(PathFromUtf8(model.GetPath())));
   const auto package = InspectNonGenerativePackage(model);
   const auto task = model.Info().task;
   if (!package.task.empty() && package.task != task)
@@ -352,7 +355,7 @@ ModelLoadManager::InspectNonGenerativePackage(Model& model) {
     }
   }
 
-  const auto package = ReadNonGenerativePackage(path);
+  const auto package = ReadNonGenerativePackage(PathFromUtf8(path));
   if (!package)
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
              "model is not a non-generative package");
@@ -521,7 +524,8 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
   }
 
   // Validate model directory exists
-  if (!std::filesystem::exists(path_str) || !std::filesystem::is_directory(path_str)) {
+  const auto native_path = PathFromUtf8(path_str);
+  if (!std::filesystem::exists(native_path) || !std::filesystem::is_directory(native_path)) {
     logger_.Log(LogLevel::Error, fmt::format("model path does not exist: {}", path_str));
     return {LoadStatus::kModelNotFound, nullptr};
   }
@@ -530,7 +534,7 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
 
   // The caller provides the effective model path — the directory containing genai_config.json.
   // DownloadManager and ScanLocalModels resolve this before passing it here.
-  auto config_path = (std::filesystem::path(path_str) / kGenAIConfigFileName).string();
+  const auto config_path = native_path / kGenAIConfigFileName;
 
   if (!std::filesystem::exists(config_path)) {
     FL_LOG_AND_THROW(logger_, FOUNDRY_LOCAL_ERROR_INTERNAL,

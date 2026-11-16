@@ -4,6 +4,7 @@
 #include "exception.h"
 #include "logger.h"
 #include "platform/file_io.h"
+#include "util/utf8_path.h"
 
 #include <foundry_local/foundry_local_c.h>
 
@@ -34,13 +35,13 @@ void EnsureFileExistsAtSize(const fs::path& path, int64_t expected_size) {
     // because we couldn't read its size; surface the error instead so the
     // caller can retry and the existing on-disk progress is preserved.
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
-             "failed to stat blob file: " + path.string() + " (" + ec.message() + ")");
+             "failed to stat blob file: " + PathToUtf8(path) + " (" + ec.message() + ")");
   }
 
   std::ofstream f(path, std::ios::binary);
   if (!f.is_open()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
-             "failed to open blob file for pre-allocation: " + path.string());
+             "failed to open blob file for pre-allocation: " + PathToUtf8(path));
   }
   if (expected_size > 0) {
     f.seekp(expected_size - 1);
@@ -49,7 +50,7 @@ void EnsureFileExistsAtSize(const fs::path& path, int64_t expected_size) {
   f.close();
   if (f.fail()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
-             "failed to pre-allocate blob file: " + path.string() +
+             "failed to pre-allocate blob file: " + PathToUtf8(path) +
                  " (size=" + std::to_string(expected_size) + ")");
   }
 }
@@ -67,7 +68,7 @@ void FileWriter::Open(const fs::path& path, int64_t expected_size) {
   handle_ = platform::OpenWritableFile(path, error);
   if (handle_ == platform::kInvalidFileHandle) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
-             "FileWriter open failed for " + path.string() + " (" + error + ")");
+             "FileWriter open failed for " + PathToUtf8(path) + " (" + error + ")");
   }
 }
 

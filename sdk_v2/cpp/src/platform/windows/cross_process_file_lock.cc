@@ -7,6 +7,7 @@
 #include "exception.h"
 #include "logger.h"
 #include "util/time_utils.h"
+#include "util/utf8_path.h"
 
 #include <foundry_local/foundry_local_c.h>
 
@@ -53,7 +54,7 @@ CrossProcessFileLock::CrossProcessFileLock(std::filesystem::path path,
 CrossProcessFileLock::~CrossProcessFileLock() {
   // Release the OS handle first so the "released" log message is accurate.
   state_.reset();
-  logger_.Log(LogLevel::Debug, "CrossProcessFileLock released: " + path_.string());
+  logger_.Log(LogLevel::Debug, "CrossProcessFileLock released: " + PathToUtf8(path_));
 }
 
 std::unique_ptr<CrossProcessFileLock> CrossProcessFileLock::TryAcquireForDirectory(
@@ -91,7 +92,7 @@ std::unique_ptr<CrossProcessFileLock> CrossProcessFileLock::TryAcquireForDirecto
       return nullptr;
     }
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
-             "CreateFileW failed for lock '" + lock_path.string() +
+             "CreateFileW failed for lock '" + PathToUtf8(lock_path) +
                  "' (GetLastError=" + std::to_string(err) + ")");
   }
 
@@ -102,7 +103,7 @@ std::unique_ptr<CrossProcessFileLock> CrossProcessFileLock::TryAcquireForDirecto
 
   state = std::unique_ptr<State>(new State{handle});
 
-  logger.Log(LogLevel::Debug, "CrossProcessFileLock acquired: " + lock_path.string());
+  logger.Log(LogLevel::Debug, "CrossProcessFileLock acquired: " + PathToUtf8(lock_path));
   return std::unique_ptr<CrossProcessFileLock>(
       new CrossProcessFileLock(std::move(lock_path), std::move(state), logger));
 }
