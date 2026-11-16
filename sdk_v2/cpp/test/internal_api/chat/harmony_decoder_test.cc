@@ -697,7 +697,10 @@ TEST_F(HarmonySessionTest, RecoveryRetainsErrorsAndHonorsBudgetAndCancellation) 
       }
 
       EXPECT_EQ(attempts, 2);
-      if (retry_case == RetryCase::kHostBudget) EXPECT_EQ(retry_tokens, 3);
+      if (retry_case == RetryCase::kHostBudget) {
+        EXPECT_EQ(retry_tokens, 3);
+      }
+
       EXPECT_TRUE(response.items.empty());
       EXPECT_TRUE(session.Transcript().Empty());
     }
