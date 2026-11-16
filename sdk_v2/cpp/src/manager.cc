@@ -21,6 +21,7 @@
 #include "ep_detection/cuda_ep_bootstrapper.h"
 #endif
 #include "ep_detection/ep_detector.h"
+#include "ep_detection/ep_library_lifecycle.h"
 #include "ep_detection/ep_types.h"
 #include "ep_detection/runtime_version_info.h"
 #if FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS
@@ -485,21 +486,15 @@ Manager::~Manager() {
   telemetry_.reset();
 
   // GenAI retains EP-backed helper sessions until shutdown; ORT requires those sessions to be gone before unregistering.
-  OgaShutdown();
-
   // Use our ORT environment to unregister both names; GenAI's unregister would recreate globals after shutdown.
-  if (ort_api_ != nullptr && ort_env_ != nullptr) {
-    for (auto it = registered_ep_libraries_.rbegin(); it != registered_ep_libraries_.rend(); ++it) {
-      const auto& name = *it;
-      OrtStatus* status = ort_api_->UnregisterExecutionProviderLibrary(ort_env_, name.c_str());
-      if (status != nullptr) {
-        const char* msg = ort_api_->GetErrorMessage(status);
+  detail::ShutdownAndUnregisterEpLibraries(
+      ort_api_, ort_env_, registered_ep_libraries_, [] { OgaShutdown(); },
+      [&safe_log](const std::string& name, const char* msg) {
         safe_log(LogLevel::Warning, std::string("EP unregister: UnregisterExecutionProviderLibrary failed for '") +
                                         name + "': " + (msg ? msg : "unknown"));
-        ort_api_->ReleaseStatus(status);
-      }
-    }
+      });
 
+  if (ort_api_ != nullptr && ort_env_ != nullptr) {
     ep_detector_.reset();
     ort_api_->ReleaseEnv(ort_env_);
     ort_env_ = nullptr;

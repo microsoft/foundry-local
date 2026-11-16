@@ -13,6 +13,7 @@
 //
 #include "ep_detection/ep_bootstrapper.h"
 #include "ep_detection/ep_detector.h"
+#include "ep_detection/ep_library_lifecycle.h"
 #include "ep_detection/ep_types.h"
 #include "internal_api/test_helpers.h"
 #include "logger.h"
@@ -25,11 +26,101 @@
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 using namespace fl;
+
+namespace {
+
+struct RecordingEpShutdown {
+  struct Status {
+    RecordingEpShutdown* owner;
+  };
+
+  OrtApi api{};
+  std::vector<std::string> events;
+  bool fail_first_unregister = false;
+
+  RecordingEpShutdown() {
+    api.UnregisterExecutionProviderLibrary = &Unregister;
+    api.GetErrorMessage = &GetErrorMessage;
+    api.ReleaseStatus = &ReleaseStatus;
+  }
+
+  OrtEnv* Env() { return reinterpret_cast<OrtEnv*>(this); }
+
+  void Run(const OrtApi* api_to_use, OrtEnv* env_to_use) {
+    const std::vector<std::string> names{"Foundry.WebGPU", "WebGpuExecutionProvider"};
+    detail::ShutdownAndUnregisterEpLibraries(
+        api_to_use, env_to_use, names, [this] { events.emplace_back("shutdown"); },
+        [this](const std::string& name, const char* message) {
+          events.emplace_back("error:" + name + ":" + message);
+        });
+  }
+
+  static OrtStatus* ORT_API_CALL Unregister(OrtEnv* env, const char* name) noexcept {
+    auto& recording = *reinterpret_cast<RecordingEpShutdown*>(env);
+    recording.events.emplace_back(std::string("unregister:") + name);
+    if (recording.fail_first_unregister && std::string_view(name) == "WebGpuExecutionProvider") {
+      return reinterpret_cast<OrtStatus*>(new Status{&recording});
+    }
+
+    return nullptr;
+  }
+
+  static const char* ORT_API_CALL GetErrorMessage(const OrtStatus*) noexcept { return "test error"; }
+
+  static void ORT_API_CALL ReleaseStatus(OrtStatus* status) {
+    auto* recorded_status = reinterpret_cast<Status*>(status);
+    recorded_status->owner->events.emplace_back("release status");
+    delete recorded_status;
+  }
+};
+
+}  // namespace
+
+TEST(EpLibraryLifecycleTest, ShutsDownBeforeUnregisteringInReverseOrder) {
+  RecordingEpShutdown recording;
+  recording.Run(&recording.api, recording.Env());
+
+  EXPECT_EQ(recording.events, (std::vector<std::string>{"shutdown", "unregister:WebGpuExecutionProvider",
+                                                        "unregister:Foundry.WebGPU"}));
+}
+
+TEST(EpLibraryLifecycleTest, ReleasesFailureStatusAndContinuesUnregistering) {
+  RecordingEpShutdown recording;
+  recording.fail_first_unregister = true;
+  recording.Run(&recording.api, recording.Env());
+
+  EXPECT_EQ(recording.events, (std::vector<std::string>{
+                                  "shutdown", "unregister:WebGpuExecutionProvider",
+                                  "error:WebGpuExecutionProvider:test error", "release status",
+                                  "unregister:Foundry.WebGPU"}));
+}
+
+TEST(EpLibraryLifecycleTest, ContinuesWhenFailureReportingThrows) {
+  RecordingEpShutdown recording;
+  recording.fail_first_unregister = true;
+  const std::vector<std::string> names{"Foundry.WebGPU", "WebGpuExecutionProvider"};
+
+  EXPECT_NO_THROW(detail::ShutdownAndUnregisterEpLibraries(
+      &recording.api, recording.Env(), names, [&] { recording.events.emplace_back("shutdown"); },
+      [](const std::string&, const char*) { throw std::runtime_error("logging failed"); }));
+  EXPECT_EQ(recording.events, (std::vector<std::string>{"shutdown", "unregister:WebGpuExecutionProvider",
+                                                        "release status", "unregister:Foundry.WebGPU"}));
+}
+
+TEST(EpLibraryLifecycleTest, ShutsDownWithoutAnOrtApiOrEnvironment) {
+  RecordingEpShutdown recording;
+  recording.Run(nullptr, recording.Env());
+  recording.Run(&recording.api, nullptr);
+
+  EXPECT_EQ(recording.events, (std::vector<std::string>{"shutdown", "shutdown"}));
+}
 
 // ========================================================================
 // MockEpBootstrapper — tracks calls and optionally fails registration
