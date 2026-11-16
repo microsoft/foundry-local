@@ -21,6 +21,7 @@
 #include "internal_api/null_session_manager.h"
 #include "internal_api/test_helpers.h"
 #include "internal_api/test_model_cache.h"
+#include "util/utf8_path.h"
 
 #include <gtest/gtest.h>
 
@@ -378,7 +379,7 @@ class AudioSessionNemotronInferenceTest : public ::testing::Test {
 
     nemotron_alias_ = *nemotron_alias;
     fs::path model_path = fl::test::GetTestModelPath(nemotron_alias_);
-    auto result = load_manager_->LoadModel(model_path.string(), nemotron_alias_);
+    auto result = load_manager_->LoadModel(PathToUtf8(model_path), nemotron_alias_);
     ASSERT_EQ(result.status, ModelLoadManager::LoadStatus::kSuccess)
         << "Failed to load Nemotron model from: " << model_path;
     model_ = result.model;

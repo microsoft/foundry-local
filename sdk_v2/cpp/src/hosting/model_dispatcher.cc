@@ -7,6 +7,7 @@
 #include "items/item.h"
 #include "items/text_item.h"
 #include "util/path_safety.h"
+#include "util/utf8_path.h"
 
 #include <filesystem>
 
@@ -28,7 +29,7 @@ CatalogType Catalog(const Json& value) {
 }
 
 void RequireAbsolutePath(const std::string& path) {
-  if (!path.empty() && !std::filesystem::path(path).is_absolute()) {
+  if (!path.empty() && !PathFromUtf8(path).is_absolute()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "SDK model artifact path must be absolute");
   }
 }

@@ -6,9 +6,10 @@
 #include "ep_detection/ep_detector.h"
 #include "internal_api/ep_bundle_test_helpers.h"
 #include "internal_api/test_helpers.h"
-#include "internal_api/test_model_cache.h"
 #include "logger.h"
 #include "util/scope_guard.h"
+#include "util/utf8_path.h"
+#include "utils.h"
 #include "utils/scoped_environment_variable.h"
 #include "utils/temp_path.h"
 
@@ -27,6 +28,15 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef GetEnvironmentVariable
+#undef SetEnvironmentVariable
+#endif
 
 namespace fl {
 
@@ -98,17 +108,17 @@ struct BuiltInEpInventory {
 
 #ifdef _WIN32
 TEST(WebGpuManagerLifecycleTest, ReleasesAndRecreatesAfterModelLoad) {
-  const auto provider_path = test::GetEnvironmentVariable(kOverrideEnv);
+  const auto provider_path = Utils::GetPathEnv(kOverrideEnv);
   if (!provider_path || provider_path->empty()) {
     GTEST_SKIP() << "Set FOUNDRY_LOCAL_WEBGPU_EP_LIBRARY to a local WebGPU provider to run this test";
   }
 
-  ASSERT_TRUE(std::filesystem::is_regular_file(*provider_path)) << *provider_path;
-  const auto model_path = test::GetTestDataPath("tiny-random-gpt2-fp32-1");
+  ASSERT_TRUE(std::filesystem::is_regular_file(PathFromUtf8(*provider_path))) << *provider_path;
+  const auto model_path = PathFromUtf8(FOUNDRY_LOCAL_TEST_DATA_DIR) / "tiny-random-gpt2-fp32-1";
   ASSERT_TRUE(std::filesystem::exists(model_path / "genai_config.json"));
 
   static std::atomic<uint64_t> sequence{0};
-  const auto scratch = std::filesystem::path(FOUNDRY_LOCAL_TEST_SCRATCH_DIR);
+  const auto scratch = PathFromUtf8(FOUNDRY_LOCAL_TEST_SCRATCH_DIR);
   ASSERT_TRUE(scratch.is_absolute());
   std::filesystem::create_directories(scratch);
   ASSERT_FALSE(std::filesystem::is_symlink(scratch));
@@ -127,8 +137,8 @@ TEST(WebGpuManagerLifecycleTest, ReleasesAndRecreatesAfterModelLoad) {
     SCOPED_TRACE(unload_before_release ? "explicit unload" : "manager unload");
     const auto cycle_dir = root / (unload_before_release ? "explicit" : "manager");
     foundry_local::Configuration config("webgpu-lifecycle-test");
-    config.SetAppDataDir((cycle_dir / "app").string())
-        .SetModelCacheDir((cycle_dir / "models").string())
+    config.SetAppDataDir(PathToUtf8(cycle_dir / "app"))
+        .SetModelCacheDir(PathToUtf8(cycle_dir / "models"))
         .SetDisableNonessentialTelemetry(true);
     foundry_local::Manager manager(std::move(config));
     manager.DownloadAndRegisterEps({"WebGpuExecutionProvider"});
@@ -142,7 +152,7 @@ TEST(WebGpuManagerLifecycleTest, ReleasesAndRecreatesAfterModelLoad) {
         .SetStringProperty(FOUNDRY_LOCAL_MODEL_PROP_DEVICE_TYPE_STR, "GPU")
         .SetStringProperty(FOUNDRY_LOCAL_MODEL_PROP_EP_STR, "WebGPU");
     auto model = manager.GetCatalog(FOUNDRY_LOCAL_CATALOG_LOCAL)
-                     .RegisterModel(model_path.string(), "webgpu-lifecycle:1", metadata);
+                     .RegisterModel(PathToUtf8(model_path), "webgpu-lifecycle:1", metadata);
     ASSERT_NE(model, nullptr);
     model->Load();
     ASSERT_TRUE(model->IsLoaded());
@@ -308,6 +318,54 @@ TEST(WebGpuEpBootstrapperTest, OverrideRegistersUsingExistingProviderConvention)
   EXPECT_EQ(registration_count, 1);
   ASSERT_EQ(progress.size(), 1u);
   EXPECT_EQ(progress[0], std::make_pair(std::string("WebGpuExecutionProvider"), 100.0f));
+}
+
+TEST(WebGpuEpBootstrapperTest, HandlesUnicodeOverrideAndInstallDirectories) {
+  auto root = test::TempPath::CreateTempDir("fl_unicode_webgpu_");
+  const auto unicode_root = root.path() / u8"caf\u00e9-\u6f22\U0001f600";
+  std::filesystem::create_directories(unicode_root);
+  const auto provider_path = unicode_root / "override-provider";
+  std::ofstream(provider_path, std::ios::binary) << "test provider";
+#ifdef _WIN32
+  constexpr auto name = L"FOUNDRY_LOCAL_WEBGPU_EP_LIBRARY";
+  ::SetLastError(ERROR_SUCCESS);
+  const auto size = ::GetEnvironmentVariableW(name, nullptr, 0);
+  const bool existed = size != 0 || ::GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+  std::wstring original(size, L'\0');
+  if (size != 0) {
+    original.resize(::GetEnvironmentVariableW(name, original.data(), size));
+  }
+  ScopeGuard restore([&]() noexcept { ::SetEnvironmentVariableW(name, existed ? original.c_str() : nullptr); });
+  ASSERT_TRUE(::SetEnvironmentVariableW(name, provider_path.c_str()));
+#else
+  test::ScopedEnvironmentVariable override(kOverrideEnv, PathToUtf8(provider_path));
+#endif
+
+  std::filesystem::path registered;
+  auto register_ep = [&](const std::string&, const std::filesystem::path& path) {
+    registered = path;
+    return true;
+  };
+  test::NullLogger logger;
+  WebGpuEpBootstrapper overridden(PathToUtf8(unicode_root / "unused"), register_ep);
+  ASSERT_TRUE(overridden.DownloadAndRegister(false, nullptr, logger));
+  EXPECT_EQ(registered, std::filesystem::absolute(provider_path));
+
+#ifdef _WIN32
+  ASSERT_TRUE(::SetEnvironmentVariableW(name, nullptr));
+#else
+  test::SetEnvironmentVariable(kOverrideEnv, std::nullopt);
+#endif
+  FakeDownloads downloads;
+  const std::string url = "https://example.test/unicode-provider";
+  downloads.SetSequence(url, {AsBytes("unicode-bundle-provider")});
+  const auto manifest = MakeRawManifest("unicode-bundle", url);
+  const auto install_root = unicode_root / "install";
+  const auto load_manifest = [manifest] { return std::optional<EpBundleManifest>(manifest); };
+  WebGpuEpBootstrapper installed(PathToUtf8(install_root), register_ep, load_manifest, downloads.AsFn());
+  ASSERT_TRUE(installed.DownloadAndRegister(false, nullptr, logger));
+  EXPECT_TRUE(std::filesystem::is_regular_file(registered));
+  EXPECT_TRUE(std::filesystem::exists(install_root / "active"));
 }
 
 TEST(WebGpuEpBootstrapperTest, OverrideCancellationBeforeRegistrationReturnsFalse) {

@@ -3,6 +3,8 @@
 #include "configuration.h"
 #include "exception.h"
 #include "hosting/host_profile.h"
+#include "util/utf8_path.h"
+#include "utils/temp_path.h"
 
 #include <gtest/gtest.h>
 
@@ -54,6 +56,22 @@ TEST(HostProfileTest, ResolvesNativeDefaultsBeforeComparingProfiles) {
   explicit_config.app_data_dir =
       (*explicit_config.app_data_dir + std::string(1, std::filesystem::path::preferred_separator) + ".");
   EXPECT_EQ(implicit.key, fl::hosting::BuildHostProfile(explicit_config, Runtime()).key);
+}
+
+TEST(HostProfileTest, PreservesUnicodeDirectoryPaths) {
+  auto root = fl::test::TempPath::CreateTempDir("fl_unicode_host_");
+  const auto directory = root.path() / u8"caf\u00e9-\u6f22\U0001f600";
+  auto config = Configuration();
+  config.app_data_dir = fl::PathToUtf8(directory / "data");
+  config.model_cache_dir = fl::PathToUtf8(directory / "models");
+  config.logs_dir = fl::PathToUtf8(directory / "logs");
+
+  const auto profile = fl::hosting::BuildHostProfile(config, Runtime());
+  EXPECT_EQ(*profile.configuration.app_data_dir, fl::PathToUtf8(std::filesystem::weakly_canonical(directory / "data")));
+  EXPECT_EQ(*profile.configuration.model_cache_dir,
+            fl::PathToUtf8(std::filesystem::weakly_canonical(directory / "models")));
+  EXPECT_EQ(*profile.configuration.logs_dir, fl::PathToUtf8(std::filesystem::weakly_canonical(directory / "logs")));
+  EXPECT_EQ(profile.key, fl::hosting::BuildHostProfile(profile.configuration, Runtime()).key);
 }
 
 TEST(HostProfileTest, PreservesDistinctCatalogOverridesAndOrdering) {

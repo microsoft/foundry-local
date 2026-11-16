@@ -13,6 +13,7 @@
 #include "telemetry/telemetry.h"
 #include "util/path_safety.h"
 #include "util/region_fallback.h"
+#include "util/utf8_path.h"
 #include "utils.h"
 
 #include <foundry_local/foundry_local_c.h>
@@ -37,7 +38,7 @@ const char* kInferenceModelFileName = "inference_model.json";
 const char* kDefaultRegistryRegion = "centralus";
 
 bool IsRevisionName(const std::filesystem::path& name) {
-  const auto value = name.string();
+  const auto value = PathToUtf8(name);
   if (value.size() < 2 || value.front() != 'v') {
     return false;
   }
@@ -79,7 +80,8 @@ void ValidateRemovalOwnership(const std::filesystem::path& root, const std::stri
     const auto metadata_id = ReadModelIdForRemoval(entry.path());
     if (!metadata_id.empty() && metadata_id != model_id) {
       FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-               "cannot remove model cache containing another model: " + metadata_id + " at " + entry.path().string());
+               "cannot remove model cache containing another model: " + metadata_id + " at " +
+                   PathToUtf8(entry.path()));
     }
   }
 }
@@ -118,12 +120,13 @@ bool CanRemoveNonstandardParent(const std::filesystem::path& parent, const std::
 /// subdirectory.  This is the definitive proof that a download completed
 /// successfully — DownloadModel writes it in Step 3.
 bool HasInferenceModelJson(const std::string& model_path) {
-  if (std::filesystem::exists(std::filesystem::path(model_path) / kInferenceModelFileName)) {
+  const auto native_path = PathFromUtf8(model_path);
+  if (std::filesystem::exists(native_path / kInferenceModelFileName)) {
     return true;
   }
 
   std::error_code ec;
-  std::filesystem::directory_iterator it(model_path, ec);
+  std::filesystem::directory_iterator it(native_path, ec);
   if (ec) {
     return false;
   }
@@ -143,13 +146,14 @@ bool HasInferenceModelJson(const std::string& model_path) {
 /// For single-variant models this is model_path itself.
 /// For multi-variant models it's the first subdirectory containing genai_config.json.
 std::string ResolveEffectiveModelPath(const std::string& model_path) {
-  auto root_config = std::filesystem::path(model_path) / kGenAIConfigFileName;
+  const auto native_path = PathFromUtf8(model_path);
+  auto root_config = native_path / kGenAIConfigFileName;
   if (std::filesystem::exists(root_config)) {
     return model_path;
   }
 
   std::error_code ec;
-  std::filesystem::directory_iterator it(model_path, ec);
+  std::filesystem::directory_iterator it(native_path, ec);
   if (ec) {
     return model_path;
   }
@@ -158,7 +162,7 @@ std::string ResolveEffectiveModelPath(const std::string& model_path) {
     if (entry.is_directory(ec)) {
       auto sub_config = entry.path() / kGenAIConfigFileName;
       if (std::filesystem::exists(sub_config)) {
-        return entry.path().string();
+        return PathToUtf8(entry.path());
       }
     }
   }
@@ -305,20 +309,20 @@ std::string DownloadManager::ComputeModelPath(const ModelInfo& info) const {
     sanitized_model_dir = FixVersionSuffix(info.model_id);
   }
 
-  std::filesystem::path full_path(cache_directory_);
+  auto full_path = PathFromUtf8(cache_directory_);
   if (!publisher.empty()) {
-    full_path /= SanitizeForPathSegment(publisher);
+    full_path /= PathFromUtf8(SanitizeForPathSegment(publisher));
   }
-  full_path /= sanitized_model_dir;
+  full_path /= PathFromUtf8(sanitized_model_dir);
 
   // Final defense in depth: even after segment-level sanitization, confirm the
   // resolved path is still inside the cache directory.
-  if (!IsPathWithinDirectory(full_path, std::filesystem::path(cache_directory_))) {
+  if (!IsPathWithinDirectory(full_path, PathFromUtf8(cache_directory_))) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
-             "computed model path escapes cache directory: " + full_path.string());
+             "computed model path escapes cache directory: " + PathToUtf8(full_path));
   }
 
-  return full_path.string();
+  return PathToUtf8(full_path);
 }
 
 std::string DownloadManager::DownloadModel(const ModelInfo& info,
@@ -353,11 +357,12 @@ std::string DownloadManager::DownloadModel(const ModelInfo& info,
   };
 
   auto model_path = ComputeModelPath(info);
+  const auto native_model_path = PathFromUtf8(model_path);
 
   // Fast path: serve the cache without taking the cross-process lock.
   // A valid cache hit requires: directory exists, no in-progress signal file, and
   // inference_model.json is present (written by DownloadModel on successful completion).
-  auto signal_path = std::filesystem::path(model_path) / kDownloadSignalFileName;
+  auto signal_path = native_model_path / kDownloadSignalFileName;
   if (IsCompletedModelPath(model_path)) {
     // Already cached and download was complete — cancellation request is
     // meaningless at 100%, so the return value is intentionally ignored.
@@ -378,7 +383,7 @@ std::string DownloadManager::DownloadModel(const ModelInfo& info,
 
   // Create output directory before taking the cross-process lock, since the lock
   // file lives inside it.
-  std::filesystem::create_directories(model_path);
+  std::filesystem::create_directories(native_model_path);
 
   // Serialize across processes that share this cache directory. Inside the
   // running process the download mutex already serializes downloads; the file
@@ -390,7 +395,7 @@ std::string DownloadManager::DownloadModel(const ModelInfo& info,
     // other process to finish.
     return progress_cb && progress_cb(0.0f) != 0;
   };
-  auto lock = CrossProcessFileLock::TryAcquireForDirectory(model_path, logger_);
+  auto lock = CrossProcessFileLock::TryAcquireForDirectory(native_model_path, logger_);
   if (!lock) {
     logger_.Log(LogLevel::Information,
                 "Model download is being performed by another process. Waiting on lock at '" +
@@ -415,7 +420,8 @@ std::string DownloadManager::DownloadModel(const ModelInfo& info,
     CrossProcessFileLock::WaitExitReason wait_exit_reason = CrossProcessFileLock::WaitExitReason::kNone;
     try {
       lock = CrossProcessFileLock::WaitForDirectoryLock(
-          model_path, cancel_pred, logger_, std::chrono::milliseconds{1250}, std::chrono::hours{3}, &wait_exit_reason);
+          native_model_path, cancel_pred, logger_, std::chrono::milliseconds{1250}, std::chrono::hours{3},
+          &wait_exit_reason);
     } catch (const std::exception& ex) {
       record_lock_wait();
       switch (wait_exit_reason) {
@@ -497,16 +503,16 @@ std::string DownloadManager::DownloadModel(const ModelInfo& info,
       if (stats.file_count == 0) {
         FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "test model package contains no files: " + info.model_id);
       }
-      const auto config_path = std::filesystem::path(model_path) / kGenAIConfigFileName;
+      const auto config_path = native_model_path / kGenAIConfigFileName;
       if (info.task == "ranking" || info.task == "decision") {
-        const auto package = ReadNonGenerativePackage(model_path, /*allow_in_progress=*/true);
+        const auto package = ReadNonGenerativePackage(native_model_path, /*allow_in_progress=*/true);
         if (!package || (!package->task.empty() && package->task != info.task)) {
           FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "model package does not match task: ", info.task);
         }
       } else if (info.task == "chat-completion" || info.task == "coding" ||
                  info.task == "vision-language-chat" || info.task == "automatic-speech-recognition" ||
                  info.task == "embeddings") {
-        if (!GenAIConfig::LoadFromFile(config_path.string()).model) {
+        if (!GenAIConfig::LoadFromFile(config_path).model) {
           FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "test model package has no GenAI model configuration");
         }
       } else {
@@ -543,7 +549,7 @@ bool DownloadManager::IsModelCached(const ModelInfo& info) const {
 }
 
 bool DownloadManager::IsCompletedModelPath(const std::string& path) {
-  const auto root = std::filesystem::path(path);
+  const auto root = PathFromUtf8(path);
   return !path.empty() && std::filesystem::is_directory(root) &&
       !std::filesystem::exists(root / kDownloadSignalFileName) &&
       !std::filesystem::exists(root.parent_path() / kDownloadSignalFileName) &&
@@ -552,7 +558,7 @@ bool DownloadManager::IsCompletedModelPath(const std::string& path) {
 
 std::string DownloadManager::GetModelCachePath(const ModelInfo& info) const {
   auto model_path = ComputeModelPath(info);
-  if (std::filesystem::exists(model_path)) {
+  if (std::filesystem::exists(PathFromUtf8(model_path))) {
     return model_path;
   }
 
@@ -574,18 +580,19 @@ void DownloadManager::RemoveModelFromCache(const ModelInfo& info, const std::str
   // deletes the files it considers cached. Its cached flag/path can then remain stale, and a later load can fail.
   // Loaded models in other processes do not hold this lock either. Applications sharing a cache must coordinate
   // removal with other instances using that model.
-  auto model_path = std::filesystem::path(ComputeModelPath(info));
+  auto model_path = PathFromUtf8(ComputeModelPath(info));
   // Downloads can return a revision subdirectory. Remove their computed root, but preserve support for models
   // discovered by the scanner at a different location within the configured cache.
-  const bool nonstandard_path = !local_path.empty() && !IsPathWithinDirectory(local_path, model_path);
+  const bool nonstandard_path = !local_path.empty() && !IsPathWithinDirectory(PathFromUtf8(local_path), model_path);
   if (nonstandard_path) {
-    model_path = local_path;
+    model_path = PathFromUtf8(local_path);
   }
 
-  const auto cache_root = std::filesystem::path(cache_directory_);
+  const auto cache_root = PathFromUtf8(cache_directory_);
   const auto validate_path = [&]() {
     if (!IsPathWithinDirectory(model_path, cache_root) || IsPathWithinDirectory(cache_root, model_path)) {
-      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "model removal path is not inside the cache: " + model_path.string());
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
+               "model removal path is not inside the cache: " + PathToUtf8(model_path));
     }
   };
 
@@ -627,7 +634,7 @@ void DownloadManager::RemoveModelFromCache(const ModelInfo& info, const std::str
   ValidateRemovalOwnership(model_path, info.model_id);
   // Keep the root and its live lock intact: unlinking the lock during protected work would let another downloader
   // acquire a different lock file. The lock removes itself on release; an empty root is not a cache hit.
-  model_load_manager.RunWithUnloadedModelsInDirectory(model_path.string(), [&]() {
+  model_load_manager.RunWithUnloadedModelsInDirectory(PathToUtf8(model_path), [&]() {
     for (const auto& entry : std::filesystem::directory_iterator(model_path)) {
       if (entry.path() != lock->path()) {
         std::filesystem::remove_all(entry.path());

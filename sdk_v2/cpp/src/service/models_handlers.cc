@@ -13,6 +13,7 @@
 #include "service/web_service.h"
 #include "telemetry/telemetry_action_tracker.h"
 #include "util/path_safety.h"
+#include "util/utf8_path.h"
 
 #include <foundry_local/foundry_local_c.h>  // for FOUNDRY_LOCAL_MODEL_PROP_* constants
 
@@ -84,7 +85,7 @@ std::optional<std::filesystem::path> CanonicalModelPath(const std::string& path)
   try {
     std::filesystem::path canonical;
     std::string error;
-    if (platform::GetWeaklyCanonicalPath(std::filesystem::path(path), canonical, error)) {
+    if (platform::GetWeaklyCanonicalPath(PathFromUtf8(path), canonical, error)) {
       return canonical;
     }
   } catch (const std::filesystem::filesystem_error&) {
@@ -110,7 +111,7 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ValidateExpectedModelPath(
 
   const auto actual = CanonicalModelPath(model_path);
   // Use the loader's identity rules; unload must still work after the artifact directory is removed.
-  if (!actual || !ModelPathsEqual(actual->string(), expected->string())) {
+  if (!actual || !ModelPathsEqual(PathToUtf8(*actual), PathToUtf8(*expected))) {
     return ErrorResponse(Status::CODE_409, "Model path mismatch",
                          "expected_model_path does not match the server's model path");
   }

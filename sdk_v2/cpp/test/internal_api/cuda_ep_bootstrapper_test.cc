@@ -7,6 +7,8 @@
 #include "internal_api/ep_bundle_test_helpers.h"
 #include "internal_api/test_helpers.h"
 #include "logger.h"
+#include "util/scope_guard.h"
+#include "util/utf8_path.h"
 #include "utils/scoped_environment_variable.h"
 #include "utils/temp_path.h"
 
@@ -23,6 +25,13 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace fl {
 
@@ -272,6 +281,40 @@ TEST(CudaEpBootstrapperTest, OverrideCancellationBeforeRegistrationReturnsFalse)
 }
 
 #if (defined(_WIN32) && (defined(_M_ARM64) || defined(_M_X64))) || defined(__linux__)
+TEST(CudaEpBootstrapperTest, InstallsBundleUnderUnicodeDirectory) {
+  auto root = test::TempPath::CreateTempDir("fl_unicode_cuda_");
+  const auto install_root = root.path() / u8"caf\u00e9-\u6f22\U0001f600";
+#ifdef _WIN32
+  constexpr auto name = L"FOUNDRY_LOCAL_CUDA_EP_LIBRARY";
+  ::SetLastError(ERROR_SUCCESS);
+  const auto size = ::GetEnvironmentVariableW(name, nullptr, 0);
+  const bool existed = size != 0 || ::GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+  std::wstring original(size, L'\0');
+  if (size != 0) {
+    original.resize(::GetEnvironmentVariableW(name, original.data(), size));
+  }
+  ScopeGuard restore([&]() noexcept { ::SetEnvironmentVariableW(name, existed ? original.c_str() : nullptr); });
+  ASSERT_TRUE(::SetEnvironmentVariableW(name, nullptr) || ::GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+#else
+  test::ScopedEnvironmentVariable override(kOverrideEnv, "");
+#endif
+
+  FakeDownloads downloads;
+  const auto manifest = MakeRawManifest(downloads, "unicode-bundle");
+  std::filesystem::path registered;
+  auto bootstrapper = MakeInstalledBundleBootstrapper(
+      PathToUtf8(install_root),
+      [&](const std::string&, const std::filesystem::path& path) {
+        registered = path;
+        return true;
+      },
+      manifest, downloads.AsFn());
+  NullLogger logger;
+  ASSERT_TRUE(bootstrapper.DownloadAndRegister(false, nullptr, logger));
+  EXPECT_TRUE(std::filesystem::is_regular_file(registered));
+  EXPECT_TRUE(std::filesystem::exists(install_root / "active"));
+}
+
 TEST(CudaEpBootstrapperTest, BundleActivationFailurePreventsRegistration) {
   auto root = test::TempPath::CreateTempDir("fl_cuda_bootstrapper_");
   FakeDownloads downloads;

@@ -36,6 +36,7 @@
 #include "telemetry/telemetry_metadata.h"
 #include "util/process_shutdown.h"
 #include "util/string_utils.h"
+#include "util/utf8_path.h"
 #include "utils.h"
 
 #if FOUNDRY_LOCAL_HAS_EP_CATALOG
@@ -315,7 +316,7 @@ Manager::Manager(const Configuration& config) : config_(config) {
           "WebGpuExecutionProvider";
       try {
         OgaRegisterExecutionProviderLibrary(oga_registration_name.data(),
-                                            library_path.string().c_str());
+                                            PathToUtf8(library_path).c_str());
         registered_ep_libraries_.emplace_back(oga_registration_name);
       } catch (const std::exception& error) {
         OrtStatus* unregister_status =
@@ -333,7 +334,7 @@ Manager::Manager(const Configuration& config) : config_(config) {
 
     auto version = GetEpVersion(*ort_api_, *ort_env_, registration_name);
     log.Log(LogLevel::Information, std::string("EP registration: '") + registration_name +
-                                       "' registered successfully (library=" + library_path.string() +
+                                       "' registered successfully (library=" + PathToUtf8(library_path) +
                                        ", version=" + version + ")");
     return true;
   };
@@ -362,8 +363,8 @@ Manager::Manager(const Configuration& config) : config_(config) {
   // CUDA EP — only if an NVIDIA GPU is detected. Rooted under app_data_dir (not the model cache
   // parent) so the install survives a user pointing model_cache_dir somewhere ephemeral.
   if (has_nvidia_gpu) {
-    const auto cuda_ep_root = std::filesystem::path(*config_.app_data_dir) / "ep" / "cuda-ep";
-    bootstrappers.push_back(std::make_unique<CudaEpBootstrapper>(cuda_ep_root.string(), register_ep));
+    const auto cuda_ep_root = PathFromUtf8(*config_.app_data_dir) / "ep" / "cuda-ep";
+    bootstrappers.push_back(std::make_unique<CudaEpBootstrapper>(PathToUtf8(cuda_ep_root), register_ep));
   }
 
 #if defined(__APPLE__)
@@ -375,8 +376,8 @@ Manager::Manager(const Configuration& config) : config_(config) {
   // Avoid downloading WebGPU when ORT's pre-registration hardware inventory has no GPU.
   if (WebGpuEpBootstrapper::IsSupportedPlatform() &&
       Utils::HasGpuHardwareDevice(*ort_api_, *ort_env_, *logger_)) {
-    const auto webgpu_ep_root = std::filesystem::path(*config_.app_data_dir) / "ep" / "webgpu-ep";
-    bootstrappers.push_back(std::make_unique<WebGpuEpBootstrapper>(webgpu_ep_root.string(), register_ep));
+    const auto webgpu_ep_root = PathFromUtf8(*config_.app_data_dir) / "ep" / "webgpu-ep";
+    bootstrappers.push_back(std::make_unique<WebGpuEpBootstrapper>(PathToUtf8(webgpu_ep_root), register_ep));
   }
 #endif
 #endif
@@ -442,7 +443,7 @@ Manager::Manager(const Configuration& config) : config_(config) {
       [this](ModelInfo info, std::string local_path) { return CreateModel(std::move(info), std::move(local_path)); },
       *ep_detector_, *logger_, config_.external_service_url.has_value(), *telemetry_);
   local_catalog_ = std::make_unique<LocalModelCatalog>(
-      download_manager_->GetCacheDirectory(),
+      PathFromUtf8(download_manager_->GetCacheDirectory()),
       [this](ModelInfo info, std::string local_path) {
         return CreateLocalModel(std::move(info), std::move(local_path));
       },
