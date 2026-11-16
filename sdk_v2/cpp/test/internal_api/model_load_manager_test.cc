@@ -16,8 +16,16 @@
 
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <utility>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -121,6 +129,12 @@ class TempModelDir {
 // EP Guard Tests
 // ---------------------------------------------------------------------------
 
+TEST(TryIsPathWithinDirectoryTest, DistinguishesContainedAndOutsidePaths) {
+  auto root = fl::test::TempPath::CreateTempDir("fl_containment_");
+  EXPECT_EQ(fl::TryIsPathWithinDirectory(root.path() / "child", root.path()), std::optional<bool>(true));
+  EXPECT_EQ(fl::TryIsPathWithinDirectory(root.path() / ".." / "outside", root.path()), std::optional<bool>(false));
+}
+
 TEST(ModelLoadManagerTest, RejectsRemovalWhenDirectoryCannotBeResolved) {
   auto root = fl::test::TempPath::CreateTempDir("fl_unresolved_removal_");
   const auto loop = root.path() / "loop";
@@ -145,6 +159,9 @@ TEST(ModelLoadManagerTest, RejectsRemovalWhenDirectoryCannotBeResolved) {
   const auto result = manager.LoadModel(model_path.string(), "unresolved-model:1", fl::ExecutionProvider::kCPU);
   ASSERT_EQ(result.status, fl::ModelLoadManager::LoadStatus::kSuccess);
   EXPECT_FALSE(fl::TryIsPathWithinDirectory(model_path, loop).has_value());
+  EXPECT_FALSE(fl::TryIsPathWithinDirectory(loop, model_path).has_value());
+  EXPECT_FALSE(fl::IsPathWithinDirectory(model_path, loop));
+  EXPECT_FALSE(fl::IsPathWithinDirectory(loop, model_path));
 
   bool removal_started = false;
   EXPECT_THROW(manager.RunWithUnloadedModelsInDirectory(loop.string(), [&] { removal_started = true; }),

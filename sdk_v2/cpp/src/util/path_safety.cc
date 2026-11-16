@@ -51,18 +51,18 @@ bool ModelPathsEqual(std::string_view left, std::string_view right) {
 #endif
 }
 
-bool IsPathWithinDirectory(const std::filesystem::path& candidate,
-                           const std::filesystem::path& root) {
+std::optional<bool> TryIsPathWithinDirectory(const std::filesystem::path& candidate,
+                                             const std::filesystem::path& root) {
   std::filesystem::path canonical_candidate;
   std::filesystem::path canonical_root;
   std::string error_message;
 
   if (!platform::GetWeaklyCanonicalPath(candidate, canonical_candidate, error_message)) {
-    return false;
+    return std::nullopt;
   }
 
   if (!platform::GetWeaklyCanonicalPath(root, canonical_root, error_message)) {
-    return false;
+    return std::nullopt;
   }
 
   // Compare path components rather than raw strings to avoid trailing-separator
@@ -80,6 +80,11 @@ bool IsPathWithinDirectory(const std::filesystem::path& candidate,
   }
 
   return true;
+}
+
+bool IsPathWithinDirectory(const std::filesystem::path& candidate,
+                           const std::filesystem::path& root) {
+  return TryIsPathWithinDirectory(candidate, root).value_or(false);
 }
 
 }  // namespace fl
