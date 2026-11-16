@@ -124,11 +124,6 @@ std::vector<DelimitedRegion> FindDelimitedRegions(std::string_view text,
 
 std::optional<HarmonyProtocol> QualifyHarmonyProtocol(std::string_view model_type, Preprocessor& preprocessor) {
   if (model_type != "gptoss") return std::nullopt;
-#if !FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN
-  (void)preprocessor;
-  FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-           "GPT-OSS Harmony requires an ORT GenAI runtime exposing sampled terminal-token identity");
-#else
   const auto resolve = [&](const char* spelling) {
     const auto encoded = preprocessor.Encode(spelling);
     const auto literal = preprocessor.EncodeLiteral(spelling);
@@ -199,7 +194,6 @@ std::optional<HarmonyProtocol> QualifyHarmonyProtocol(std::string_view model_typ
   const auto prefix = preprocessor.Encode(HarmonyProtocol::kAssistantPrefix);
   protocol.assistant_prefix_tokens.assign(prefix->SequenceData(0), prefix->SequenceData(0) + prefix->SequenceCount(0));
   return protocol;
-#endif
 }
 
 ModelCapabilities ResolveModelCapabilities(std::string_view model_type, Preprocessor& preprocessor,

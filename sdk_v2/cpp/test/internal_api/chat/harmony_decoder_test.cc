@@ -382,9 +382,6 @@ class HarmonyOutputGenerator final : public ChatGenerator {
 class HarmonySessionTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {
-#if !FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN
-    GTEST_SKIP() << "Harmony sessions require the sampled terminal-token API";
-#endif
     directory_ = test::MakeUniqueTempPath("harmony_session_");
     std::filesystem::create_directory(directory_);
     const auto source = test::GetTestDataPath("tiny-paged-attention");
