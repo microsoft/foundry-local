@@ -333,19 +333,24 @@ TEST_F(ToolCallFixture, CustomToolCallDeliversRawArguments) {
   using namespace foundry_local;
 
   const std::string expected_payload = "hello a.txt";
+  // Use a neutral name: without its stock grammar, "apply_patch" primes small models to emit structured patch
+  // objects, which exercises recovery fidelity rather than raw-payload transport.
+  const std::string tool_name = "echo_text";
   ChatSession session(tool_model());
   session.AddToolDefinition(ToolDefinition::Custom(
-      "apply_patch", "A test tool that accepts an opaque string. Copy the supplied input exactly."));
+      tool_name, "A test tool that accepts an opaque string. Copy the supplied input exactly."));
 
   Request request{
-      SystemMessage("This is a custom-tool transport test, not a patch-writing task. Call apply_patch with the user's "
-                    "literal string as its input. Do not interpret or paraphrase the string."),
+      SystemMessage("This is a custom-tool transport test. Call " + tool_name +
+                    " with the user's literal string as its input. Do not interpret or paraphrase the string."),
       UserMessage("Use exactly this input string: " + expected_payload),
   };
   RequestOptions opts;
   opts.search.temperature = 0.0f;
   opts.search.max_output_tokens = 256;
   opts.tool_choice = FOUNDRY_LOCAL_TOOL_CHOICE_REQUIRED;
+  // The continuation supplies one result, so the turn must contain exactly one call.
+  opts.additional_options.Set("parallel_tool_calls", "false");
   request.SetOptions(opts);
 
   Response response = session.ProcessRequest(request);
@@ -361,7 +366,7 @@ TEST_F(ToolCallFixture, CustomToolCallDeliversRawArguments) {
     }
 
     auto tc = item.GetToolCall();
-    EXPECT_EQ(tc.name, "apply_patch");
+    EXPECT_EQ(tc.name, tool_name);
     EXPECT_FALSE(tc.call_id.empty());
     tool_call_id = tc.call_id;
     payload = tc.arguments;
@@ -381,8 +386,8 @@ TEST_F(ToolCallFixture, CustomToolCallDeliversRawArguments) {
   ASSERT_FALSE(payload.empty());
 
   Request continuation;
-  continuation.AddItem(Item::ToolResult(tool_call_id, "Patch applied successfully."));
-  continuation.AddItem(UserMessage("Confirm the patch result in one short sentence."));
+  continuation.AddItem(Item::ToolResult(tool_call_id, "Echoed successfully."));
+  continuation.AddItem(UserMessage("Confirm the tool result in one short sentence."));
   RequestOptions continuation_options;
   continuation_options.search.temperature = 0.0f;
   continuation_options.search.max_output_tokens = 128;
