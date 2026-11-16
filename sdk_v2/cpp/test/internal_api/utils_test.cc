@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -22,6 +23,9 @@
 #include <string_view>
 
 #ifdef _WIN32
+#include "util/native_daily_file_sink.h"
+
+#include <ctime>
 #include <windows.h>
 #else
 #include <unistd.h>
@@ -87,6 +91,74 @@ TEST(UtilsTest, UnicodeHomeUsesNativeDirectoriesAndWritesDailyLog) {
   }
   EXPECT_TRUE(found_log);
 }
+
+#ifdef _WIN32
+TEST(UtilsTest, NativeDailyLogRotatesAtLocalMidnightAcrossDaylightSavingTransitions) {
+  const auto original_timezone = (fl::test::GetEnvironmentVariable)("TZ");
+  ScopeGuard restore([&]() noexcept {
+    try {
+      (fl::test::SetEnvironmentVariable)("TZ", original_timezone);
+      _tzset();
+    } catch (...) {
+    }
+  });
+  (fl::test::SetEnvironmentVariable)("TZ", "PST8PDT");
+  _tzset();
+
+  const auto local_time = [](int year, int month, int day, int hour, int minute) {
+    std::tm date{};
+    date.tm_year = year - 1900;
+    date.tm_mon = month - 1;
+    date.tm_mday = day;
+    date.tm_hour = hour;
+    date.tm_min = minute;
+    date.tm_isdst = -1;
+    return spdlog::log_clock::from_time_t(std::mktime(&date));
+  };
+  const auto spring = local_time(2026, 3, 8, 0, 1);
+  const auto fall = local_time(2026, 11, 1, 0, 1);
+  EXPECT_EQ(NextLocalMidnight(spring), local_time(2026, 3, 9, 0, 0));
+  EXPECT_EQ(NextLocalMidnight(fall), local_time(2026, 11, 2, 0, 0));
+  EXPECT_EQ(NextLocalMidnight(spring) - local_time(2026, 3, 8, 0, 0), std::chrono::hours(23));
+  EXPECT_EQ(NextLocalMidnight(fall) - local_time(2026, 11, 1, 0, 0), std::chrono::hours(25));
+
+  auto root = fl::test::TempPath::CreateTempDir("fl_daily_log_");
+  const auto directory = root.path() / u8"caf\u00e9-\u6f22\U0001f600";
+  std::filesystem::create_directories(directory);
+  const auto write = [](NativeDailyFileSink& sink, spdlog::log_clock::time_point time, const char* text) {
+    sink.log(spdlog::details::log_msg(time, {}, "test", spdlog::level::info, text));
+  };
+  {
+    NativeDailyFileSink sink(directory, spring);
+    sink.set_pattern("%v");
+    write(sink, spring, "spring-start");
+    write(sink, local_time(2026, 3, 8, 23, 59), "spring-end");
+    write(sink, local_time(2026, 3, 9, 0, 0), "spring-next");
+    write(sink, local_time(2026, 3, 9, 23, 59), "ordinary-end");
+    write(sink, local_time(2026, 3, 10, 0, 0), "ordinary-next");
+    write(sink, fall, "fall-start");
+    write(sink, local_time(2026, 11, 1, 23, 59), "fall-end");
+    write(sink, local_time(2026, 11, 2, 0, 0), "fall-next");
+    sink.flush();
+  }
+  {
+    NativeDailyFileSink sink(directory, local_time(2026, 11, 2, 12, 0));
+    sink.set_pattern("%v");
+    write(sink, local_time(2026, 11, 2, 12, 0), "appended");
+    sink.flush();
+  }
+
+  const auto contents = [&](const char* name) {
+    std::ifstream input(directory / name, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+  };
+  EXPECT_EQ(contents("foundry_local_2026-03-08.log"), "spring-start\r\nspring-end\r\n");
+  EXPECT_EQ(contents("foundry_local_2026-03-09.log"), "spring-next\r\nordinary-end\r\n");
+  EXPECT_EQ(contents("foundry_local_2026-03-10.log"), "ordinary-next\r\n");
+  EXPECT_EQ(contents("foundry_local_2026-11-01.log"), "fall-start\r\nfall-end\r\n");
+  EXPECT_EQ(contents("foundry_local_2026-11-02.log"), "fall-next\r\nappended\r\n");
+}
+#endif
 
 // ========================================================================
 // SplitModelNameAndVersion tests
