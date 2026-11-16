@@ -4,6 +4,7 @@
 
 #include "exception.h"
 #include "logger.h"
+#include "util/utf8_path.h"
 
 #include <onnxruntime_c_api.h>
 
@@ -55,6 +56,23 @@ static std::optional<std::string> SafeGetEnv(const char* name) {
 
   return std::nullopt;
 }
+
+static std::optional<std::string> GetPathEnvUtf8(const wchar_t* name) {
+  DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
+  while (size != 0) {
+    std::wstring value(size, L'\0');
+    const DWORD length = GetEnvironmentVariableW(name, value.data(), size);
+    if (length == 0) {
+      return std::nullopt;
+    }
+    if (length < size) {
+      value.resize(length);
+      return PathToUtf8(std::filesystem::path(value));
+    }
+    size = length;
+  }
+  return std::nullopt;
+}
 #endif
 
 std::optional<std::string> Utils::GetEnv(const char* name) {
@@ -66,15 +84,24 @@ std::optional<std::string> Utils::GetEnv(const char* name) {
 #endif
 }
 
+std::optional<std::string> Utils::GetPathEnv(const char* name) {
+#ifdef _WIN32
+  const auto native_name = PathFromUtf8(name);
+  return GetPathEnvUtf8(native_name.c_str());
+#else
+  return GetEnv(name);
+#endif
+}
+
 std::string Utils::GetHomeDir() {
 #ifdef _WIN32
-  auto home = GetEnv("USERPROFILE");
+  auto home = GetPathEnvUtf8(L"USERPROFILE");
   if (home.has_value() && !home->empty()) {
     return *home;
   }
 
-  auto drive = GetEnv("HOMEDRIVE");
-  auto path = GetEnv("HOMEPATH");
+  auto drive = GetPathEnvUtf8(L"HOMEDRIVE");
+  auto path = GetPathEnvUtf8(L"HOMEPATH");
   if (drive.has_value() && path.has_value() && !drive->empty() && !path->empty()) {
     return *drive + *path;
   }
@@ -127,30 +154,10 @@ bool Utils::EnsureDirectoryExists(const std::string& path) {
     return false;
   }
 
-#ifdef _WIN32
-  // Walk the path creating each level
-  std::string current;
-  for (size_t i = 0; i < path.size(); ++i) {
-    current += path[i];
-    if (path[i] == '/' || path[i] == '\\' || i == path.size() - 1) {
-      if (current.size() > 1 && !(current.size() == 3 && current[1] == ':')) {
-        CreateDirectoryA(current.c_str(), nullptr);
-      }
-    }
-  }
-  DWORD attrs = GetFileAttributesA(path.c_str());
-  return (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY));
-#else
-  // Simple recursive mkdir using system
-  std::string cmd = "mkdir -p '" + path + "'";
-  int ret = system(cmd.c_str());
-  if (ret != 0) {
-    return false;
-  }
-
-  struct stat st;
-  return (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
-#endif
+  const auto native_path = PathFromUtf8(path);
+  std::error_code ec;
+  std::filesystem::create_directories(native_path, ec);
+  return !ec && std::filesystem::is_directory(native_path, ec) && !ec;
 }
 
 bool Utils::RemoveDirectoryRecursive(const std::string& path) {

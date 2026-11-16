@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #include "download/blob_download_state.h"
 #include "logger.h"
+#include "util/utf8_path.h"
 
 #include <algorithm>
 #include <chrono>
@@ -83,7 +84,7 @@ std::unique_ptr<BlobDownloadState> BlobDownloadState::CreateNew(std::string blob
                                                                 int32_t total_chunks) {
   auto state = std::make_unique<BlobDownloadState>();
   state->blob_name = std::move(blob_name);
-  state->local_file_path = local_file_path.string();
+  state->local_file_path = local_file_path;
   state->blob_size = blob_size;
   state->chunk_size = chunk_size;
   state->total_chunks = total_chunks;
@@ -112,7 +113,7 @@ std::unique_ptr<BlobDownloadState> BlobDownloadState::LoadState(std::string blob
 
   std::ifstream in(state_path, std::ios::binary);
   if (!in) {
-    logger.Log(LogLevel::Warning, "Could not open download state file: " + state_path.string());
+    logger.Log(LogLevel::Warning, "Could not open download state file: " + PathToUtf8(state_path));
     return nullptr;
   }
 
@@ -121,7 +122,7 @@ std::unique_ptr<BlobDownloadState> BlobDownloadState::LoadState(std::string blob
   uint8_t version = 0;
   if (!in || std::memcmp(magic, kMagic, 4) != 0 || !ReadNative(in, version) || version != kVersion) {
     logger.Log(LogLevel::Warning,
-               "Download state file " + state_path.string() + " has unexpected magic/version; ignoring");
+               "Download state file " + PathToUtf8(state_path) + " has unexpected magic/version; ignoring");
     return nullptr;
   }
 
@@ -136,7 +137,7 @@ std::unique_ptr<BlobDownloadState> BlobDownloadState::LoadState(std::string blob
   if (!ReadNative(in, blob_size) || !ReadNative(in, chunk_size) || !ReadNative(in, total_chunks) ||
       !ReadNative(in, bitmap_byte_aligned_start) || !ReadNative(in, highest_completed_chunk) ||
       !ReadNative(in, completed_count) || !ReadNative(in, last_modified_unix_ms) || !ReadNative(in, trunc_len)) {
-    logger.Log(LogLevel::Warning, "Download state header truncated: " + state_path.string());
+    logger.Log(LogLevel::Warning, "Download state header truncated: " + PathToUtf8(state_path));
     return nullptr;
   }
 
@@ -144,7 +145,7 @@ std::unique_ptr<BlobDownloadState> BlobDownloadState::LoadState(std::string blob
   if (blob_size != expected_blob_size || chunk_size != expected_chunk_size ||
       total_chunks != expected_total_chunks) {
     logger.Log(LogLevel::Information,
-               "Download state for " + state_path.string() +
+               "Download state for " + PathToUtf8(state_path) +
                    " is incompatible with current blob layout; starting fresh");
     return nullptr;
   }
@@ -152,7 +153,7 @@ std::unique_ptr<BlobDownloadState> BlobDownloadState::LoadState(std::string blob
       bitmap_byte_aligned_start > total_chunks || completed_count < 0 ||
       completed_count > total_chunks || highest_completed_chunk < -1 ||
       highest_completed_chunk >= total_chunks) {
-    logger.Log(LogLevel::Warning, "Download state header values out of range: " + state_path.string());
+    logger.Log(LogLevel::Warning, "Download state header values out of range: " + PathToUtf8(state_path));
     return nullptr;
   }
 
@@ -180,21 +181,21 @@ std::unique_ptr<BlobDownloadState> BlobDownloadState::LoadState(std::string blob
     auto dest_capacity = bitmap.size() * sizeof(uint64_t) - byte_offset;
     if (trunc_len > dest_capacity) {
       logger.Log(LogLevel::Warning,
-                 "Download state bitmap length exceeds expected capacity: " + state_path.string());
+                 "Download state bitmap length exceeds expected capacity: " + PathToUtf8(state_path));
       return nullptr;
     }
 
     in.read(reinterpret_cast<char*>(dest), trunc_len);
     if (!in) {
       logger.Log(LogLevel::Warning,
-                 "Download state bitmap payload truncated: " + state_path.string());
+                 "Download state bitmap payload truncated: " + PathToUtf8(state_path));
       return nullptr;
     }
   }
 
   uint32_t etag_length = 0;
   if (!ReadNative(in, etag_length) || etag_length > 1024) {
-    logger.Log(LogLevel::Warning, "Invalid download state ETag: " + state_path.string());
+    logger.Log(LogLevel::Warning, "Invalid download state ETag: " + PathToUtf8(state_path));
     return nullptr;
   }
 
@@ -206,13 +207,13 @@ std::unique_ptr<BlobDownloadState> BlobDownloadState::LoadState(std::string blob
   }
 
   if (!in) {
-    logger.Log(LogLevel::Warning, "Download state checksums truncated: " + state_path.string());
+    logger.Log(LogLevel::Warning, "Download state checksums truncated: " + PathToUtf8(state_path));
     return nullptr;
   }
 
   auto state = std::make_unique<BlobDownloadState>();
   state->blob_name = std::move(blob_name);
-  state->local_file_path = local_file_path.string();
+  state->local_file_path = local_file_path;
   state->blob_size = blob_size;
   state->chunk_size = chunk_size;
   state->total_chunks = total_chunks;
@@ -234,12 +235,12 @@ std::unique_ptr<BlobDownloadState> BlobDownloadState::LoadState(std::string blob
   }
 
   if (actual_count != completed_count || actual_highest != highest_completed_chunk) {
-    logger.Log(LogLevel::Warning, "Inconsistent download state bitmap: " + state_path.string());
+    logger.Log(LogLevel::Warning, "Inconsistent download state bitmap: " + PathToUtf8(state_path));
     return nullptr;
   }
 
   logger.Log(LogLevel::Information,
-             "Loaded download state " + state_path.string() + ": " +
+             "Loaded download state " + PathToUtf8(state_path) + ": " +
                  std::to_string(completed_count) + "/" + std::to_string(total_chunks) +
                  " chunks already done");
   return state;
@@ -370,7 +371,7 @@ bool BlobDownloadState::SaveState(ILogger& logger) {
   {
     std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
     if (!out) {
-      logger.Log(LogLevel::Error, "Failed to open download state tmp file: " + tmp_path.string());
+      logger.Log(LogLevel::Error, "Failed to open download state tmp file: " + PathToUtf8(tmp_path));
       return false;
     }
     out.write(kMagic, 4);
@@ -394,7 +395,7 @@ bool BlobDownloadState::SaveState(ILogger& logger) {
     }
     out.close();
     if (!out) {
-      logger.Log(LogLevel::Error, "Failed to write download state tmp file: " + tmp_path.string());
+      logger.Log(LogLevel::Error, "Failed to write download state tmp file: " + PathToUtf8(tmp_path));
       return false;
     }
   }
@@ -412,8 +413,8 @@ bool BlobDownloadState::SaveState(ILogger& logger) {
     std::error_code rm_ec;
     std::filesystem::remove(tmp_path, rm_ec);
     logger.Log(LogLevel::Error,
-               "Failed to commit download state file: " + tmp_path.string() + " -> " +
-                   state_path.string() + " (" + ec.message() +
+               "Failed to commit download state file: " + PathToUtf8(tmp_path) + " -> " +
+                   PathToUtf8(state_path) + " (" + ec.message() +
                    "); previous state retained, will retry on next save");
     return false;
   }
@@ -426,7 +427,7 @@ void BlobDownloadState::DeleteState(const std::filesystem::path& local_file_path
   std::filesystem::remove(state_path, ec);
   if (ec) {
     logger.Log(LogLevel::Warning,
-               "Failed to delete download state file: " + state_path.string() + " (" +
+               "Failed to delete download state file: " + PathToUtf8(state_path) + " (" +
                    ec.message() + ")");
   }
 }

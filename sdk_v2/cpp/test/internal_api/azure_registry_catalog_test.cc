@@ -7,6 +7,7 @@
 #include "internal_api/test_helpers.h"
 #include "internal_api/test_model_cache.h"
 #include "util/sha256.h"
+#include "util/utf8_path.h"
 #include "utils/temp_path.h"
 
 #include <azure/core/exception.hpp>
@@ -527,6 +528,19 @@ TEST_F(AzureRegistryCatalogTest, RegistryNamesMayStartWithADigit) {
   for (const auto* name : {"a", "-registry", "registry-", "reg.istry", "registry_"}) {
     EXPECT_THROW(AzureMlRegistryClient::ValidateRegistryName(name), Exception) << name;
   }
+}
+
+TEST_F(AzureRegistryCatalogTest, RegistrySnapshotAndLockSupportUnicodeCachePaths) {
+  const auto unicode_cache_root = directory_.path() / u8"caf\u00e9";
+  config_.model_cache_dir = PathToUtf8(unicode_cache_root);
+  Inventory({LegacyModel(kCpuName)});
+  auto catalog = Catalog();
+
+  EXPECT_EQ(VariantIds(catalog->ListModels()), (std::set<std::string>{kCpuName + ":1"}));
+  const auto registry_cache =
+      unicode_cache_root / (std::string(kRegistry) + "-" + Sha256String("azureml://registries/mock-registry"));
+  EXPECT_TRUE(std::filesystem::exists(registry_cache / "foundry.modelinfo.json"));
+  EXPECT_TRUE(std::filesystem::exists(registry_cache / "foundry.modelinfo.lock"));
 }
 
 TEST_F(AzureRegistryCatalogTest, VariantsOrderByDeviceMetadataWhenNamesDoNotEncodeTheDevice) {

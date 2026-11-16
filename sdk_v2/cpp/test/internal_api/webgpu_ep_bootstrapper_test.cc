@@ -7,6 +7,8 @@
 #include "internal_api/ep_bundle_test_helpers.h"
 #include "internal_api/test_helpers.h"
 #include "logger.h"
+#include "util/scope_guard.h"
+#include "util/utf8_path.h"
 #include "utils/scoped_environment_variable.h"
 #include "utils/temp_path.h"
 
@@ -21,6 +23,15 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef GetEnvironmentVariable
+#undef SetEnvironmentVariable
+#endif
 
 namespace fl {
 
@@ -244,6 +255,54 @@ TEST(WebGpuEpBootstrapperTest, OverrideRegistersUsingExistingProviderConvention)
   EXPECT_EQ(registration_count, 1);
   ASSERT_EQ(progress.size(), 1u);
   EXPECT_EQ(progress[0], std::make_pair(std::string("WebGpuExecutionProvider"), 100.0f));
+}
+
+TEST(WebGpuEpBootstrapperTest, HandlesUnicodeOverrideAndInstallDirectories) {
+  auto root = test::TempPath::CreateTempDir("fl_unicode_webgpu_");
+  const auto unicode_root = root.path() / u8"caf\u00e9-\u6f22\U0001f600";
+  std::filesystem::create_directories(unicode_root);
+  const auto provider_path = unicode_root / "override-provider";
+  std::ofstream(provider_path, std::ios::binary) << "test provider";
+#ifdef _WIN32
+  constexpr auto name = L"FOUNDRY_LOCAL_WEBGPU_EP_LIBRARY";
+  ::SetLastError(ERROR_SUCCESS);
+  const auto size = ::GetEnvironmentVariableW(name, nullptr, 0);
+  const bool existed = size != 0 || ::GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+  std::wstring original(size, L'\0');
+  if (size != 0) {
+    original.resize(::GetEnvironmentVariableW(name, original.data(), size));
+  }
+  ScopeGuard restore([&]() noexcept { ::SetEnvironmentVariableW(name, existed ? original.c_str() : nullptr); });
+  ASSERT_TRUE(::SetEnvironmentVariableW(name, provider_path.c_str()));
+#else
+  test::ScopedEnvironmentVariable override(kOverrideEnv, PathToUtf8(provider_path));
+#endif
+
+  std::filesystem::path registered;
+  auto register_ep = [&](const std::string&, const std::filesystem::path& path) {
+    registered = path;
+    return true;
+  };
+  test::NullLogger logger;
+  WebGpuEpBootstrapper overridden(PathToUtf8(unicode_root / "unused"), register_ep);
+  ASSERT_TRUE(overridden.DownloadAndRegister(false, nullptr, logger));
+  EXPECT_EQ(registered, std::filesystem::absolute(provider_path));
+
+#ifdef _WIN32
+  ASSERT_TRUE(::SetEnvironmentVariableW(name, nullptr));
+#else
+  test::SetEnvironmentVariable(kOverrideEnv, std::nullopt);
+#endif
+  FakeDownloads downloads;
+  const std::string url = "https://example.test/unicode-provider";
+  downloads.SetSequence(url, {AsBytes("unicode-bundle-provider")});
+  const auto manifest = MakeRawManifest("unicode-bundle", url);
+  const auto install_root = unicode_root / "install";
+  const auto load_manifest = [manifest] { return std::optional<EpBundleManifest>(manifest); };
+  WebGpuEpBootstrapper installed(PathToUtf8(install_root), register_ep, load_manifest, downloads.AsFn());
+  ASSERT_TRUE(installed.DownloadAndRegister(false, nullptr, logger));
+  EXPECT_TRUE(std::filesystem::is_regular_file(registered));
+  EXPECT_TRUE(std::filesystem::exists(install_root / "active"));
 }
 
 TEST(WebGpuEpBootstrapperTest, OverrideCancellationBeforeRegistrationReturnsFalse) {
