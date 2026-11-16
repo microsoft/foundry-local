@@ -33,7 +33,8 @@ PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessag
   }
 
   PreparedChatPrompt prepared;
-  if ((tool_ctx.tool_plan || tool_ctx.native_tool_history) && !tool_ctx.HasForcedRawEnvelope()) {
+  if (tool_ctx.harmony ||
+      ((tool_ctx.tool_plan || tool_ctx.native_tool_history) && !tool_ctx.HasForcedRawEnvelope())) {
     const auto original = BuildChatMessagesJson(messages.Messages(), tool_ctx.supports_reasoning_history);
     std::string prefix;
     do {
@@ -45,7 +46,8 @@ PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessag
     // Keep protected dictionary keys equal to their required-name entries during template evaluation.
     std::unordered_map<std::string, std::string> native_literal_markers;
     const bool native_literals =
-        tool_ctx.native_tool_history || tool_ctx.native_qwen_xml_tool_calls || tool_ctx.native_tagged_json_tool_calls;
+        !tool_ctx.harmony &&
+        (tool_ctx.native_tool_history || tool_ctx.native_qwen_xml_tool_calls || tool_ctx.native_tagged_json_tool_calls);
     const std::string serialization_witness = "\\\"\n@";
     const auto json_string_contents = [](const std::string& value) {
       auto encoded = nlohmann::json(value).dump();
@@ -72,7 +74,11 @@ PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessag
     };
     std::string projected;
     std::string projected_tools;
-    if (native_literals) {
+    if (tool_ctx.harmony) {
+      auto native = BuildHarmonyPromptProjection(messages.Messages(), tool_ctx, protect_literal);
+      projected = std::move(native.messages_json);
+      projected_tools = std::move(native.tools_json);
+    } else if (native_literals) {
       auto projected_json =
           nlohmann::ordered_json::parse(BuildChatMessagesJson(messages.Messages(),
                                                               tool_ctx.supports_reasoning_history));
@@ -211,6 +217,15 @@ PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessag
     }
 
     prepared.prompt_token_count = static_cast<int64_t>(prepared.token_ids.size());
+    if (tool_ctx.harmony) {
+      const auto& assistant_prefix = tool_ctx.harmony->assistant_prefix_tokens;
+      if (!rendered.ends_with(HarmonyProtocol::kAssistantPrefix) || prepared.token_ids.size() < assistant_prefix.size() ||
+          !std::equal(assistant_prefix.rbegin(), assistant_prefix.rend(), prepared.token_ids.rbegin())) {
+        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Harmony template produced an unqualified generation continuation");
+      }
+      prepared.harmony_continuation = HarmonyContinuation{
+          "assistant", assistant_prefix.size(), std::char_traits<char>::length(HarmonyProtocol::kAssistantPrefix)};
+    }
     return prepared;
   }
 
