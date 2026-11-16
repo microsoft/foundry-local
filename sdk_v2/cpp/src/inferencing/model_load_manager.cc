@@ -603,6 +603,15 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
       logger_.Log(LogLevel::Information,
                   fmt::format("model {} capacity-compatible provider {} hardware_id={}", id_str, selected_provider,
                               selected_target->device_id));
+    } else if (generic_gpu && result.state == CompatibilityState::kUnknown) {
+      for (const auto& target : result.eligible_targets) {
+        const auto provider = EPUtils::StringtoEP(EPUtils::NormalizeRegistrationName(target.provider));
+        if (provider == ExecutionProvider::kWebGPU || (!is_multimodal && provider == ExecutionProvider::kCUDA)) {
+          resolved_ep = provider;
+          required_ep = EPUtils::EPtoRegistrationName(provider);
+          break;
+        }
+      }
     }
   }
 

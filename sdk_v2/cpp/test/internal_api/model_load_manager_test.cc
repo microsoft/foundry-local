@@ -567,6 +567,62 @@ TEST(ModelLoadManagerTest, CapacityAwareLoadPreservesConfiguredCudaOrdinalAndRed
   EXPECT_EQ(logger.messages.find("device_filtering_options"), std::string::npos);
 }
 
+TEST(ModelLoadManagerTest, CapacityAwareUnknownGenericGpuFallsBackToEligibleProvider) {
+  for (const bool cuda_available : {false, true}) {
+    for (const bool other_provider_insufficient : {false, true}) {
+      SCOPED_TRACE(cuda_available);
+      SCOPED_TRACE(other_provider_insufficient);
+      RoutingEpDetector detector;
+      const auto* expected_provider = cuda_available ? "CUDAExecutionProvider" : "WebGpuExecutionProvider";
+      const auto* configured_provider = cuda_available ? "webgpu" : "cuda";
+      detector.targets = {{expected_provider, 7, "GPU", {}, {}}};
+      if (other_provider_insufficient) {
+        const auto* other_provider = cuda_available ? "WebGpuExecutionProvider" : "CUDAExecutionProvider";
+        detector.targets.push_back({other_provider, 9, "GPU", {8}, {}});
+      }
+
+      fl::ModelInfo info;
+      info.model_id = "model-generic-gpu:1";
+      info.device_type = fl::DeviceType::kGPU;
+      info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
+      TempModelDir directory("capacity-unknown-provider-fallback", configured_provider);
+      RoutingLogger logger;
+      fl::ModelLoadManager manager(detector, logger);
+      EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info),
+                   fl::Exception);
+      EXPECT_EQ(detector.prepared, expected_provider);
+      EXPECT_EQ(logger.messages.find("capacity-compatible"), std::string::npos);
+    }
+  }
+}
+
+TEST(ModelLoadManagerTest, CapacityAwareUnknownGenericGpuPreservesPriorityAndMultimodalRestriction) {
+  for (const bool is_multimodal : {false, true}) {
+    for (const bool webgpu_available : {false, true}) {
+      SCOPED_TRACE(is_multimodal);
+      SCOPED_TRACE(webgpu_available);
+      RoutingEpDetector detector;
+      detector.targets = {{"CUDAExecutionProvider", 7, "GPU", {}, {}}};
+      if (webgpu_available) {
+        detector.targets.push_back({"WebGpuExecutionProvider", 9, "GPU", {}, {}});
+      }
+
+      fl::ModelInfo info;
+      info.model_id = "model-generic-gpu:1";
+      info.device_type = fl::DeviceType::kGPU;
+      info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
+      TempModelDir directory("capacity-unknown-priority", "webgpu", is_multimodal ? "phi3v" : "phi3");
+      RoutingLogger logger;
+      fl::ModelLoadManager manager(detector, logger);
+      EXPECT_THROW(manager.LoadModel(directory.path(), info.model_id, fl::ExecutionProvider::kDefault, &info),
+                   fl::Exception);
+      EXPECT_EQ(detector.prepared, !is_multimodal ? "CUDAExecutionProvider"
+                                   : webgpu_available ? "WebGpuExecutionProvider" : "");
+      EXPECT_EQ(logger.messages.find("capacity-compatible"), std::string::npos);
+    }
+  }
+}
+
 TEST(ModelLoadManagerTest, UnknownCapacityDoesNotPromoteConstrainedGenericGpuProvider) {
   CapacityGpuEpDetector detector;
   fl::ModelInfo info;
