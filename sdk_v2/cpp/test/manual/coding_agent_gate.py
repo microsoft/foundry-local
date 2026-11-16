@@ -1098,6 +1098,7 @@ def main() -> int:
             with recorder.lock:
                 events = sorted(recorder.events, key=lambda item: item["number"])
             summary["transformed_requests"] = sum(bool(item["schema_edits"]) for item in events)
+            summary["request_limit_reached"] = any(item["error"] == "request_limit" for item in events)
             summary["outbound_schema_edits"] = sum(len(item["schema_edits"]) for item in events)
             summary["outbound_definitions_transformed"] = bool(summary["outbound_schema_edits"])
             errors = provider_errors(recorder.directory)

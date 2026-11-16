@@ -509,7 +509,7 @@ python sdk_v2/cpp/test/manual/tool_call_gate.py \
 ```
 
 These cases preserve the caller's tool set and automatic selection, correlate real call IDs with results, and check
-the final answer. Chat Completions runs both streaming modes; the Responses round trip is nonstreaming.
+the final answer. Chat Completions and Responses run both streaming modes.
 Also verify retained typed SDK sessions and fresh processes with the intended runtime packages. Passing these
 cases does not certify every schema/control combination, a released package, or coding-agent behavior.
 
@@ -537,10 +537,20 @@ An `edit` qualifies only with a successful correlated CLI completion and exact
 full-file original and replacement arguments, including terminal LF; a failed edit
 followed by shell repair is insufficient. Protocol checks require a successful
 terminal choice, with `[DONE]` following it for streaming Chat Completions.
-The protocol gate also checks optional-property ordering through nonstreaming
-`/responses`, requiring a completed response and completed function calls.
+The protocol gate also checks optional-property ordering through `/responses`,
+requiring a completed response and completed function calls. Responses SSE must
+end in a completed response whose text and tool payloads exactly match the streamed deltas;
+an HTTP 200, incomplete response, or final metadata alone is insufficient.
 It checks ordinary function calls with a raw patch descriptor enabled in both
 streaming and nonstreaming Chat Completions.
+The `reasoning_commentary_tool_continuation` case supplies assistant history with
+both reasoning and visible commentary plus a function call/result, catching template
+compatibility failures without relying on the model to generate both fields.
+The `chat_raw_custom_round_trip` and `responses_stored_raw_custom_round_trip` cases
+require exact non-JSON custom input containing Unicode, backslashes, newlines, and
+literal protocol markers, then replay the actual call/result without changing tools.
+The latter and `responses_stored_function_round_trip` continue through
+`previous_response_id`, checking stored history in both streaming modes.
 The `failed_tool_recovery_auto` case executes a genuinely failing `multiply(7,9)`
 callback, retains the identical tools and default automatic selection, and requires
 a Python final response instead of another tool call. It statically checks the
@@ -571,9 +581,12 @@ The direct report must come from ORT GenAI's
 for the same logical model and backend. Its `model_id` must exactly match
 `--logical-model-id`. Supplying it makes the verdict
 `cross-stack`; omitting it produces an explicitly Foundry-scoped verdict.
+Version `foundry-tool-calling-qualification/v2` includes the expanded raw custom-tool,
+mixed-history, and Responses SSE/stored-chain requirements above. Earlier qualification
+results do not establish that these added cases pass.
 Each repetition must pass the protocol gate and every requested real Copilot
 CLI schema profile. `qualification.json` records the contract version,
-thresholds, repository commit, GPU inventory, artifact hashes, child artifact
+thresholds and request/token/time budgets, repository commit, GPU inventory, artifact hashes, child artifact
 locations, and the final verdict. Cross-stack runs also retain and fingerprint
 the exact direct GenAI report in the private qualification directory. Private
 prompts and tool payloads remain only in their child run directories.
@@ -581,6 +594,13 @@ The backend is operator-requested, not independently verified from the serving r
 Artifact hashes fingerprint supplied files; they do not establish that the endpoint loaded those files.
 The report records these limitations explicitly. Direct-report preflight failures stop before inference,
 completed child results are saved incrementally, and outer timeouts clean up the owned gate/client process tree.
+Protocol case identities and streaming modes, strict coding check results, and request-budget
+exhaustion are retained separately from provider errors. A correct final file or zero provider errors
+does not override a failed exact-edit or ordered-workflow check. The full protocol gate still requires
+parallel calls; unsupported cases remain failures, not implicit waivers.
+Fingerprint the actual model package's template, tokenizer configuration, and `genai_config.json`
+with additional `--artifact` arguments as well as native binaries. Template updates require fresh
+qualification; file hashes alone still do not verify what an already running endpoint loaded.
 
 ## Quick Start
 

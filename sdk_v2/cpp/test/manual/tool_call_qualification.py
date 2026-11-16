@@ -38,7 +38,7 @@ CPP_ROOT = SCRIPT_DIR.parents[1]
 QUALIFICATION_ROOT = CPP_ROOT / "build" / "coding-agent-gate"
 PROTOCOL_GATE = SCRIPT_DIR / "tool_call_gate.py"
 CODING_GATE = SCRIPT_DIR / "coding_agent_gate.py"
-FORMAT_VERSION = "foundry-tool-calling-qualification/v1"
+FORMAT_VERSION = "foundry-tool-calling-qualification/v2"
 
 
 def read_json(path: Path) -> dict:
@@ -177,6 +177,10 @@ def run_protocol_gate(args: argparse.Namespace, run: Path, repetition: int) -> d
         "exit_code": code,
         "artifact": relative(output, run),
         "cases": len(summary.get("results", [])),
+        "checks": [
+            {"case": item["case"], "stream": item["stream"], "passed": item["passed"]}
+            for item in summary.get("results", [])
+        ],
     }
 
 
@@ -217,6 +221,10 @@ def run_coding_gate(args: argparse.Namespace, run: Path, repetition: int, profil
         "artifact": relative(child, run),
         "http_requests": summary.get("http_requests"),
         "provider_error_events": summary.get("provider_error_events"),
+        "checks": summary.get("checks", {}),
+        "failure": summary.get("failure"),
+        "request_limit_reached": summary.get("request_limit_reached"),
+        "http_status_counts": summary.get("http_status_counts", {}),
     }
 
 
@@ -264,7 +272,41 @@ def self_test() -> int:
         args = argparse.Namespace(
             model="qwen-test", backend="cuda", artifact=[], genai_report=None,
             logical_model_id=None, repetitions=1, schema_profiles=["native", "minlength"],
-            genai_min_percent=100,
+            genai_min_percent=100, request_timeout_seconds=120, run_timeout_seconds=600,
+            max_requests=24, max_prompt_tokens=32768, max_output_tokens=8192,
+            endpoint="http://127.0.0.1:5273/v1", copilot=None,
+        )
+        protocol_results = [
+            {"case": "parallel_required", "stream": False, "passed": True},
+            {"case": "parallel_required", "stream": True, "passed": False},
+        ]
+        coding_summary = {
+            "qualified": False, "checks": {"exact_edit": False, "tests_pass": True},
+            "failure": "qualification_checks_failed", "http_requests": 25, "provider_error_events": 0,
+            "request_limit_reached": True, "http_status_counts": {"200": 24},
+        }
+
+        def fake_child(command, stdout_path, timeout):
+            output = Path(command[command.index("--output-dir") + 1])
+            if command[1] == str(PROTOCOL_GATE):
+                summary = {"qualified": False, "results": protocol_results}
+            else:
+                output /= "run-offline"
+                summary = coding_summary
+            output.mkdir(parents=True)
+            (output / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+            return 1
+
+        with patch(__name__ + ".run_command", side_effect=fake_child):
+            protocol = run_protocol_gate(args, root, 1)
+            coding = run_coding_gate(args, root, 1, "native")
+        checks["retain_protocol_case_failures"] = (
+            not protocol["qualified"] and protocol["cases"] == 2 and protocol["checks"] == protocol_results
+        )
+        checks["retain_strict_coding_failure_with_zero_provider_errors"] = (
+            not coding["qualified"] and coding["checks"] == coding_summary["checks"]
+            and coding["request_limit_reached"] and coding["http_requests"] == 25
+            and coding["provider_error_events"] == 0 and coding["failure"] == coding_summary["failure"]
         )
         partial = root / "partial"
         partial.mkdir()
@@ -281,6 +323,7 @@ def self_test() -> int:
             and saved["runs"][0]["protocol"]["qualified"]
             and saved["runs"][0]["coding"][0]["artifact"] == "coding/native"
             and not saved["runs"][0]["qualified"]
+            and saved["requirements"]["max_requests"] == 24
         )
         mismatch = root / "mismatch"
         mismatch.mkdir()
@@ -446,6 +489,11 @@ def qualify(args: argparse.Namespace, run: Path) -> dict:
             "repetitions": args.repetitions,
             "schema_profiles": args.schema_profiles,
             "genai_min_percent": args.genai_min_percent if args.genai_report else None,
+            "request_timeout_seconds": args.request_timeout_seconds,
+            "run_timeout_seconds": args.run_timeout_seconds,
+            "max_requests": args.max_requests,
+            "max_prompt_tokens": args.max_prompt_tokens,
+            "max_output_tokens": args.max_output_tokens,
         },
         "genai": None,
         "runs": [],
