@@ -3,7 +3,6 @@
 #include "inferencing/generative/genai_model_instance.h"
 #include "exception.h"
 #include "inferencing/execution_provider.h"
-#include "inferencing/generative/capacity_routing.h"
 #include "inferencing/generative/chat/onnx_chat_engine.h"
 #include "inferencing/generative/toolcalling/qwen_xml_tool_call_decoder.h"
 #include "util/key_value_pairs.h"
@@ -269,18 +268,13 @@ GenAIModelInstance::GenAIModelInstance(std::string model_id,
                                        std::string effective_model_path,
                                        GenAIConfig genai_config,
                                        ExecutionProvider resolved_ep,
-                                       ILogger& logger,
-                                       const std::optional<ExecutionTarget>& target)
+                                       ILogger& logger)
     : model_id_(std::move(model_id)),
       model_path_(std::move(effective_model_path)),
       genai_config_(std::move(genai_config)),
       ep_(resolved_ep),
       logger_(logger),
       last_activity_(std::chrono::steady_clock::now()) {
-  if (target) {
-    ValidateGenAICapacityTarget(*target, IsMultiModal());
-  }
-
   // Create OGA Config from the effective model directory
   std::unique_ptr<OgaConfig> oga_config;
   try {
@@ -290,15 +284,23 @@ GenAIModelInstance::GenAIModelInstance(std::string model_id,
                      "failed to create OGA config for model ", model_id_, ": ", e.what());
   }
 
-  const auto route = ResolveGenAIProviderRoute(genai_config_, ep_, target);
-  if (route.clear_providers) {
+  if (ep_ != ExecutionProvider::kDefault) {
     try {
       logger_.Log(LogLevel::Information,
                   fmt::format("model {} applying explicit main decoder EP override: {}", model_id_,
                               EPUtils::EPtoRegistrationName(ep_)));
       oga_config->ClearProviders();
       if (ep_ != ExecutionProvider::kCPU) {
-        oga_config->AppendProvider(route.provider.c_str());
+        const auto provider = EPUtils::EPtoGenAI(ep_);
+        oga_config->AppendProvider(provider.data());
+      }
+
+      if (ep_ == ExecutionProvider::kCUDA) {
+        oga_config->SetProviderOption("cuda", "enable_cuda_graph", "0");
+        logger_.Log(LogLevel::Information,
+                    fmt::format("model {} explicit CUDA override set main decoder enable_cuda_graph=0; "
+                                "DFlash provider options are unchanged",
+                                model_id_));
       }
     } catch (const std::runtime_error& e) {
       FL_LOG_AND_THROW(logger, FOUNDRY_LOCAL_ERROR_INTERNAL,
@@ -309,17 +311,6 @@ GenAIModelInstance::GenAIModelInstance(std::string model_id,
     logger_.Log(LogLevel::Information,
                 fmt::format("model {} using main decoder provider options from genai_config.json (provider={})",
                             model_id_, configured_provider.empty() ? "implicit CPU" : configured_provider));
-  }
-
-  if (!route.options.values.empty()) {
-    try {
-      for (const auto& [key, value] : route.options.values) {
-        oga_config->SetProviderOption(route.provider.c_str(), key.c_str(), value.c_str());
-      }
-    } catch (const std::runtime_error& error) {
-      FL_LOG_AND_THROW(logger, FOUNDRY_LOCAL_ERROR_INTERNAL,
-                       "failed to configure selected execution target for model ", model_id_, ": ", error.what());
-    }
   }
 
   // Create OGA Model

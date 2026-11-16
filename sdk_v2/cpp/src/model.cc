@@ -531,6 +531,19 @@ void Model::UpdateVariantVisibility(const std::function<bool(const Model&)>& is_
   }
 }
 
+std::optional<uint64_t> Model::MinimumVramBytes() const {
+  if (const auto* selected = selected_variant_.load(std::memory_order_acquire)) {
+    return selected->MinimumVramBytes();
+  }
+
+  const auto* bytes = Info().GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  return bytes && *bytes >= 0 ? std::optional<uint64_t>(static_cast<uint64_t>(*bytes)) : std::nullopt;
+}
+
+ModelInfo Model::CapacityInfoSnapshot() const {
+  return Info();
+}
+
 std::vector<Model*> Model::Variants(bool include_hidden) const {
   std::lock_guard<std::mutex> lock(state_mutex_);
 

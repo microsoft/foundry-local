@@ -65,6 +65,14 @@ struct GenAIConfig {
   /// Borrowed until the config is modified or destroyed; avoids owning copies during telemetry name mapping.
   std::string_view DefaultProviderView() const;
 
+  struct DeviceSelection {
+    std::optional<std::string> device_id;
+    bool has_hardware_filter = false;
+    bool IsConstrained() const { return device_id.has_value() || has_hardware_filter; }
+  };
+
+  DeviceSelection ProviderDeviceSelection(std::string_view provider) const;
+
   /// Selects the chat inference backend declared by the model artifact.
   ChatBackendKind GetChatBackendKind() const;
 

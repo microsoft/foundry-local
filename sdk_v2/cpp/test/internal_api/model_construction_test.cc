@@ -86,6 +86,29 @@ TEST(ModelConstructionTest, CapacityRefreshPreservesBorrowedMetadataAndExecution
   EXPECT_EQ(model.Info(), original);
 }
 
+TEST(ModelConstructionTest, CapacityAccessorsTreatMissingAndNegativeRequirementsAsUnknown) {
+  auto container = Model::MakeContainer(MakeLeaf());
+  auto* leaf = container.SelectedLeaf();
+  ASSERT_NE(leaf, nullptr);
+  const auto original = container.CapacityInfoSnapshot();
+  EXPECT_EQ(container.MinimumVramBytes(), std::nullopt);
+  for (const int64_t bytes : {-1, 0, 8}) {
+    auto info = original;
+    info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = bytes;
+    leaf->UpdateCapacityRequirement(info);
+    const auto expected = bytes < 0 ? std::nullopt : std::optional<uint64_t>(static_cast<uint64_t>(bytes));
+    EXPECT_EQ(leaf->MinimumVramBytes(), expected);
+    EXPECT_EQ(container.MinimumVramBytes(), expected);
+    EXPECT_EQ(container.CapacityInfoSnapshot(), info);
+    EXPECT_EQ(container.CaptureExecutionModel().MinimumVramBytes(), expected);
+  }
+
+  leaf->UpdateCapacityRequirement(original);
+  EXPECT_EQ(container.MinimumVramBytes(), std::nullopt);
+  EXPECT_EQ(container.CapacityInfoSnapshot(), original);
+  EXPECT_EQ(original.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT), nullptr);
+}
+
 TEST(ModelConstructionTest, BorrowedMetadataRemainsImmutableDuringConcurrentCapacityRefresh) {
   auto model = MakeLeaf();
   auto updated = model.Info();
@@ -235,6 +258,26 @@ TEST(ModelConstructionTest, ExecutionCaptureRejectsRetiredCatalogSelections) {
   auto source = MakeLeaf();
   source.Deactivate();
   EXPECT_THROW(source.CaptureExecutionModel(), Exception);
+}
+
+TEST(ModelConstructionTest, HiddenPinnedLeafPreventsRetirementAndIsDeactivatedOnceReleased) {
+  test::FakeServiceBindings services;
+  auto info = MakeLeaf("hidden-gpu:1").Info();
+  info.device_type = DeviceType::kGPU;
+  auto container = Model::MakeContainer(
+      Model::FromModelInfo(info, "hidden-cache", services.download_manager, services.model_load_manager));
+  auto* leaf = container.SelectedLeaf();
+  ASSERT_NE(leaf, nullptr);
+  container.UpdateVariantVisibility([](const Model&) { return false; });
+  ASSERT_TRUE(container.Variants().empty());
+  leaf->PreserveLoadedSelection(true);
+  ScopeGuard release_pin([&]() noexcept { leaf->PreserveLoadedSelection(false); });
+  EXPECT_FALSE(container.TryDeactivateForRefresh());
+  EXPECT_NO_THROW(leaf->CaptureExecutionModel());
+  EXPECT_TRUE(leaf->PreserveLoadedSelection(false));
+  release_pin.Dismiss();
+  EXPECT_TRUE(container.TryDeactivateForRefresh());
+  EXPECT_THROW(leaf->CaptureExecutionModel(), Exception);
 }
 
 TEST(ModelConstructionTest, DeactivationIncludesCapacityHiddenLeaves) {

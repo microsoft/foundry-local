@@ -7,6 +7,7 @@
 #include "internal_api/test_helpers.h"
 #include "internal_api/test_model_cache.h"
 #include "util/sha256.h"
+#include "util/scope_guard.h"
 #include "utils/temp_path.h"
 
 #include <azure/core/exception.hpp>
@@ -260,6 +261,24 @@ class AzureRegistryCatalogTest : public ::testing::Test {
 
   void Snapshot(const std::vector<ModelInfo>& models) {
     CatalogCache(CachePath().string(), services_.logger).Save(models, true);
+  }
+
+  ModelInfo CachedGpuInfo(const std::string& name = "tiny-webgpu-gpu") const {
+    auto info = CachedInfo(2);
+    info.name = name;
+    info.model_id = name + ":2";
+    info.device_type = DeviceType::kGPU;
+    info.execution_provider = "WebGpuExecutionProvider";
+    info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
+    return info;
+  }
+
+  std::filesystem::path Package(const ModelInfo& info, const std::string& genai_config = "{}") {
+    const auto path = CachePath() / (info.name + "-" + std::to_string(info.version));
+    std::filesystem::create_directories(path);
+    std::ofstream(path / "genai_config.json") << genai_config;
+    std::ofstream(path / "inference_model.json") << "{}";
+    return path;
   }
 
   std::filesystem::path Package(int version, bool complete = true) {
@@ -1409,6 +1428,249 @@ TEST_F(AzureRegistryCatalogTest, RetainedUnloadedAliasRefreshesSelectionWhenDevi
     return 0;
   });
   EXPECT_EQ(alias->Id(), "tiny-generic-gpu:2");
+}
+
+TEST_F(AzureRegistryCatalogTest, CachedAliasCapacityChangesHideGpuWithoutInvalidatingLeafHandle) {
+  const auto gpu_info = CachedGpuInfo("tiny-generic-gpu");
+  Snapshot({CachedInfo(2), gpu_info});
+  Package(2);
+  const auto gpu_path = Package(gpu_info);
+  config_.additional_options["AzureRegistryModelCacheOnly"] = "true";
+  auto catalog = Catalog(false);
+  const auto set_capacity = [&](uint64_t bytes) {
+    catalog->SetRuntimeDevices({{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"WebGpuExecutionProvider"}}},
+                               {{"WebGpuExecutionProvider", 0, "GPU", {bytes}}});
+  };
+
+  set_capacity(8);
+  auto* alias = catalog->GetModel("tiny");
+  ASSERT_NE(alias, nullptr);
+  EXPECT_EQ(alias->Id(), kCpuName + ":2");
+  EXPECT_EQ(VariantIds({alias}), (std::set<std::string>{kCpuName + ":2"}));
+  auto* cpu_leaf = alias->SelectedLeaf();
+  const auto retained = alias->Variants(/*include_hidden=*/true);
+  ASSERT_EQ(retained.size(), 2u);
+  const auto gpu = std::find_if(retained.begin(), retained.end(), [&](const Model* variant) {
+    return variant->Id() == gpu_info.model_id;
+  });
+  ASSERT_NE(gpu, retained.end());
+  auto* gpu_leaf = *gpu;
+  EXPECT_TRUE(gpu_leaf->IsCached());
+  EXPECT_EQ(gpu_leaf->LocalPathSnapshot(), gpu_path.string());
+
+  for (const uint64_t bytes : {16, 8, 16}) {
+    set_capacity(bytes);
+    EXPECT_EQ(catalog->GetModel("tiny"), alias);
+    EXPECT_EQ(alias->SelectedLeaf(), bytes == 8 ? cpu_leaf : gpu_leaf);
+    const auto expected = bytes == 8 ? std::set<std::string>{kCpuName + ":2"}
+                                    : std::set<std::string>{kCpuName + ":2", gpu_info.model_id};
+    EXPECT_EQ(VariantIds({alias}), expected);
+    EXPECT_EQ(alias->Variants(/*include_hidden=*/true), retained);
+    ASSERT_NO_THROW(gpu_leaf->RefreshCachedState());
+    EXPECT_TRUE(gpu_leaf->IsCached());
+    EXPECT_EQ(gpu_leaf->Id(), gpu_info.model_id);
+    EXPECT_EQ(gpu_leaf->LocalPathSnapshot(), gpu_path.string());
+  }
+}
+
+TEST_F(AzureRegistryCatalogTest, AuthoritativeAliasRemovalWaitsForHiddenSelectionPin) {
+  auto gpu_info = CachedGpuInfo();
+  gpu_info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 32;
+  Snapshot({CachedInfo(2), gpu_info});
+  Package(2);
+  Package(gpu_info);
+  config_.additional_options["AzureRegistryModelCacheOnly"] = "true";
+  auto catalog = Catalog(false);
+  catalog->SetRuntimeDevices({{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"WebGpuExecutionProvider"}}},
+                             {{"WebGpuExecutionProvider", 0, "GPU", {16}}});
+  const auto listed = catalog->ListModels();
+  ASSERT_EQ(listed.size(), 1u);
+  auto* alias = listed.front();
+  Model* hidden = nullptr;
+  for (auto* leaf : alias->Variants(/*include_hidden=*/true)) {
+    if (leaf->Id() == gpu_info.model_id) {
+      hidden = leaf;
+    }
+  }
+
+  ASSERT_NE(hidden, nullptr);
+  ASSERT_EQ(alias->Variants().size(), 1u);
+  hidden->PreserveLoadedSelection(true);
+  ScopeGuard release_pin([&]() noexcept { hidden->PreserveLoadedSelection(false); });
+  Snapshot({});
+  catalog->InvalidateCache();
+  EXPECT_EQ(catalog->ListModels(), listed);
+  EXPECT_NO_THROW(hidden->CaptureExecutionModel());
+  EXPECT_TRUE(hidden->PreserveLoadedSelection(false));
+  release_pin.Dismiss();
+  catalog->InvalidateCache();
+  EXPECT_TRUE(catalog->ListModels().empty());
+  EXPECT_THROW(hidden->CaptureExecutionModel(), Exception);
+}
+
+TEST_F(AzureRegistryCatalogTest, CorrectedRequirementsReachRetainedAliasesAndExactHandlesAfterListingRefresh) {
+  class CapacityDetector final : public IEpDetector {
+   public:
+    std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
+      return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"WebGpuExecutionProvider"}}};
+    }
+
+    std::vector<ExecutionTarget> GetExecutionTargets() const override {
+      return {{"WebGpuExecutionProvider", 0, "GPU", {16}}};
+    }
+  } detector;
+  ModelLoadManager load_manager(detector, services_.logger);
+  auto gpu_info = CachedGpuInfo();
+  Snapshot({CachedInfo(2), gpu_info});
+  Package(2);
+  Package(gpu_info, R"({"model":{"type":"phi3","decoder":{"session_options":{"provider_options":[{"webgpu":{}}]}}}})");
+  config_.additional_options["AzureRegistryModelCacheOnly"] = "true";
+  auto catalog = std::make_unique<AzureRegistryCatalog>(kRegistry, config_, detector, load_manager, services_.logger,
+                                                       services_.telemetry, nullptr, "", true);
+  catalog->SetRuntimeDevices({{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"WebGpuExecutionProvider"}}},
+                             {{"WebGpuExecutionProvider", 0, "GPU", {16}}});
+  auto* alias = catalog->GetModel("tiny");
+  auto* exact = catalog->GetModelVariant(gpu_info.model_id);
+  ASSERT_NE(alias, nullptr);
+  ASSERT_NE(exact, nullptr);
+  auto* alias_leaf = alias->SelectedLeaf();
+  ASSERT_EQ(alias_leaf->Id(), gpu_info.model_id);
+  const auto* borrowed_alias_info = &alias_leaf->Info();
+  const auto* borrowed_exact_info = &exact->Info();
+  const auto variants = alias->Variants(/*include_hidden=*/true);
+  for (const auto bytes : {std::optional<int64_t>(32), std::optional<int64_t>(8), std::optional<int64_t>{}}) {
+    if (bytes) {
+      gpu_info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = *bytes;
+    } else {
+      gpu_info.int_properties.erase(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+    }
+
+    Snapshot({CachedInfo(2), gpu_info});
+    catalog->InvalidateCache();
+    catalog->ListModels();
+    const auto expected = bytes ? std::optional<uint64_t>(static_cast<uint64_t>(*bytes)) : std::nullopt;
+    for (auto* leaf : {alias_leaf, exact}) {
+      EXPECT_EQ(leaf->MinimumVramBytes(), expected);
+      EXPECT_EQ(leaf->CaptureExecutionModel().MinimumVramBytes(), expected);
+      EXPECT_EQ(leaf->Info().int_properties, gpu_info.int_properties);
+    }
+
+    EXPECT_EQ(alias->Variants().size(), bytes == 32 ? 1u : 2u);
+    EXPECT_EQ(alias->Id(), bytes == 32 ? kCpuName + ":2" : gpu_info.model_id);
+    EXPECT_EQ(alias->Variants(/*include_hidden=*/true), variants);
+    EXPECT_NE(borrowed_alias_info, &alias_leaf->Info());
+    EXPECT_NE(borrowed_exact_info, &exact->Info());
+    EXPECT_EQ(borrowed_alias_info->int_properties.at(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT), 16);
+    EXPECT_EQ(borrowed_exact_info->int_properties.at(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT), 16);
+    if (bytes == 32) {
+      for (auto* leaf : {alias_leaf, exact}) {
+        try {
+          leaf->Load();
+          FAIL() << "Expected known-insufficient capacity rejection";
+        } catch (const Exception& error) {
+          EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
+          EXPECT_NE(std::string(error.what()).find("sufficient total GPU memory"), std::string::npos);
+        }
+      }
+    }
+
+    EXPECT_EQ(catalog->GetModel("tiny"), alias);
+    EXPECT_EQ(catalog->GetModelVariant(gpu_info.model_id), exact);
+  }
+}
+
+TEST_F(AzureRegistryCatalogTest, LiveRequirementCorrectionsSurviveSnapshotWriteFailure) {
+  const auto gpu_info = CachedGpuInfo();
+  Snapshot({CachedInfo(2), gpu_info});
+  Package(2);
+  Package(gpu_info);
+  auto catalog = Catalog();
+  catalog->SetRuntimeDevices({{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"WebGpuExecutionProvider"}}},
+                             {{"WebGpuExecutionProvider", 0, "GPU", {16}}});
+  auto* alias = catalog->GetModel("tiny");
+  auto* exact = catalog->GetModelVariant(gpu_info.model_id);
+  ASSERT_NE(alias, nullptr);
+  ASSERT_NE(exact, nullptr);
+  auto* alias_leaf = alias->SelectedLeaf();
+  ASSERT_EQ(alias_leaf->Id(), gpu_info.model_id);
+  const auto& original_alias_info = alias_leaf->Info();
+  const auto& original_exact_info = exact->Info();
+  const auto blocked_temp = CachePath() / ("foundry.modelinfo.json.tmp." + std::to_string(test::CurrentPid()));
+  ASSERT_TRUE(std::filesystem::create_directory(blocked_temp));
+  bool discover = true;
+  for (const auto bytes : {std::optional<int64_t>(32), std::optional<int64_t>(8), std::optional<int64_t>{}}) {
+    auto gpu = TaggedModel(2, gpu_info.name);
+    gpu["properties"]["tags"]["device"] = "GPU";
+    gpu["properties"]["tags"]["execution_provider"] = "WebGpuExecutionProvider";
+    if (bytes) {
+      gpu["properties"]["variantInfo"]["variantMetadata"]["vRamFootprintBytes"] = *bytes;
+    }
+
+    Inventory({TaggedModel(2), gpu}, discover);
+    discover = false;
+    catalog->InvalidateCache();
+    const auto listed = catalog->ListModels();
+    ASSERT_EQ(listed.size(), 1u);
+    const auto expected = bytes ? std::optional<uint64_t>(static_cast<uint64_t>(*bytes)) : std::nullopt;
+    const auto all_variants = listed.front()->Variants(/*include_hidden=*/true);
+    const auto listed_gpu = std::find_if(all_variants.begin(), all_variants.end(), [&](const Model* variant) {
+      return variant->Id() == gpu_info.model_id;
+    });
+    ASSERT_NE(listed_gpu, all_variants.end());
+    for (auto* leaf : {*listed_gpu, alias_leaf, exact}) {
+      EXPECT_EQ(leaf->MinimumVramBytes(), expected);
+      EXPECT_EQ(leaf->CaptureExecutionModel().MinimumVramBytes(), expected);
+    }
+
+    EXPECT_EQ(alias->Variants().size(), bytes == 32 ? 1u : 2u);
+    EXPECT_EQ(catalog->GetModel("tiny"), alias);
+    EXPECT_EQ(catalog->GetModelVariant(gpu_info.model_id), exact);
+    EXPECT_EQ(alias_leaf->MinimumVramBytes(), expected);
+    EXPECT_EQ(exact->MinimumVramBytes(), expected);
+    EXPECT_EQ(original_alias_info.GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}), 16);
+    EXPECT_EQ(original_exact_info.GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}), 16);
+    CatalogCache persisted(CachePath().string(), services_.logger);
+    persisted.Load();
+    const auto persisted_infos = persisted.GetCachedModels();
+    ASSERT_TRUE(persisted_infos);
+    const auto old_gpu = std::find_if(persisted_infos->begin(), persisted_infos->end(), [&](const ModelInfo& info) {
+      return info.model_id == gpu_info.model_id;
+    });
+    ASSERT_NE(old_gpu, persisted_infos->end());
+    EXPECT_EQ(old_gpu->GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}), 16);
+  }
+}
+
+TEST_F(AzureRegistryCatalogTest, FirstExactLookupUsesRequirementCorrectedByVersionHistory) {
+  const auto gpu_info = CachedGpuInfo();
+  Package(2);
+  Package(gpu_info);
+  for (const auto bytes : {std::optional<int64_t>(32), std::optional<int64_t>(8), std::optional<int64_t>{}}) {
+    auto gpu = TaggedModel(2, gpu_info.name);
+    gpu["properties"]["tags"]["device"] = "GPU";
+    gpu["properties"]["tags"]["execution_provider"] = "WebGpuExecutionProvider";
+    gpu["properties"]["variantInfo"]["variantMetadata"]["vRamFootprintBytes"] = 16;
+    Inventory({TaggedModel(2), gpu});
+    auto catalog = Catalog();
+    catalog->SetRuntimeDevices({{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"WebGpuExecutionProvider"}}},
+                               {{"WebGpuExecutionProvider", 0, "GPU", {16}}});
+    ASSERT_EQ(catalog->ListModels().size(), 1u);
+    if (bytes) {
+      gpu["properties"]["variantInfo"]["variantMetadata"]["vRamFootprintBytes"] = *bytes;
+    } else {
+      gpu["properties"]["variantInfo"]["variantMetadata"].erase("vRamFootprintBytes");
+    }
+
+    transport_->Queue(kBase + "/models/" + gpu_info.name + "/versions" + kApi, {{"value", {gpu}}});
+    catalog->GetModelVersions("tiny", gpu_info.name, 0);
+    auto* exact = catalog->GetModelVariant(gpu_info.model_id);
+    ASSERT_NE(exact, nullptr);
+    const auto expected = bytes ? std::optional<uint64_t>(static_cast<uint64_t>(*bytes)) : std::nullopt;
+    EXPECT_EQ(exact->MinimumVramBytes(), expected);
+    EXPECT_EQ(exact->CaptureExecutionModel().MinimumVramBytes(), expected);
+    EXPECT_EQ(catalog->GetModelVariant(gpu_info.model_id), exact);
+    EXPECT_EQ(exact->MinimumVramBytes(), expected);
+  }
 }
 
 TEST_F(AzureRegistryCatalogTest, LiveInventorySavesRetainCompletedLocalPackagesForDeletedRemoteVersions) {

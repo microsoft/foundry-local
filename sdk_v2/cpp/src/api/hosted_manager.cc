@@ -83,7 +83,7 @@ class HostedState {
 
   bool IsClosed() const noexcept { return closed_.load(std::memory_order_acquire); }
 
-  void RefreshCatalog(CatalogType catalog) const {
+  void RefreshCatalog(CatalogType catalog, std::shared_ptr<HostedContext> host_context = {}) const {
     RequireOpen();
     metadata->ReconcileLoadedSelections([this](const std::string& id, const std::string& path) {
       const auto context = Connect(false);
@@ -94,9 +94,14 @@ class HostedState {
                  .get<bool>();
     });
     if (catalog == CatalogType::kPublic) {
-      const auto context = Connect(true);
-      auto snapshot = DecodeRuntimeDeviceSnapshot(
-          context->Call(Operation::RuntimeDevices, {{"include_execution_targets", true}}));
+      if (!host_context) {
+        host_context = Connect(false);
+      }
+
+      auto snapshot = host_context
+              ? DecodeRuntimeDeviceSnapshot(
+                host_context->Call(Operation::RuntimeDevices, {{"include_execution_targets", true}}))
+              : RuntimeDeviceSnapshot{};
       metadata->SetCatalogRuntimeDevices(std::move(snapshot.devices), std::move(snapshot.execution_targets));
     }
   }
@@ -203,7 +208,8 @@ class HostedModel final : public ModelBackend {
   void Download(std::function<int(float)> progress) override {
     state_.RequireOpen();
     const auto owner = state_.metadata;
-    state_.RefreshCatalog(catalog_);
+    const auto context = catalog_ == CatalogType::kPublic ? state_.Connect(true) : std::shared_ptr<HostedContext>{};
+    state_.RefreshCatalog(catalog_, context);
     source_.Download(std::move(progress));
   }
 
@@ -215,13 +221,18 @@ class HostedModel final : public ModelBackend {
   bool PreserveLoadedSelection(bool preserve) override { return source_.PreserveLoadedSelection(preserve); }
 
   void Load(std::optional<std::string_view> expected_path) override {
-    state_.RefreshCatalog(catalog_);
+    auto context = catalog_ == CatalogType::kPublic ? state_.Connect(true) : std::shared_ptr<HostedContext>{};
+    state_.RefreshCatalog(catalog_, context);
     std::lock_guard lock(state_.selection_mutex);
     std::unique_ptr<LoadedSelectionReservation> reservation;
     const auto selected = state_.metadata->CaptureModel(source_, &reservation);
     RequirePath(selected->GetPath(), expected_path);
     const auto payload = Json{{"model", EncodeModelSelection(catalog_, *selected)}};
-    state_.Connect(true)->Call(Operation::Load, payload);
+    if (!context) {
+      context = state_.Connect(true);
+    }
+
+    context->Call(Operation::Load, payload);
     reservation->Commit();
   }
 
@@ -303,7 +314,8 @@ class HostedModel final : public ModelBackend {
   }
 
   std::unique_ptr<SessionBackend> CreateSession() const override {
-    state_.RefreshCatalog(catalog_);
+    auto context = catalog_ == CatalogType::kPublic ? state_.Connect(true) : std::shared_ptr<HostedContext>{};
+    state_.RefreshCatalog(catalog_, context);
     std::unique_ptr<LoadedSelectionReservation> reservation;
     Json payload;
     {
@@ -312,7 +324,10 @@ class HostedModel final : public ModelBackend {
           state_.metadata->CaptureModel(source_, &reservation);
       payload = {{"model", EncodeModelSelection(catalog_, *selected)}};
     }
-    const auto context = state_.Connect(true);
+    if (!context) {
+      context = state_.Connect(true);
+    }
+
     const auto identity = DecodeObjectIdentity(
         context->Call(Operation::CreateSession, payload));
     reservation->Commit();

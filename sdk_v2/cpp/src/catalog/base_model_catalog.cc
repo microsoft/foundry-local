@@ -451,7 +451,6 @@ std::vector<Model*> BaseModelCatalog::ListModels(VariantPolicy& policy) const {
 }
 
 std::vector<Model*> BaseModelCatalog::ListModelsLocked(VariantPolicy& policy, bool refreshed) const {
-
   std::vector<Model*> result;
   result.reserve(models_.size());
   for (auto& stored : models_) {
@@ -461,9 +460,10 @@ std::vector<Model*> BaseModelCatalog::ListModelsLocked(VariantPolicy& policy, bo
       }
 
       const auto variants = stored.model->Variants();
-      if (policy.visibility && variants.empty()) {
+      if (variants.empty()) {
         continue;
       }
+
       result.push_back(stored.model.get());
     }
   }
@@ -477,7 +477,8 @@ std::optional<ModelInfo> BaseModelCatalog::FindIndexedModelInfo(const std::strin
   const auto index = GetIndex();
   if (!index) return std::nullopt;
   const auto found = index->id_index.find(model_id);
-  return found == index->id_index.end() ? std::nullopt : std::optional<ModelInfo>(found->second->Info());
+  return found == index->id_index.end() ? std::nullopt
+                                      : std::optional<ModelInfo>(found->second->CapacityInfoSnapshot());
 }
 
 Model* BaseModelCatalog::GetModel(const std::string& alias) const {

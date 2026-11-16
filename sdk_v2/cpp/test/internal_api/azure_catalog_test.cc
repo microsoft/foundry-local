@@ -146,6 +146,55 @@ TEST(AzureCatalogClientTest, RequestUsesAssetGalleryContract) {
   EXPECT_EQ(filters[6]["field"], "properties/variantInfo/variantMetadata/executionProvider");
 }
 
+TEST(AzureCatalogClientTest, UnknownHardwareMakesScopedDiscoveryAndHistoryRequests) {
+  class UnknownEpDetector final : public IEpDetector {
+   public:
+    std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override { return {}; }
+  } detector;
+  StderrLogger logger;
+  std::vector<nlohmann::json> requests;
+  auto response = nlohmann::json::parse(MakeSummaryResponse({{"gpu-model", 1}}));
+  auto& metadata = response["summaries"][0]["variantInformation"]["variantMetadata"];
+  metadata["device"] = "gpu";
+  metadata["executionProvider"] = "CUDAExecutionProvider";
+  AzureCatalogClient client("https://catalog.test", "", detector, logger,
+                            [&](const std::string&, const std::string& body) {
+                              requests.push_back(nlohmann::json::parse(body));
+                              return MakeOkResponse(response.dump());
+                            });
+  const auto listed = client.FetchAllModelInfos();
+  const auto history = client.FetchAllVersionsByAlias("gpu-model");
+  ASSERT_EQ(listed.size(), 1u);
+  ASSERT_EQ(history.size(), 1u);
+  EXPECT_EQ(listed.front().model_id, "gpu-model:1");
+  EXPECT_EQ(history.front().model_id, "gpu-model:1");
+  EXPECT_EQ(listed.front().execution_provider, "CUDAExecutionProvider");
+  EXPECT_EQ(history.front().device_type, DeviceType::kGPU);
+  ASSERT_EQ(requests.size(), 2u);
+  for (size_t index = 0; index < requests.size(); ++index) {
+    std::map<std::string, nlohmann::json> filters;
+    for (const auto& filter : requests[index]["filters"]) {
+      filters.emplace(filter["field"].get<std::string>(), filter);
+    }
+
+    EXPECT_FALSE(filters.contains("properties/variantInfo/variantMetadata/device"));
+    EXPECT_FALSE(filters.contains("properties/variantInfo/variantMetadata/executionProvider"));
+    EXPECT_EQ(filters.at("type")["values"], nlohmann::json({"models"}));
+    EXPECT_EQ(filters.at("kind")["values"], nlohmann::json({"Versioned"}));
+    EXPECT_EQ(filters.contains("labels"), index == 0);
+    if (index == 0) {
+      EXPECT_EQ(filters.at("annotations/systemCatalogData/deploymentOptions")["values"],
+                nlohmann::json({"Foundry Local on Devices"}));
+      EXPECT_EQ(filters.at("annotations/archived")["operator"], "NotEquals");
+      EXPECT_EQ(filters.at("annotations/archived")["values"], nlohmann::json({"true"}));
+      EXPECT_EQ(filters.at("labels")["values"], nlohmann::json({"latest"}));
+    } else {
+      EXPECT_EQ(filters.at("annotations/tags/alias")["values"], nlohmann::json({"gpu-model"}));
+      EXPECT_FALSE(filters.contains("annotations/archived"));
+    }
+  }
+}
+
 TEST(AzureCatalogClientTest, OverrideReplacesDeploymentOptionFilter) {
   CpuOnlyEpDetector ep;
   StderrLogger logger;

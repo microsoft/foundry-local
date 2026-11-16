@@ -56,6 +56,22 @@ void ExpectConfigError(const std::string& path, const std::string& message_fragm
 // IsMultiModal
 // ========================================================================
 
+TEST_F(GenAIConfigTest, DeviceSelectionPreservesConfiguredOrdinalAndHardwareFilter) {
+  const auto config = GenAIConfig::LoadFromFile(WriteFile("selection.json", R"({
+    "model":{"decoder":{"session_options":{"provider_options":[
+      {"cuda":{"device_id":"1"}},
+      {"webgpu":{"device_filtering_options":{"hardware_vendor_id":4318}}},
+      {"dml":{"enable_metacommands":"1"}}
+    ]}}}
+  })"));
+  EXPECT_EQ(config.ProviderDeviceSelection("CUDAExecutionProvider").device_id, "1");
+  EXPECT_FALSE(config.ProviderDeviceSelection("cuda").has_hardware_filter);
+  EXPECT_TRUE(config.ProviderDeviceSelection("WebGpuExecutionProvider").has_hardware_filter);
+  EXPECT_FALSE(config.ProviderDeviceSelection("dml").IsConstrained());
+  EXPECT_FALSE(config.ProviderDeviceSelection("cpu").IsConstrained());
+  EXPECT_FALSE(GenAIConfig{}.ProviderDeviceSelection("cuda").IsConstrained());
+}
+
 TEST(GenAIConfigModelTest, IsMultiModalTrueForKnownTypes) {
   GenAIConfig::OnnxModel model;
 

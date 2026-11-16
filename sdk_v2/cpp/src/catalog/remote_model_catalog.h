@@ -11,6 +11,8 @@
 
 namespace fl {
 
+struct GenAIConfig;
+
 // Remote sources return normalized metadata; all paths then use the same admission and construction pipeline.
 class RemoteModelCatalog : public BaseModelCatalog {
  public:
@@ -38,7 +40,7 @@ class RemoteModelCatalog : public BaseModelCatalog {
   VariantEligibility MakeVariantEligibility() const final;
   VariantEligibility MakeVariantVisibility() const final;
   VariantPolicy MakeVariantPolicy() const final;
-  virtual std::string ReadConfiguredProvider(const std::string& path) const;
+  virtual GenAIConfig ReadConfiguredModel(const std::string& path) const;
 
   virtual std::vector<ModelInfo> FetchModelInfos() const = 0;
   virtual std::vector<ModelInfo> FetchModelInfos(const VariantPolicy&) const { return FetchModelInfos(); }

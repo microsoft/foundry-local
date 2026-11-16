@@ -558,17 +558,18 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "unknown execution provider override");
   }
 
-  if (resolved_ep == ExecutionProvider::kDefault && !requirements.minimum_vram_bytes) {
+  const bool generic_gpu = ep_override == ExecutionProvider::kDefault &&
+                           id_str.find("generic-gpu") != std::string::npos &&
+                           !genai_config.ProviderDeviceSelection(genai_config.DefaultProvider()).IsConstrained();
+  if (generic_gpu && !requirements.minimum_vram_bytes) {
     // OGA overrides only the decoder provider, so avoid promoting multimodal models to CUDA while component sessions
     // remain configured for another device. Text-only models retain the CUDA preference.
-    if (id_str.find("generic-gpu") != std::string::npos) {
-      if (!is_multimodal && HasEP("CUDAExecutionProvider")) {
-        resolved_ep = ExecutionProvider::kCUDA;
-        logger_.Log(LogLevel::Information, fmt::format("using CUDA EP for model: {}", id_str));
-      } else if (HasEP("WebGpuExecutionProvider")) {
-        resolved_ep = ExecutionProvider::kWebGPU;
-        logger_.Log(LogLevel::Information, fmt::format("using WebGPU EP for model: {}", id_str));
-      }
+    if (!is_multimodal && HasEP("CUDAExecutionProvider")) {
+      resolved_ep = ExecutionProvider::kCUDA;
+      logger_.Log(LogLevel::Information, fmt::format("using CUDA EP for model: {}", id_str));
+    } else if (HasEP("WebGpuExecutionProvider")) {
+      resolved_ep = ExecutionProvider::kWebGPU;
+      logger_.Log(LogLevel::Information, fmt::format("using WebGPU EP for model: {}", id_str));
     }
   }
 
@@ -583,23 +584,16 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
                                           : EPUtils::RequiredEpForConfigProvider(config_provider);
   }
 
-  std::optional<ExecutionTarget> selected_target;
   if (requirements.minimum_vram_bytes) {
-    const auto route = ResolveGenAIProviderRoute(genai_config, resolved_ep);
-    const auto routing_provider = route.provider.empty() ? required_ep : route.provider;
     const auto targets = ep_detector_.GetExecutionTargets();
-    const bool generic_gpu = ep_override == ExecutionProvider::kDefault &&
-                             id_str.find("generic-gpu") != std::string::npos && !is_multimodal;
-    const auto result = EvaluateGenAICapacity(genai_config, requirements, targets, routing_provider, generic_gpu,
-                         resolved_ep);
+    const auto result = EvaluateGenAICapacity(genai_config, requirements, targets, required_ep, generic_gpu,
+                                             resolved_ep, is_multimodal);
     if (result.state == CompatibilityState::kDoesNotFit) {
       FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
                "no execution target has sufficient total GPU memory for model: ", id_str);
     }
 
-    selected_target = SelectKnownCapacityTarget(result);
-    if (selected_target) {
-      ValidateGenAICapacityTarget(*selected_target, is_multimodal);
+    if (const auto selected_target = SelectKnownCapacityTarget(result)) {
       const auto selected_provider = EPUtils::NormalizeRegistrationName(selected_target->provider);
       required_ep = EPUtils::RequiredEpForConfigProvider(selected_provider);
       if (generic_gpu) {
@@ -607,7 +601,7 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
       }
 
       logger_.Log(LogLevel::Information,
-                  fmt::format("model {} selected target {} hardware_id={}", id_str, selected_provider,
+                  fmt::format("model {} capacity-compatible provider {} hardware_id={}", id_str, selected_provider,
                               selected_target->device_id));
     }
   }
@@ -620,8 +614,7 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
                                                                            path_str,
                                                                            std::move(genai_config),
                                                                            resolved_ep,
-                                                                           logger_,
-                                                                           selected_target));
+                                                                           logger_));
 
   auto* raw_ptr = loaded.get();
   loaded_runtimes_[runtime_key] =

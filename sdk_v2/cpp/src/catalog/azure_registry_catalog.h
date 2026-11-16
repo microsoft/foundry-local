@@ -7,6 +7,9 @@
 #include "configuration.h"
 #include "download/download_manager.h"
 
+#include <span>
+#include <unordered_map>
+
 namespace fl {
 
 class ModelLoadManager;
@@ -53,6 +56,8 @@ class AzureRegistryCatalog final : public RemoteModelCatalog {
                           const std::function<void(const VariantPolicy&)>& publish) const;
   void RefreshCachedAlias(Model& model, VariantPolicy policy) const;
   void ReconcileCachedAlias(Model& model, const VariantPolicy& policy) const;
+  void RememberLiveCapacityRequirements(std::span<const ModelInfo> infos) const;
+  void ApplyLiveCapacityRequirement(ModelInfo& info) const;
   AzureMlRegistryClient& Client() const;
 
   std::string registry_;
@@ -62,6 +67,7 @@ class AzureRegistryCatalog final : public RemoteModelCatalog {
   ILogger& logger_;
   ModelLoadManager& load_manager_;
   mutable std::mutex snapshot_mutex_;
+  mutable std::unordered_map<std::string, std::optional<int64_t>> live_capacity_requirements_;
   mutable std::mutex client_mutex_;
   mutable std::unique_ptr<AzureMlRegistryClient> client_;
   std::unique_ptr<DownloadManager> downloader_;

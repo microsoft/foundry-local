@@ -105,6 +105,8 @@ class Model {
   bool HasEligibleDefaultVariant() const;
   void SetDefaultVariantRefresh(std::function<void()> refresh);
   void UpdateVariantVisibility(const std::function<bool(const Model&)>& is_visible);
+  std::optional<uint64_t> MinimumVramBytes() const;
+  ModelInfo CapacityInfoSnapshot() const;
   /// Hosted loads pin the selected artifact without loading weights into the metadata manager.
   /// Matching ID/path handles share the pin so any of them can release it.
   bool PreserveLoadedSelection(bool preserve);
