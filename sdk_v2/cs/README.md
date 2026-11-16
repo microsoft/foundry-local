@@ -12,7 +12,7 @@ For the v2 inference concepts and typed, stateful session examples, see
 - **Lifecycle management** — download, load, unload, and remove models programmatically
 - **Chat completions** — synchronous and `IAsyncEnumerable` streaming via OpenAI-compatible types
 - **Audio transcription** — transcribe audio files with streaming support
-- **Ranking and typed decisions** — strongly typed sessions for `text-ranking` and `typed-decision` models
+- **Ranking and typed decisions** — strongly typed sessions for `ranking` and `decision` models
 - **Download progress** — wire up an `Action<float>` callback for real-time download percentage
 - **Model variants** — select specific hardware/quantization variants per model alias
 - **Optional web service** — start an OpenAI-compatible REST endpoint (`/v1/chat_completions`, `/v1/models`)
@@ -171,6 +171,22 @@ var cached = await catalog.GetCachedModelsAsync();
 var loaded = await catalog.GetLoadedModelsAsync();
 ```
 
+### Azure ML registry catalog
+
+Use `GetCatalogAsync(CatalogType.AzureRegistry, options)` with a registry `name` and optional
+`credential` (`azure_cli` or `workload_identity`). Registry HTTP access and authentication are
+handled by the native runtime; sign in with `az login` when using `azure_cli`.
+Catalog options require native C API v4. Existing public/local calls still work with v2/v3 runtimes.
+Wrappers are reused when the native runtime returns the same catalog handle.
+
+The [minimal registry example](examples/AzureRegistryCatalog/Program.cs) downloads and loads
+`qwen2.5-0.5b` from `azureml-dev`, sends one chat prompt, and unloads the model.
+Review the model license before running; change the registry/model names to match your catalog.
+
+```powershell
+dotnet run --project examples\AzureRegistryCatalog
+```
+
 ### Bring your own model
 
 Select the local catalog to register an existing model directory. The directory must contain a valid
@@ -292,8 +308,8 @@ finally
 }
 ```
 
-`RankingSession` requires a loaded model with task `text-ranking`; `DecisionSession` requires a
-loaded model with task `typed-decision`. The caller owns the model: call `LoadAsync` before creating
+`RankingSession` requires a loaded model with task `ranking`; `DecisionSession` requires a
+loaded model with task `decision`. The caller owns the model: call `LoadAsync` before creating
 a session, dispose every session before `UnloadAsync`, and unload in a `finally` block. Requests
 omit `Model` and `Temperature` by default so the bound model and session options apply; set either
 property only for an explicit compatible override.

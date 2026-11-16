@@ -20,7 +20,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore" OR VCPKG_TARGET_TRIPLET MATCHES "uw
 endif()
 list(APPEND VCPKG_MANIFEST_FEATURES "telemetry")
 
-project(foundry_local VERSION 2.0.1 LANGUAGES CXX C)
+project(foundry_local VERSION 2.5.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -94,6 +94,7 @@ include(cmake/Sanitizers.cmake)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(jsoncons CONFIG REQUIRED)
 find_package(azure-storage-blobs-cpp CONFIG REQUIRED)
+find_package(azure-identity-cpp CONFIG REQUIRED)
 find_package(semver CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(LibArchive REQUIRED)
@@ -126,11 +127,44 @@ check_cxx_source_compiles(
      }"
     FOUNDRY_LOCAL_HAS_REQUIRED_NON_GENERATIVE_ORT_GENAI
 )
+
+if(DEFINED CMAKE_TRY_COMPILE_TARGET_TYPE)
+    set(_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+    set(_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE_DEFINED ON)
+else()
+    set(_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE_DEFINED OFF)
+endif()
+set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
+unset(FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN CACHE)
+check_cxx_source_compiles(
+    "#include <ort_genai_c.h>
+     int main() {
+       OgaEngineEvent* event = nullptr;
+       int32_t terminal_token_id = 0;
+       return OgaEngineEventGetTerminalTokenId(event, &terminal_token_id) != nullptr;
+     }"
+    FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN
+)
+if(_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE_DEFINED)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE}")
+else()
+    unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
+endif()
+unset(_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE)
+unset(_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE_DEFINED)
+
 unset(CMAKE_REQUIRED_INCLUDES)
 unset(CMAKE_REQUIRED_LIBRARIES)
 if(NOT FOUNDRY_LOCAL_HAS_REQUIRED_NON_GENERATIVE_ORT_GENAI)
     message(FATAL_ERROR
         "The configured ONNX Runtime GenAI headers/library do not provide the required NonGenerativeSession ABI")
+endif()
+if(FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN)
+    set(FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN_VALUE 1)
+    message(STATUS "GenAI terminal-token API: available")
+else()
+    set(FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN_VALUE 0)
+    message(STATUS "GenAI terminal-token API: unavailable; native Harmony model loading is disabled")
 endif()
 
 # WinML EP Catalog — Windows-only, for hardware EP discovery and download. The
@@ -243,7 +277,10 @@ set(FOUNDRY_LOCAL_SOURCES
     src/items/message_item.cc
     src/items/speech_segment_item.cc
     src/catalog/base_model_catalog.cc
+    src/catalog/remote_model_catalog.cc
     src/catalog/azure_model_catalog.cc
+    src/catalog/azure_registry_catalog.cc
+    src/catalog/azure_ml_registry_client.cc
     src/catalog/azure_catalog_client.cc
     src/catalog/azure_catalog_models.cc
     src/catalog/catalog_cache.cc
@@ -262,6 +299,7 @@ set(FOUNDRY_LOCAL_SOURCES
     src/inferencing/session/session_manager.cc
     src/inferencing/session/tool_registry.cc
     src/inferencing/generative/chat/chat_session.cc
+    src/inferencing/generative/chat/harmony_decoder.cc
     src/inferencing/generative/chat/chat_template.cc
     src/inferencing/generative/chat/chat_transcript.cc
     src/inferencing/generative/chat/media_input.cc
@@ -410,6 +448,7 @@ function(foundry_local_configure_target TARGET LINK_SCOPE)
             nlohmann_json::nlohmann_json
             jsoncons::jsoncons
             Azure::azure-core
+            Azure::azure-identity
             Azure::azure-storage-blobs
             semver::semver
             spdlog::spdlog
@@ -510,6 +549,9 @@ foundry_local_configure_target(foundry_local_objects PUBLIC)
 # points compile without __declspec(dllimport/dllexport). The DLL gets its
 # exports from the .def file instead.
 target_compile_definitions(foundry_local_objects PRIVATE FL_STATIC_LIBRARY=1)
+target_compile_definitions(foundry_local_objects PRIVATE
+    FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN=${FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN_VALUE}
+)
 
 # --------------------------------------------------------------------------
 # Shared library — for releases and public API consumers.
@@ -760,6 +802,8 @@ endif()
 # --------------------------------------------------------------------------
 if(FOUNDRY_LOCAL_BUILD_EXAMPLES)
     add_subdirectory(examples/basic_chat)
+    add_subdirectory(examples/azure_registry_catalog)
+    set_target_properties(azure_registry_catalog_example PROPERTIES FOLDER "Examples")
     add_subdirectory(examples/tool_calling)
     add_subdirectory(examples/realtime_audio)
     add_subdirectory(examples/embeddings)

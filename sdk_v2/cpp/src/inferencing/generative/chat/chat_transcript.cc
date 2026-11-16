@@ -3,11 +3,13 @@
 #include "inferencing/generative/chat/chat_transcript.h"
 
 #include "exception.h"
+#include "inferencing/generative/toolcalling/tool_call_plan.h"
 #include "inferencing/session/tool_registry.h"
 #include "items/message_item.h"
 #include "items/text_item.h"
 #include "items/tool_call_item.h"
 #include "items/tool_result_item.h"
+#include "util/json_helpers.h"
 
 #include <algorithm>
 #include <cctype>
@@ -46,6 +48,10 @@ std::optional<nlohmann::ordered_json> ParseToolCallArguments(const std::string& 
     return nlohmann::ordered_json::object();
   }
 
+  if (!IsJsonWithinDepthLimit(arguments, ToolCallPlan::kMaxDepth)) {
+    return std::nullopt;
+  }
+
   auto parsed = nlohmann::ordered_json::parse(arguments, nullptr, /*allow_exceptions=*/false);
   if (!parsed.is_object()) {
     return std::nullopt;
@@ -58,7 +64,7 @@ std::optional<nlohmann::ordered_json> ParseToolCallArguments(const std::string& 
 ///
 /// kFunction defers to ParseToolCallArguments and can fail. kCustom never fails: the payload is free-form text by
 /// definition, so it is wrapped as `{"input": <arguments>}` — the exact shape the synthesized custom-tool schema
-/// asks the model for, and therefore the shape a replayed call must render back to. Wrapping unconditionally keeps
+/// uses for admission. Native raw-body history bypasses this object during rendering. Wrapping unconditionally keeps
 /// the rule unambiguous: a payload that happens to look like `{"input": "..."}` is still just text.
 static std::optional<nlohmann::ordered_json> NormalizeToolCallArguments(ToolKind kind,
                                                                         const std::string& arguments) {
@@ -86,7 +92,7 @@ GeneratedToolCall MakeGeneratedToolCall(std::string call_id, std::string name, s
   const bool usable = normalized.has_value();
 
   return {{std::move(call_id), std::move(name), std::move(arguments),
-           usable ? std::move(*normalized) : nlohmann::ordered_json::object(), kind, encoding},
+           usable ? std::move(*normalized) : nlohmann::ordered_json::object(), kind, encoding, true},
           usable};
 }
 

@@ -17,7 +17,7 @@ For a user-facing introduction to the inference API and cross-language examples,
 
 - **Model catalog** — browse public models and inspect cached or loaded state
 - **Bring your own model (BYOM)** — register existing local model assets without copying or taking ownership of them
-- **Native inference** — run chat, embeddings, audio, ranking, and typed-decision sessions directly through the C++ engine
+- **Native inference** — run chat, embeddings, audio, ranking, and decision sessions directly through the C++ engine
 - **Streaming and tool calling** — consume streamed items and run multi-turn tool-enabled chat
 - **Embedded web service** — optionally expose OpenAI-compatible HTTP endpoints
 
@@ -435,6 +435,16 @@ Models registered with task `coding` use the existing text-only `ChatSession` in
 [coding models](../INFERENCING.md#coding-models) for capability and compatibility details.
 
 ---
+
+### 4.2 Azure ML registry catalog
+
+After `az login`, select a registry with
+`manager.getCatalog(CatalogType.AzureRegistry, { name: "azureml-dev", credential: "azure_cli" })`.
+The optional credential defaults to `azure_cli`; `workload_identity` is also supported.
+This requires native API v4 or newer. Public and local catalog calls are unchanged.
+See the short [registry example](examples/azure_registry_catalog.mjs).
+It downloads and loads `qwen2.5-0.5b` from `azureml-dev`, sends one chat prompt, and unloads it.
+Review the model license before running; adjust the registry/model names as needed.
 
 ## 5. Testing
 

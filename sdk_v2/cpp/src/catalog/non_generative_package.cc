@@ -93,19 +93,19 @@ bool DeclaresNonGenerativePackage(const fs::path& package_root) {
     const auto inference = nlohmann::json::parse(stream);
     const auto task = inference.value("Task", std::string{});
     return inference.contains("ComponentManifest") ||
-           task == "text-ranking" || task == "typed-decision";
+           task == "ranking" || task == "decision";
   } catch (const nlohmann::json::exception&) {
     return false;
   }
 }
 
 std::optional<NonGenerativePackageMetadata> ReadNonGenerativePackage(
-    const fs::path& package_root) {
+    const fs::path& package_root, bool allow_in_progress) {
   std::error_code ec;
   const auto canonical_root = fs::canonical(package_root, ec);
   if (ec || !fs::is_directory(canonical_root, ec)) return std::nullopt;
   if (!DeclaresNonGenerativePackage(canonical_root)) return std::nullopt;
-  if (fs::exists(canonical_root / "download.tmp")) {
+  if (!allow_in_progress && fs::exists(canonical_root / "download.tmp")) {
     throw std::invalid_argument("package contains download.tmp");
   }
 
