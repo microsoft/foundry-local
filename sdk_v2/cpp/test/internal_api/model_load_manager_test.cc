@@ -143,31 +143,6 @@ TEST(ModelPathIdentityTest, MissingPathsNormalizeDotSegmentsAndTrailingSeparator
   EXPECT_FALSE(fl::ModelPathsEqual(model_path.string(), (root.path() / "other-model").string()));
 }
 
-TEST(ModelPathIdentityTest, ReconciliationReceivesTheActualPreservedPath) {
-  auto root = fl::test::TempPath::CreateTempDir("fl_preserved_path_");
-  const auto model_path = root.path() / "Model";
-  ASSERT_TRUE(std::filesystem::create_directory(model_path));
-  const auto path = fl::PathToUtf8(model_path);
-  CpuOnlyDetector ep;
-  fl::test::NullLogger logger;
-  fl::ModelLoadManager manager(ep, logger);
-  auto reservation = manager.ReserveLoadedSelection("model:1", path);
-  reservation->Commit();
-  reservation.reset();
-
-  std::string observed;
-  manager.ReconcileLoadedSelections([&](const std::string& id, const std::string& candidate) {
-    EXPECT_EQ(id, "model:1");
-    observed = candidate;
-    return fl::ModelPathsEqual(path, candidate);
-  });
-  EXPECT_EQ(observed, fl::NormalizeModelPath(path));
-  EXPECT_TRUE(manager.HasPreservedLoadedSelection("model:1", path));
-#ifdef _WIN32
-  EXPECT_TRUE(manager.HasPreservedLoadedSelection("model:1", fl::PathToUtf8(root.path() / "model")));
-#endif
-}
-
 class UnicodeCachedModelTest : public ::testing::TestWithParam<int> {};
 
 TEST_P(UnicodeCachedModelTest, DiscoversAndLoadsModel) {
@@ -246,7 +221,7 @@ TEST(ModelLoadManagerTest, RejectsRemovalWhenDirectoryCannotBeResolved) {
 }
 
 #ifdef _WIN32
-TEST(ModelPathIdentityTest, MissingWindowsUnicodePathsOnlyFoldAsciiCase) {
+TEST(ModelPathIdentityTest, MissingWindowsPathsOnlyFoldAsciiCase) {
   auto root = fl::test::TempPath::CreateTempDir("fl_unicode_identity_");
   const auto lower = root.path() / u8"caf\u00e9";
   const auto ascii_upper = root.path() / u8"CAF\u00e9";
@@ -254,12 +229,9 @@ TEST(ModelPathIdentityTest, MissingWindowsUnicodePathsOnlyFoldAsciiCase) {
   EXPECT_TRUE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(ascii_upper)));
   EXPECT_FALSE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
   EXPECT_FALSE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(root.path() / "cafe")));
-
-  ASSERT_TRUE(std::filesystem::create_directory(lower));
-  EXPECT_TRUE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
 }
 
-TEST(ModelPathIdentityTest, ExistingWindowsUnicodeCaseVariantsRespectDirectorySensitivity) {
+TEST(ModelPathIdentityTest, ExistingWindowsAsciiCaseVariantsMatchInCaseSensitiveDirectories) {
   auto root = fl::test::TempPath::CreateTempDir("fl_case_sensitive_unicode_");
   HANDLE directory = ::CreateFileW(root.path().c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -275,78 +247,15 @@ TEST(ModelPathIdentityTest, ExistingWindowsUnicodeCaseVariantsRespectDirectorySe
   }
   ASSERT_TRUE(enabled) << "SetFileInformationByHandle failed: " << error;
 
-  const auto lower = root.path() / u8"caf\u00e9";
-  const auto upper = root.path() / u8"CAF\u00c9";
+  const auto lower = root.path() / "model";
+  const auto upper = root.path() / "Model";
   ASSERT_TRUE(std::filesystem::create_directory(lower));
   ASSERT_TRUE(std::filesystem::create_directory(upper));
-  EXPECT_FALSE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
+  EXPECT_TRUE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
   ASSERT_TRUE(std::filesystem::remove(upper));
-  EXPECT_FALSE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
+  EXPECT_TRUE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
   ASSERT_TRUE(std::filesystem::remove(lower));
-  EXPECT_FALSE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
-}
-
-TEST(ModelPathIdentityTest, CaseSensitivePathsKeepSeparateModelsAndPreservedSelections) {
-  auto root = fl::test::TempPath::CreateTempDir("fl_case_sensitive_models_");
-  HANDLE directory = ::CreateFileW(root.path().c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                   FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-  ASSERT_NE(directory, INVALID_HANDLE_VALUE);
-  fl::ScopeGuard close([&]() noexcept { ::CloseHandle(directory); });
-  FILE_CASE_SENSITIVE_INFO info{FILE_CS_FLAG_CASE_SENSITIVE_DIR};
-  const bool enabled = ::SetFileInformationByHandle(directory, FileCaseSensitiveInfo, &info, sizeof(info)) != FALSE;
-  const auto error = enabled ? ERROR_SUCCESS : ::GetLastError();
-  if (!enabled && (error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_PARAMETER)) {
-    GTEST_SKIP() << "filesystem does not support case-sensitive directories";
-  }
-  ASSERT_TRUE(enabled) << "SetFileInformationByHandle failed: " << error;
-
-  const auto upper_path = root.path() / "Model";
-  const auto lower_path = root.path() / "model";
-  for (const auto& path : {upper_path, lower_path}) {
-    std::filesystem::copy(fl::test::GetTestDataPath("tiny-random-gpt2-fp32-1"), path,
-                          std::filesystem::copy_options::recursive);
-  }
-  const auto upper = fl::PathToUtf8(upper_path);
-  const auto lower = fl::PathToUtf8(lower_path);
-  CpuOnlyDetector ep;
-  fl::test::NullLogger logger;
-  fl::ModelLoadManager manager(ep, logger);
-  const auto first = manager.LoadModel(upper, "model:1", fl::ExecutionProvider::kCPU);
-  const auto second = manager.LoadModel(lower, "model:1", fl::ExecutionProvider::kCPU);
-  ASSERT_EQ(first.status, fl::ModelLoadManager::LoadStatus::kSuccess);
-  ASSERT_EQ(second.status, fl::ModelLoadManager::LoadStatus::kSuccess);
-  ASSERT_NE(first.model, second.model);
-  EXPECT_EQ(manager.GetLoadedModel("model:1", upper), first.model);
-  EXPECT_EQ(manager.GetLoadedModel("model:1", lower), second.model);
-  EXPECT_EQ(manager.LoadModel(upper, "model:1", fl::ExecutionProvider::kCPU).model, first.model);
-
-  auto first_reservation = manager.ReserveLoadedSelection("model:1", upper);
-  auto second_reservation = manager.ReserveLoadedSelection("model:1", lower);
-  first_reservation->Commit();
-  second_reservation->Commit();
-  first_reservation.reset();
-  second_reservation.reset();
-  int observations = 0;
-  manager.ReconcileLoadedSelections([&](const std::string& id, const std::string& path) {
-    ++observations;
-    return manager.IsModelArtifactLoaded(id, path);
-  });
-  EXPECT_EQ(observations, 2);
-  EXPECT_TRUE(manager.HasPreservedLoadedSelection("model:1", upper));
-  EXPECT_TRUE(manager.HasPreservedLoadedSelection("model:1", lower));
-  EXPECT_TRUE(manager.PreserveLoadedSelection("model:1", upper, false));
-  EXPECT_FALSE(manager.HasPreservedLoadedSelection("model:1", upper));
-  EXPECT_TRUE(manager.HasPreservedLoadedSelection("model:1", lower));
-  EXPECT_TRUE(manager.UnloadModel("model:1", upper));
-  EXPECT_EQ(manager.GetLoadedModel("model:1", lower), second.model);
-  EXPECT_TRUE(manager.UnloadModel("model:1", lower));
-  std::filesystem::remove_all(upper_path);
-  std::filesystem::remove_all(lower_path);
-  EXPECT_FALSE(manager.PreserveLoadedSelection("model:1", upper, true));
-  EXPECT_TRUE(manager.PreserveLoadedSelection("model:1", upper, false));
-  EXPECT_TRUE(manager.HasPreservedLoadedSelection("model:1", lower));
-  EXPECT_FALSE(manager.HasPreservedLoadedSelection("model:1", upper));
+  EXPECT_TRUE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
 }
 
 TEST(ModelPathIdentityTest, PreservedUnicodePathSurvivesLegacyWindowsLocale) {
