@@ -10,7 +10,7 @@
 // model is not already on-disk in the cache, tests skip instead of triggering
 // a multi-gigabyte download. Local devs implicitly opt into downloads simply
 // by setting FOUNDRY_TEST_DATA_DIR.
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import type { Catalog } from "../../src/catalog.js";
@@ -81,77 +81,81 @@ export async function setupRealModelManager(opts: RealModelManagerOptions = {}):
     appName: opts.appName ?? "foundry-local-js-sdk-v2-real-tests",
     modelCacheDir: envCache,
   });
-  let catalog = manager.catalog;
-  const namePref = opts.namePreference ?? "qwen2.5-0.5b";
+  try {
+    let catalog = manager.catalog;
+    const namePref = opts.namePreference ?? "qwen2.5-0.5b";
 
-  let model: IModel | undefined;
+    let model: IModel | undefined;
 
-  // Use the same real packages staged by fetch-models-from-artifacts-feed.yml, without a live catalog dependency.
-  const staged = await registerStagedModel(manager, opts.task ?? "chat-completion", namePref);
-  if (staged !== undefined) {
-    catalog = staged.catalog;
-    model = staged.model;
-  }
-
-  // Preference 1: exact name / alias hit (V1 throws on miss, so swallow).
-  if (model === undefined) {
-    try {
-      const exact = namePref.includes(":") ? await catalog.getModelVariant(namePref) : await catalog.getModel(namePref);
-      model = exact.info.deviceType === "CPU" ? exact : undefined;
-    } catch {
-      model = undefined;
+    // Use the same real packages staged by fetch-models-from-artifacts-feed.yml, without a live catalog dependency.
+    const staged = await registerStagedModel(manager, opts.task ?? "chat-completion", namePref);
+    if (staged !== undefined) {
+      catalog = staged.catalog;
+      model = staged.model;
     }
-  }
 
-  // Preference 1b: catalog entries often carry a `-N` version suffix
-  // (e.g. `nemotron-speech-streaming-en-0.6b-generic-cpu-3`). If the exact
-  // hit missed, try matching by prefix before falling back to the task
-  // filter — caller-specified names should win over "smallest by task".
-  if (model === undefined && opts.namePreference !== undefined) {
-    const all = await catalog.getModels();
-    const prefixed = all.find((m) => m.info.deviceType === "CPU" && m.info.name.startsWith(namePref));
-    if (prefixed !== undefined) {
-      model = prefixed;
+    // Preference 1: exact name / alias hit (V1 throws on miss, so swallow).
+    if (model === undefined) {
+      try {
+        const exact = namePref.includes(":")
+          ? await catalog.getModelVariant(namePref)
+          : await catalog.getModel(namePref);
+        model = exact.info.deviceType === "CPU" ? exact : undefined;
+      } catch {
+        model = undefined;
+      }
     }
-  }
 
-  // Preference 2: smallest model matching the task filter.
-  if (model === undefined) {
-    const task = opts.task ?? "chat-completion";
-    const all = await catalog.getModels();
-    const matching = all.filter((m) => {
-      const info = m.info;
-      return info.task === task && info.deviceType === "CPU";
-    });
-    if (matching.length === 0) {
-      manager.dispose();
+    // Preference 1b: catalog entries often carry a `-N` version suffix
+    // (e.g. `nemotron-speech-streaming-en-0.6b-generic-cpu-3`). If the exact
+    // hit missed, try matching by prefix before falling back to the task
+    // filter — caller-specified names should win over "smallest by task".
+    if (model === undefined && opts.namePreference !== undefined) {
+      const all = await catalog.getModels();
+      const prefixed = all.find((m) => m.info.deviceType === "CPU" && m.info.name.startsWith(namePref));
+      if (prefixed !== undefined) {
+        model = prefixed;
+      }
+    }
+
+    // Preference 2: smallest model matching the task filter.
+    if (model === undefined) {
+      const task = opts.task ?? "chat-completion";
+      const all = await catalog.getModels();
+      const matching = all.filter((m) => {
+        const info = m.info;
+        return info.task === task && info.deviceType === "CPU";
+      });
+      if (matching.length === 0) {
+        throw new SkipFixture(
+          `No catalog model matches task='${task}' deviceType='CPU' (and preference '${namePref}' missing)`,
+        );
+      }
+      matching.sort(
+        (a, b) => (a.info.fileSizeMb ?? Number.POSITIVE_INFINITY) - (b.info.fileSizeMb ?? Number.POSITIVE_INFINITY),
+      );
+      model = matching[0];
+    }
+    if (model === undefined) {
+      throw new Error("Unreachable: model selection failed");
+    }
+
+    // CI gate: refuse to trigger a real download.
+    if (!model.isCached && (isCi || opts.loadModel === false)) {
+      const modelName = model.info.name;
       throw new SkipFixture(
-        `No catalog model matches task='${task}' deviceType='CPU' (and preference '${namePref}' missing)`,
+        `Selected model '${modelName}' is not in the cache; skipping because this fixture cannot use the requested lifecycle.`,
       );
     }
-    matching.sort(
-      (a, b) => (a.info.fileSizeMb ?? Number.POSITIVE_INFINITY) - (b.info.fileSizeMb ?? Number.POSITIVE_INFINITY),
-    );
-    model = matching[0];
-  }
-  if (model === undefined) {
-    manager.dispose();
-    throw new Error("Unreachable: model selection failed");
-  }
 
-  // CI gate: refuse to trigger a real download.
-  if (!model.isCached && (isCi || opts.loadModel === false)) {
-    const modelName = model.info.name;
+    if (opts.loadModel ?? true) {
+      await model.load();
+    }
+    return { manager, catalog, model };
+  } catch (error) {
     manager.dispose();
-    throw new SkipFixture(
-      `Selected model '${modelName}' is not in the cache; skipping because this fixture cannot use the requested lifecycle.`,
-    );
+    throw error;
   }
-
-  if (opts.loadModel ?? true) {
-    await model.load();
-  }
-  return { manager, catalog, model };
 }
 
 async function registerStagedModel(
@@ -171,8 +175,21 @@ async function registerStagedModel(
   const packageInfo = packages.find((entry) => entry.modelId.startsWith(namePreference)) ?? packages[0];
   if (packageInfo === undefined) return undefined;
 
-  const packagePath = join(envCache, "Microsoft", packageInfo.modelId.replace(":", "-"));
+  let packagePath = join(envCache, "Microsoft", packageInfo.modelId.replace(":", "-"));
   if (!existsSync(packagePath) || !statSync(packagePath).isDirectory()) return undefined;
+
+  if (task !== "text-ranking" && task !== "typed-decision" && !existsSync(join(packagePath, "genai_config.json"))) {
+    // Match DownloadManager's root-or-immediate-child resolution for multi-variant packages.
+    const variant = readdirSync(packagePath, { withFileTypes: true }).find(
+      (entry) => entry.isDirectory() && existsSync(join(packagePath, entry.name, "genai_config.json")),
+    );
+    if (variant === undefined) {
+      throw new Error(
+        `Staged model '${packageInfo.modelId}' has no genai_config.json in '${packagePath}' or its variants`,
+      );
+    }
+    packagePath = join(packagePath, variant.name);
+  }
 
   const localCatalog = manager.getCatalog(CatalogType.Local);
   try {

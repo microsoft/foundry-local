@@ -479,7 +479,7 @@ class HarmonySessionTest : public ::testing::Test {
       const auto encoded = body.dump();
       using Incoming = HttpRequestHandler::IncomingRequest;
       oatpp::web::protocol::http::Headers headers;
-      headers.put("Content-Length", std::to_string(encoded.size()).c_str());
+      headers.put("Content-Length", oatpp::String(std::to_string(encoded.size())));
       auto stream = std::make_shared<oatpp::data::stream::BufferInputStream>(oatpp::String(encoded.c_str()));
       auto request = Incoming::createShared(
           nullptr, {"POST", "/v1/responses", "HTTP/1.1"}, headers, stream,
