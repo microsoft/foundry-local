@@ -234,14 +234,26 @@ void ModelLoadManager::RunWithUnloadedModelsInDirectory(std::string_view directo
   std::lock_guard<std::mutex> lock(mutex_);
   const auto target = std::filesystem::path(directory);
   for (const auto& [key, runtime] : loaded_runtimes_) {
-    if (IsPathWithinDirectory(runtime->ModelPath(), target)) {
+    const auto contained = TryIsPathWithinDirectory(runtime->ModelPath(), target);
+    if (!contained) {
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
+               "cannot verify whether a loaded model is in the cache: " + std::string(runtime->ModelId()));
+    }
+
+    if (*contained) {
       FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
                "cannot remove a loaded model from cache; unload it first: " +
                    std::string(runtime->ModelId()));
     }
   }
   for (const auto& [key, loading] : loading_runtimes_) {
-    if (IsPathWithinDirectory(loading.model_path, target)) {
+    const auto contained = TryIsPathWithinDirectory(loading.model_path, target);
+    if (!contained) {
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
+               "cannot verify whether a loading model is in the cache: " + loading.model_id);
+    }
+
+    if (*contained) {
       FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
                "cannot remove a loading model from cache: " +
                    loading.model_id);
@@ -249,7 +261,7 @@ void ModelLoadManager::RunWithUnloadedModelsInDirectory(std::string_view directo
   }
   for (auto it = non_generative_packages_.begin();
        it != non_generative_packages_.end();) {
-    if (IsPathWithinDirectory(it->first.second, target))
+    if (TryIsPathWithinDirectory(it->first.second, target).value_or(true))
       it = non_generative_packages_.erase(it);
     else
       ++it;
