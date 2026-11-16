@@ -127,11 +127,44 @@ check_cxx_source_compiles(
      }"
     FOUNDRY_LOCAL_HAS_REQUIRED_NON_GENERATIVE_ORT_GENAI
 )
+
+if(DEFINED CMAKE_TRY_COMPILE_TARGET_TYPE)
+    set(_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+    set(_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE_DEFINED ON)
+else()
+    set(_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE_DEFINED OFF)
+endif()
+set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
+unset(FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN CACHE)
+check_cxx_source_compiles(
+    "#include <ort_genai_c.h>
+     int main() {
+       OgaEngineEvent* event = nullptr;
+       int32_t terminal_token_id = 0;
+       return OgaEngineEventGetTerminalTokenId(event, &terminal_token_id) != nullptr;
+     }"
+    FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN
+)
+if(_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE_DEFINED)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE}")
+else()
+    unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
+endif()
+unset(_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE)
+unset(_FOUNDRY_LOCAL_TRY_COMPILE_TARGET_TYPE_DEFINED)
+
 unset(CMAKE_REQUIRED_INCLUDES)
 unset(CMAKE_REQUIRED_LIBRARIES)
 if(NOT FOUNDRY_LOCAL_HAS_REQUIRED_NON_GENERATIVE_ORT_GENAI)
     message(FATAL_ERROR
         "The configured ONNX Runtime GenAI headers/library do not provide the required NonGenerativeSession ABI")
+endif()
+if(FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN)
+    set(FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN_VALUE 1)
+    message(STATUS "GenAI terminal-token API: available")
+else()
+    set(FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN_VALUE 0)
+    message(STATUS "GenAI terminal-token API: unavailable; native Harmony model loading is disabled")
 endif()
 
 # WinML EP Catalog — Windows-only, for hardware EP discovery and download. The
@@ -516,6 +549,9 @@ foundry_local_configure_target(foundry_local_objects PUBLIC)
 # points compile without __declspec(dllimport/dllexport). The DLL gets its
 # exports from the .def file instead.
 target_compile_definitions(foundry_local_objects PRIVATE FL_STATIC_LIBRARY=1)
+target_compile_definitions(foundry_local_objects PRIVATE
+    FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN=${FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN_VALUE}
+)
 
 # --------------------------------------------------------------------------
 # Shared library — for releases and public API consumers.

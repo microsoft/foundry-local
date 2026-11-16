@@ -233,6 +233,7 @@ target_sources(foundry_local_tests PRIVATE
 
 target_compile_options(foundry_local_tests PRIVATE ${FOUNDRY_LOCAL_COMPILE_OPTIONS})
 target_compile_definitions(foundry_local_tests PRIVATE
+    FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN=${FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN_VALUE}
     FOUNDRY_LOCAL_TEST_SCRATCH_DIR="${PROJECT_SOURCE_DIR}/build/TestResults"
 )
 if(MSVC)
