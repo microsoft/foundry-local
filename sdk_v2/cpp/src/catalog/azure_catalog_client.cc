@@ -181,7 +181,12 @@ std::vector<std::vector<CatalogFilter>> BuildSearchFilters(const IEpDetector& ep
                                                            bool uses_legacy_foundry_local_filter,
                                                            bool latest_only = true) {
   std::vector<std::vector<CatalogFilter>> filter_sets;
-  for (const auto& [device, eps] : ep_detector.GetAvailableDevicesToEPs()) {
+  auto devices = ep_detector.GetAvailableDevicesToEPs();
+  if (devices.empty()) {
+    devices.emplace("", std::vector<std::string>{});
+  }
+
+  for (const auto& [device, eps] : devices) {
     std::vector<CatalogFilter> filters{
         MakeFilter("type", {"models"}),
         MakeFilter("kind", {"Versioned"}),
@@ -196,8 +201,11 @@ std::vector<std::vector<CatalogFilter>> BuildSearchFilters(const IEpDetector& ep
     if (latest_only) {
       filters.push_back(MakeFilter("labels", {"latest"}));
     }
-    filters.push_back(MakeFilter("properties/variantInfo/variantMetadata/device", {ToLower(device)}));
-    filters.push_back(MakeFilter("properties/variantInfo/variantMetadata/executionProvider", eps));
+    if (!device.empty()) {
+      filters.push_back(MakeFilter("properties/variantInfo/variantMetadata/device", {ToLower(device)}));
+      filters.push_back(MakeFilter("properties/variantInfo/variantMetadata/executionProvider", eps));
+    }
+
     filter_sets.push_back(std::move(filters));
   }
   return filter_sets;
@@ -376,14 +384,22 @@ std::vector<ModelInfo> AzureCatalogClient::FetchAllVersionsByAlias(
   std::map<std::string, std::vector<ModelInfo>> versions_by_name;
   std::unordered_set<std::string> seen_model_ids;
 
-  for (const auto& [device, eps] : ep_detector_.GetAvailableDevicesToEPs()) {
+  auto devices = ep_detector_.GetAvailableDevicesToEPs();
+  if (devices.empty()) {
+    devices.emplace("", std::vector<std::string>{});
+  }
+
+  for (const auto& [device, eps] : devices) {
     std::vector<CatalogFilter> filters{
         MakeFilter("type", {"models"}),
         MakeFilter("kind", {"Versioned"}),
         MakeFilter("annotations/tags/alias", {model_alias}),
-        MakeFilter("properties/variantInfo/variantMetadata/device", {ToLower(device)}),
-        MakeFilter("properties/variantInfo/variantMetadata/executionProvider", eps),
     };
+    if (!device.empty()) {
+      filters.push_back(MakeFilter("properties/variantInfo/variantMetadata/device", {ToLower(device)}));
+      filters.push_back(MakeFilter("properties/variantInfo/variantMetadata/executionProvider", eps));
+    }
+
     if (!model_name.empty()) {
       filters.push_back(MakeFilter("name", {model_name}));
     }

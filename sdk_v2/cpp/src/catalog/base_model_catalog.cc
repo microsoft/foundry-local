@@ -15,14 +15,36 @@
 
 namespace fl {
 
+// Retained alias handles share predicates whose lazy config caches may be mutated during concurrent selection.
+struct BaseModelCatalog::VariantEligibilitySnapshot {
+  explicit VariantEligibilitySnapshot(VariantEligibility predicate) : predicate(std::move(predicate)) {}
+
+  bool IsEligible(const Model& variant) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return !predicate || predicate(variant);
+  }
+
+  VariantEligibility predicate;
+  mutable std::mutex mutex;
+};
+
+BaseModelCatalog::VariantPolicy::VariantPolicy(VariantEligibility eligibility, VariantEligibility visibility,
+                                             VariantEligibility admission)
+    : eligibility([snapshot = std::make_shared<const VariantEligibilitySnapshot>(std::move(eligibility))](
+                      const Model& variant) { return snapshot->IsEligible(variant); }),
+      visibility(std::move(visibility)), admission(std::move(admission)) {}
+
 BaseModelCatalog::BaseModelCatalog(std::string name, ILogger& logger)
     : BaseModelCatalog(std::move(name), CatalogType::kPublic, logger) {}
 BaseModelCatalog::BaseModelCatalog(std::string name, CatalogType type, ILogger& logger)
     : name_(std::move(name)), type_(type), logger_(logger) {}
 BaseModelCatalog::~BaseModelCatalog() = default;
 
-void BaseModelCatalog::SelectDefaultVariant(Model& model, const VariantEligibility& is_eligible,
-                                            bool preserve_explicit_selection) const {
+void BaseModelCatalog::SelectDefaultVariant(Model& model,
+                                          const VariantEligibility& is_eligible,
+                                          const VariantEligibility& is_visible,
+                                          bool preserve_explicit_selection) const {
+  model.UpdateVariantVisibility(is_visible);
   if (type_ != CatalogType::kLocal) {
     model.SetDefaultVariantRefresh([this] { EnsurePopulated(); });
   }
@@ -35,7 +57,7 @@ void BaseModelCatalog::SelectDefaultVariant(Model& model, const VariantEligibili
 
         logger_.Log(LogLevel::Information,
                     fmt::format("Catalog '{}': skipping variant '{}' for default selection because "
-                                "execution provider '{}' is unavailable.",
+                                "execution provider '{}' is unavailable or device capacity is incompatible.",
                                 name_, variant.Id(), variant.Info().execution_provider));
         return false;
       },
@@ -57,8 +79,9 @@ void BaseModelCatalog::SelectDefaultVariant(Model& model, const VariantEligibili
   }
 }
 
-void BaseModelCatalog::PopulateModels(std::vector<Model> variants) const {
-  const auto is_eligible = MakeVariantEligibility();
+void BaseModelCatalog::PopulateModels(std::vector<Model> variants, const VariantPolicy& policy) const {
+  const auto& is_eligible = policy.eligibility;
+  const auto& is_visible = policy.visibility;
 
   // Group variants by alias into Model containers.
   // Matches C# Catalog.UpdateModels() pattern:
@@ -122,15 +145,16 @@ void BaseModelCatalog::PopulateModels(std::vector<Model> variants) const {
         }
 
         std::unordered_map<std::string, Model*> existing_variants;
-        for (auto* variant : existing->second->Variants()) {
+        for (auto* variant : existing->second->Variants(/*include_hidden=*/true)) {
           existing_variants.emplace(variant->Id(), variant);
         }
 
-        for (auto* variant : incoming.Variants()) {
+        for (auto* variant : incoming.Variants(/*include_hidden=*/true)) {
           const auto known = existing_variants.find(variant->Id());
           if (known == existing_variants.end()) {
             existing->second->AddVariant(std::move(*variant));
           } else {
+            known->second->UpdateCapacityRequirement(variant->CapacityInfoSnapshot());
             known->second->UpdateCachedState(variant->LocalPathSnapshot());
             existing_variants.erase(known);
           }
@@ -143,7 +167,7 @@ void BaseModelCatalog::PopulateModels(std::vector<Model> variants) const {
 
       for (const auto& [alias, existing] : existing_aliases) {
         if (!alias_to_model.contains(alias)) {
-          for (auto* variant : existing->Variants()) {
+          for (auto* variant : existing->Variants(/*include_hidden=*/true)) {
             RefreshRetainedVariantCache(*variant);
           }
         }
@@ -152,14 +176,14 @@ void BaseModelCatalog::PopulateModels(std::vector<Model> variants) const {
 
     for (auto& stored : models_) {
       if (stored.active) {
-        SelectDefaultVariant(*stored.model, is_eligible, /*preserve_explicit_selection=*/true);
+        SelectDefaultVariant(*stored.model, is_eligible, is_visible, /*preserve_explicit_selection=*/true);
       }
     }
 
     size_t new_count = 0;
     for (auto& [alias, model] : alias_to_model) {
       if (!existing_aliases.contains(alias)) {
-        SelectDefaultVariant(model, is_eligible);
+        SelectDefaultVariant(model, is_eligible, is_visible);
         models_.push_back({std::make_unique<Model>(std::move(model)), true});
         ++new_count;
       }
@@ -178,7 +202,7 @@ void BaseModelCatalog::PopulateModels(std::vector<Model> variants) const {
     // Initial population: move all models into stable storage.
     models_.reserve(alias_to_model.size());
     for (auto& [alias, model] : alias_to_model) {
-      SelectDefaultVariant(model, is_eligible);
+      SelectDefaultVariant(model, is_eligible, is_visible);
       models_.push_back({std::make_unique<Model>(std::move(model)), true});
     }
 
@@ -190,14 +214,16 @@ void BaseModelCatalog::PopulateModels(std::vector<Model> variants) const {
   populated_ = true;
 }
 
-void BaseModelCatalog::IntegrateVariants(std::vector<Model> variants) const {
+void BaseModelCatalog::IntegrateVariants(std::vector<Model> variants, VariantPolicy policy) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
   if (variants.empty()) {
     return;
   }
 
-  const auto is_eligible = MakeVariantEligibility();
+  RefreshVariantPolicyLocked(policy);
+  const auto& is_eligible = policy.eligibility;
+  const auto& is_visible = policy.visibility;
 
   // Build a lookup of existing aliases -> containers so we can merge new
   // variants in O(1) per incoming variant.
@@ -215,7 +241,7 @@ void BaseModelCatalog::IntegrateVariants(std::vector<Model> variants) const {
     if (!stored.active) {
       continue;
     }
-    for (auto* v : stored.model->Variants()) {
+    for (auto* v : stored.model->Variants(/*include_hidden=*/true)) {
       existing_ids.insert(v->Info().model_id);
     }
   }
@@ -251,7 +277,7 @@ void BaseModelCatalog::IntegrateVariants(std::vector<Model> variants) const {
         ++added_variants;
       }
 
-      SelectDefaultVariant(*it->second, is_eligible, /*preserve_explicit_selection=*/true);
+      SelectDefaultVariant(*it->second, is_eligible, is_visible, /*preserve_explicit_selection=*/true);
     } else {
       // New alias: build a container and choose default after all variants are added.
       auto first = std::move(alias_variants.front());
@@ -260,7 +286,7 @@ void BaseModelCatalog::IntegrateVariants(std::vector<Model> variants) const {
         container.AddVariant(std::move(alias_variants[i]));
       }
 
-      SelectDefaultVariant(container, is_eligible);
+      SelectDefaultVariant(container, is_eligible, is_visible);
 
       models_.push_back({std::make_unique<Model>(std::move(container)), true});
       ++added_aliases;
@@ -274,6 +300,8 @@ void BaseModelCatalog::IntegrateVariants(std::vector<Model> variants) const {
                             "{} total alias container(s).",
                             name_, added_variants, added_aliases, models_.size()));
     RebuildIndex();
+    policy.generation = ++policy_generation_;
+    published_policy_ = std::move(policy);
   }
 }
 
@@ -288,7 +316,7 @@ void BaseModelCatalog::RebuildIndex() const {
     auto& m = stored.model;
     new_index->alias_index[m->Alias()] = m.get();
 
-    for (auto* variant : m->Variants()) {
+    for (auto* variant : m->Variants(/*include_hidden=*/true)) {
       const auto& info = variant->Info();
 
       if (!new_index->id_index.contains(info.model_id)) {
@@ -341,20 +369,50 @@ void BaseModelCatalog::InvalidateCache() {
   // re-query with updated device/EP filters.
   std::lock_guard<std::mutex> lock(mutex_);
   next_refresh_at_ = std::chrono::steady_clock::time_point{};
+  ++policy_generation_;
+  published_policy_.reset();
 }
 
-void BaseModelCatalog::EnsurePopulated(bool allow_refresh) const {
+std::optional<BaseModelCatalog::VariantPolicy> BaseModelCatalog::EnsurePopulated(bool allow_refresh) const {
   // Catalog access is never performance-critical: always take the lock so the
   // populated_/next_refresh_at_ check and the populate/refresh below are a single
   // critical section. (No fast path — races on next_refresh_at_ and populated_ are
   // not worth the complexity to optimise.)
   std::lock_guard<std::mutex> lock(mutex_);
+  return EnsurePopulatedLocked(allow_refresh);
+}
 
+BaseModelCatalog::VariantPolicy BaseModelCatalog::CaptureVariantPolicy(bool allow_refresh) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto refreshed = EnsurePopulatedLocked(allow_refresh);
+  auto policy = refreshed ? std::move(*refreshed) : MakeVariantPolicy();
+  policy.generation = policy_generation_;
+  return policy;
+}
+
+void BaseModelCatalog::RefreshVariantPolicyLocked(VariantPolicy& policy) const {
+  if (policy.generation != policy_generation_) {
+    policy = published_policy_ ? *published_policy_ : MakeVariantPolicy();
+    policy.generation = policy_generation_;
+  }
+}
+
+void BaseModelCatalog::PublishVariantPolicy(
+    VariantPolicy& policy, const std::function<void(const VariantPolicy&)>& publish) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  RefreshVariantPolicyLocked(policy);
+  publish(policy);
+  policy.generation = ++policy_generation_;
+  published_policy_ = policy;
+}
+
+std::optional<BaseModelCatalog::VariantPolicy> BaseModelCatalog::EnsurePopulatedLocked(
+    bool allow_refresh, const VariantPolicy* operation_policy) const {
   const bool needs_refresh = RefreshOnEveryAccess() || next_refresh_at_ == std::chrono::steady_clock::time_point{} ||
                              (allow_refresh && (lookup_only_ || std::chrono::steady_clock::now() >= next_refresh_at_));
 
   if (populated_ && !needs_refresh) {
-    return;
+    return std::nullopt;
   }
 
   if (populated_) {
@@ -362,27 +420,56 @@ void BaseModelCatalog::EnsurePopulated(bool allow_refresh) const {
                 fmt::format("Catalog '{}' refreshing (cache expired).", name_));
   }
 
-  auto cached = !allow_refresh ? FetchLookupModels() : std::nullopt;
+  auto policy = operation_policy ? *operation_policy : MakeVariantPolicy();
+  auto cached = !allow_refresh ? FetchLookupModels(policy) : std::nullopt;
   const bool lookup_only = cached.has_value();
-  PopulateModels(cached ? std::move(*cached) : FetchModels());
+  auto variants = cached ? std::move(*cached) : FetchModels(policy);
+  PopulateModels(std::move(variants), policy);
+  policy.generation = ++policy_generation_;
+  published_policy_ = policy;
   lookup_only_ = lookup_only;
   next_refresh_at_ = std::chrono::steady_clock::now() + kCacheDuration;
+  return policy;
 }
 
 std::vector<Model*> BaseModelCatalog::ListModels() const {
-  EnsurePopulated(/*allow_refresh=*/true);
-
-  // PopulateModels appends to models_ under mutex_; iterate under the same lock so a
-  // concurrent EnsurePopulated cannot reallocate the vector mid-iteration.
   std::lock_guard<std::mutex> lock(mutex_);
+  auto refreshed = EnsurePopulatedLocked(/*allow_refresh=*/true);
+  auto policy = refreshed ? std::move(*refreshed) : MakeVariantPolicy();
+  return ListModelsLocked(policy, refreshed.has_value());
+}
+
+std::vector<Model*> BaseModelCatalog::ListModels(VariantPolicy& policy) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  RefreshVariantPolicyLocked(policy);
+  auto refreshed = EnsurePopulatedLocked(/*allow_refresh=*/true, &policy);
+  if (refreshed) {
+    policy = std::move(*refreshed);
+  }
+
+  return ListModelsLocked(policy, refreshed.has_value());
+}
+
+std::vector<Model*> BaseModelCatalog::ListModelsLocked(VariantPolicy& policy, bool refreshed) const {
   std::vector<Model*> result;
   result.reserve(models_.size());
   for (auto& stored : models_) {
     if (stored.active) {
+      if (!refreshed) {
+        SelectDefaultVariant(*stored.model, policy.eligibility, policy.visibility, /*preserve_explicit_selection=*/true);
+      }
+
+      const auto variants = stored.model->Variants();
+      if (variants.empty()) {
+        continue;
+      }
+
       result.push_back(stored.model.get());
     }
   }
 
+  policy.generation = ++policy_generation_;
+  published_policy_ = policy;
   return result;
 }
 
@@ -390,7 +477,8 @@ std::optional<ModelInfo> BaseModelCatalog::FindIndexedModelInfo(const std::strin
   const auto index = GetIndex();
   if (!index) return std::nullopt;
   const auto found = index->id_index.find(model_id);
-  return found == index->id_index.end() ? std::nullopt : std::optional<ModelInfo>(found->second->Info());
+  return found == index->id_index.end() ? std::nullopt
+                                      : std::optional<ModelInfo>(found->second->CapacityInfoSnapshot());
 }
 
 Model* BaseModelCatalog::GetModel(const std::string& alias) const {
@@ -415,7 +503,7 @@ Model* BaseModelCatalog::GetModel(const std::string& alias) const {
 }
 
 Model* BaseModelCatalog::GetModelVariant(const std::string& model_id) const {
-  EnsurePopulated();
+  auto refreshed = EnsurePopulated();
 
   auto idx = GetIndex();
   auto id_it = idx->id_index.find(model_id);
@@ -432,9 +520,10 @@ Model* BaseModelCatalog::GetModelVariant(const std::string& model_id) const {
                 fmt::format("GetModelVariant: '{}' not in cache, fetching from catalog source.",
                             model_id));
 
+    auto policy = refreshed ? std::move(*refreshed) : CaptureVariantPolicy();
     std::vector<Model> fetched;
     try {
-      fetched = FetchModelsByIds({model_id});
+      fetched = FetchModelsByIds({model_id}, policy);
     } catch (const std::exception& ex) {
       if (ShouldRethrowFetchErrors()) throw;
       logger_.Log(LogLevel::Warning,
@@ -450,7 +539,7 @@ Model* BaseModelCatalog::GetModelVariant(const std::string& model_id) const {
     }
 
     if (!fetched.empty()) {
-      IntegrateVariants(std::move(fetched));
+      IntegrateVariants(std::move(fetched), std::move(policy));
 
       // Look up again from the refreshed index.
       idx = GetIndex();
@@ -500,7 +589,7 @@ std::vector<Model*> BaseModelCatalog::GetCachedModels() const {
       continue;
     }
 
-    for (auto* variant : stored.model->Variants()) {
+    for (auto* variant : stored.model->Variants(/*include_hidden=*/true)) {
       if (variant->IsCached() && seen_ids.insert(variant->Id()).second) {
         result.push_back(variant);
       }
@@ -508,7 +597,7 @@ std::vector<Model*> BaseModelCatalog::GetCachedModels() const {
   }
 
   for (auto& container : version_query_models_) {
-    for (auto* variant : container->Variants()) {
+    for (auto* variant : container->Variants(/*include_hidden=*/true)) {
       if (variant->IsCached() && seen_ids.insert(variant->Id()).second) {
         result.push_back(variant);
       }
@@ -529,7 +618,7 @@ std::vector<Model*> BaseModelCatalog::GetLoadedModels() const {
       continue;
     }
 
-    for (auto* variant : stored.model->Variants()) {
+    for (auto* variant : stored.model->Variants(/*include_hidden=*/true)) {
       if (variant->IsLoaded() && seen_ids.insert(variant->Id()).second) {
         result.push_back(variant);
       }
@@ -537,7 +626,7 @@ std::vector<Model*> BaseModelCatalog::GetLoadedModels() const {
   }
 
   for (auto& container : version_query_models_) {
-    for (auto* variant : container->Variants()) {
+    for (auto* variant : container->Variants(/*include_hidden=*/true)) {
       if (variant->IsLoaded() && seen_ids.insert(variant->Id()).second) {
         result.push_back(variant);
       }
@@ -551,7 +640,8 @@ Model* BaseModelCatalog::AppendActiveModel(Model model) {
   EnsurePopulated();
   std::lock_guard<std::mutex> lock(mutex_);
   auto container = std::make_unique<Model>(Model::MakeContainer(std::move(model)));
-  SelectDefaultVariant(*container, MakeVariantEligibility());
+  auto policy = MakeVariantPolicy();
+  SelectDefaultVariant(*container, policy.eligibility, policy.visibility);
   auto* result = container.get();
   models_.push_back({std::move(container), true});
   RebuildIndex();
@@ -567,7 +657,7 @@ bool BaseModelCatalog::RetireModel(const std::string& alias_or_model_id) {
     }
 
     bool matches = stored.model->Alias() == alias_or_model_id;
-    for (auto* variant : stored.model->Variants()) {
+    for (auto* variant : stored.model->Variants(/*include_hidden=*/true)) {
       matches = matches || variant->Id() == alias_or_model_id;
     }
 
@@ -612,11 +702,12 @@ std::vector<Model*> BaseModelCatalog::GetModelVersions(const std::string& model_
 
   // Make sure the regular "latest only" catalog is populated first so the
   // existing alias set is available for logging/validation.
-  EnsurePopulated();
+  auto refreshed = EnsurePopulated();
 
+  const auto policy = refreshed ? std::move(*refreshed) : MakeVariantPolicy();
   std::vector<Model> fetched;
   try {
-    fetched = FetchModelVersions(model_alias, variant_name, max_versions);
+    fetched = FetchModelVersions(model_alias, variant_name, max_versions, policy);
   } catch (const std::exception& ex) {
     if (ShouldRethrowFetchErrors()) throw;
     logger_.Log(LogLevel::Warning,
@@ -648,7 +739,7 @@ std::vector<Model*> BaseModelCatalog::GetModelVersions(const std::string& model_
       container.AddVariant(std::move(fetched[i]));
     }
 
-    SelectDefaultVariant(container, MakeVariantEligibility());
+    SelectDefaultVariant(container, policy.eligibility, policy.visibility);
     version_query_models_.push_back(std::make_unique<Model>(std::move(container)));
 
     // Return variant pointers from the container (like Model_GetVariantsImpl).

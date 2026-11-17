@@ -259,6 +259,12 @@ class AllDevicesEpDetector : public IEpDetector {
         {"NPU", {"QNNExecutionProvider"}},
     };
   }
+
+  std::vector<ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}},
+            {"CUDAExecutionProvider", 0, "GPU", {}},
+            {"QNNExecutionProvider", 0, "NPU", {}}};
+  }
 };
 
 }  // anonymous namespace

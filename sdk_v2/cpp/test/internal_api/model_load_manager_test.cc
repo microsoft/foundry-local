@@ -36,10 +36,11 @@ namespace {
 class GpuEpDetector : public fl::IEpDetector {
  public:
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-    return {
-        {"CPU", {"CPUExecutionProvider"}},
-        {"GPU", {"CUDAExecutionProvider"}},
-    };
+    return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"CUDAExecutionProvider"}}};
+  }
+
+  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}, {"CUDAExecutionProvider", 0, "GPU", {}}};
   }
 
   bool PrepareForModelLoad(std::string_view ep_name) override {
@@ -53,10 +54,11 @@ class GpuEpDetector : public fl::IEpDetector {
 class WebGpuEpDetector : public fl::IEpDetector {
  public:
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-    return {
-        {"CPU", {"CPUExecutionProvider"}},
-        {"GPU", {"WebGpuExecutionProvider"}},
-    };
+    return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"WebGpuExecutionProvider"}}};
+  }
+
+  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}, {"WebGpuExecutionProvider", 0, "GPU", {}}};
   }
 
   bool PrepareForModelLoad(std::string_view ep_name) override {
@@ -74,6 +76,10 @@ class CpuOnlyDetector : public fl::IEpDetector {
     return {{"CPU", {"CPUExecutionProvider"}}};
   }
 
+  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}};
+  }
+
   bool PrepareForModelLoad(std::string_view ep_name) override {
     prepared_ep = ep_name;
     return true;
@@ -86,7 +92,16 @@ class CpuOnlyDetector : public fl::IEpDetector {
 class AmdGpuEpDetector : public fl::IEpDetector {
  public:
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-    return {{"GPU", providers}};
+    return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", providers}};
+  }
+
+  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
+    std::vector<fl::ExecutionTarget> targets;
+    for (const auto& provider : providers) {
+      targets.push_back({provider, 0, "GPU", {}});
+    }
+
+    return targets;
   }
 
   bool PrepareForModelLoad(std::string_view ep_name) override {

@@ -2,7 +2,9 @@
 // Licensed under the MIT License.
 #include "inferencing/generative/genai_config.h"
 #include "exception.h"
+#include "inferencing/execution_provider.h"
 #include "util/utf8_path.h"
+#include "utils.h"
 
 #include <fstream>
 #include <limits>
@@ -79,6 +81,51 @@ std::string_view GenAIConfig::DefaultProviderView() const {
   }
 
   return first.begin()->first;
+}
+
+void from_json(const nlohmann::json& json, GenAIConfig::DeviceSelection& selection) {
+  if (!json.is_object()) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "configured provider options must be an object");
+  }
+
+  selection = {};
+  selection.has_hardware_filter = json.contains("device_filtering_options");
+  if (const auto device = json.find("device_id"); device != json.end()) {
+    if (device->is_string()) {
+      selection.device_id = device->get<std::string>();
+    } else {
+      selection.has_hardware_filter = true;
+    }
+  }
+}
+
+GenAIConfig::DeviceSelection GenAIConfig::ProviderDeviceSelection(std::string_view provider) const {
+  DeviceSelection selection;
+  if (!model || !model->decoder || !model->decoder->session_options) {
+    return selection;
+  }
+
+  const auto normalized = ToLower(EPUtils::NormalizeRegistrationName(std::string(provider)));
+  for (const auto& entry : model->decoder->session_options->provider_options) {
+    for (const auto& [name, value] : entry) {
+      if (ToLower(EPUtils::NormalizeRegistrationName(name)) != normalized) {
+        continue;
+      }
+
+      const auto json = nlohmann::json::parse(value, nullptr, false);
+      if (!json.is_object()) {
+        continue;
+      }
+
+      const auto options = json.get<DeviceSelection>();
+      selection.has_hardware_filter |= options.has_hardware_filter;
+      if (options.device_id) {
+        selection.device_id = options.device_id;
+      }
+    }
+  }
+
+  return selection;
 }
 
 ChatBackendKind GenAIConfig::GetChatBackendKind() const {

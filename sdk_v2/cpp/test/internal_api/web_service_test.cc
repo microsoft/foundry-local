@@ -78,6 +78,10 @@ class CpuCudaEpDetector : public IEpDetector {
             {"GPU", {"CUDAExecutionProvider"}}};
   }
 
+  std::vector<ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}, {"CUDAExecutionProvider", 0, "GPU", {}}};
+  }
+
   bool PrepareForModelLoad(std::string_view ep_name) override {
     prepared = std::string(ep_name);
     return true;

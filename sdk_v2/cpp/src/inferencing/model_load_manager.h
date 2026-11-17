@@ -27,6 +27,7 @@
 namespace fl {
 
 class Model;
+struct ModelInfo;
 class ModelLoadManager;
 class ManagedModelRuntime;
 class ModelLoadManagerTestAccess;

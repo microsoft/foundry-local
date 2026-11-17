@@ -248,77 +248,135 @@ std::optional<ModelInfo> AzureRegistryCatalog::Adapt(const nlohmann::json& model
 }
 
 std::vector<Model*> AzureRegistryCatalog::ListModels() const {
-  auto models = RemoteModelCatalog::ListModels();
+  auto policy = CaptureVariantPolicy(/*allow_refresh=*/true);
+  auto models = RemoteModelCatalog::ListModels(policy);
   for (auto* model : models) {
-    for (auto* variant : model->Variants()) RefreshRetainedVariantCache(*variant);
+    for (auto* variant : model->Variants(/*include_hidden=*/true)) {
+      RefreshRetainedVariantCache(*variant);
+    }
   }
+
+  {
+    std::lock_guard lock(exact_models_mutex_);
+    for (const auto& [id, model] : exact_models_) {
+      RefreshRetainedVariantCache(*model);
+    }
+  }
+
+  PublishAliasPolicy(policy, [&](const VariantPolicy& current) {
+    for (const auto& [alias, model] : alias_models_) {
+      ReconcileCachedAlias(*model, current);
+    }
+  });
+
   return models;
 }
 
-std::vector<Model> AzureRegistryCatalog::CachedVariants(const std::string& alias) const {
+std::vector<Model> AzureRegistryCatalog::CachedVariants(const std::string& alias, const VariantPolicy& policy) const {
   std::lock_guard snapshot_lock(snapshot_mutex_);
   CatalogCache cache(cache_dir_, logger_);
   cache.Load();
   auto infos = cache.GetCachedModels().value_or(std::vector<ModelInfo>{});
+  for (auto& info : infos) {
+    ApplyLiveCapacityRequirement(info);
+  }
+
   std::erase_if(infos, [&](const ModelInfo& info) {
     return info.alias != alias || GetModelPath(info, Query::Lookup).empty();
   });
-  return CreateModels(infos, Query::Lookup);
+  return CreateModels(infos, Query::Lookup, policy);
 }
 
-void AzureRegistryCatalog::ReconcileCachedAlias(Model& model) const {
-  std::unordered_set<std::string> known_ids;
-  for (auto* variant : model.Variants()) {
-    known_ids.insert(variant->Id());
+void AzureRegistryCatalog::ReconcileCachedAlias(Model& model, const VariantPolicy& policy) const {
+  std::unordered_map<std::string, Model*> known_variants;
+  for (auto* variant : model.Variants(/*include_hidden=*/true)) {
+    known_variants.emplace(variant->Id(), variant);
     RefreshRetainedVariantCache(*variant);
   }
-  for (auto& variant : CachedVariants(model.Alias())) {
-    if (!known_ids.contains(variant.Id())) model.AddVariant(std::move(variant));
+
+  for (auto& variant : CachedVariants(model.Alias(), policy)) {
+    if (const auto found = known_variants.find(variant.Id()); found != known_variants.end()) {
+      found->second->UpdateCapacityRequirement(variant.Info());
+    } else {
+      model.AddVariant(std::move(variant));
+    }
   }
-  model.SelectDefaultVariant(MakeVariantEligibility(), /*preserve_explicit_selection=*/true);
+
+  model.UpdateVariantVisibility(policy.visibility);
+  model.SelectDefaultVariant(policy.eligibility, /*preserve_explicit_selection=*/true);
+}
+
+void AzureRegistryCatalog::PublishAliasPolicy(
+    VariantPolicy& policy, const std::function<void(const VariantPolicy&)>& publish) const {
+  PublishVariantPolicy(policy, [&](const VariantPolicy& current) {
+    std::lock_guard lock(alias_models_mutex_);
+    publish(current);
+  });
+}
+
+void AzureRegistryCatalog::RefreshCachedAlias(Model& model, VariantPolicy policy) const {
+  PublishAliasPolicy(policy, [&](const VariantPolicy& current) { ReconcileCachedAlias(model, current); });
 }
 
 Model* AzureRegistryCatalog::GetModel(const std::string& alias) const {
-  std::lock_guard lock(alias_models_mutex_);
-  auto it = alias_models_.find(alias);
-  if (it != alias_models_.end()) {
-    ReconcileCachedAlias(*it->second);
-    if (it->second->HasEligibleDefaultVariant()) {
-      return it->second.get();
-    }
-    return nullptr;
-  }
+  return GetModel(alias, CaptureVariantPolicy());
+}
 
-  const auto make_alias = [&](std::vector<Model> variants) -> Model* {
-    if (variants.empty()) return nullptr;
-    std::sort(variants.begin(), variants.end(), Model::CompareBestFirst);
-    auto container = std::make_unique<Model>(Model::MakeContainer(std::move(variants.front())));
-    for (size_t i = 1; i < variants.size(); ++i) container->AddVariant(std::move(variants[i]));
-    container->SetDefaultVariantRefresh([this, c = container.get()] {
-      EnsurePopulated();
-      std::lock_guard lock(alias_models_mutex_);
-      ReconcileCachedAlias(*c);
-    });
-    container->SelectDefaultVariant(MakeVariantEligibility());
-    if (container->HasEligibleDefaultVariant()) {
-      return alias_models_.emplace(alias, std::move(container)).first->second.get();
+Model* AzureRegistryCatalog::GetModel(const std::string& alias, VariantPolicy policy) const {
+  Model* result = nullptr;
+  bool found = false;
+  const auto find_alias = [&](const VariantPolicy& current) {
+    const auto existing = alias_models_.find(alias);
+    if (existing != alias_models_.end()) {
+      found = true;
+      ReconcileCachedAlias(*existing->second, current);
+      result = existing->second->HasEligibleDefaultVariant() ? existing->second.get() : nullptr;
     }
-    return nullptr;
   };
-  if (auto* cached = make_alias(CachedVariants(alias))) return cached;
-
-  if (cache_only_) {
-    return nullptr;
+  PublishAliasPolicy(policy, find_alias);
+  if (found) {
+    return result;
   }
 
-  // Use the shared listing refresh interval rather than enumerating the registry for every alias miss.
+  const auto make_alias = [&](std::vector<Model> variants) {
+    PublishAliasPolicy(policy, [&](const VariantPolicy& current) {
+      find_alias(current);
+      if (found || variants.empty()) {
+        return;
+      }
+
+      std::sort(variants.begin(), variants.end(), Model::CompareBestFirst);
+      auto container = std::make_unique<Model>(Model::MakeContainer(std::move(variants.front())));
+      for (size_t index = 1; index < variants.size(); ++index) {
+        container->AddVariant(std::move(variants[index]));
+      }
+
+      container->SetDefaultVariantRefresh([this, alias_model = container.get()] {
+        RefreshCachedAlias(*alias_model, CaptureVariantPolicy());
+      });
+      container->UpdateVariantVisibility(current.visibility);
+      container->SelectDefaultVariant(current.eligibility);
+      if (container->HasEligibleDefaultVariant()) {
+        result = alias_models_.emplace(alias, std::move(container)).first->second.get();
+      }
+    });
+    return result;
+  };
+  if (auto* cached = make_alias(CachedVariants(alias, policy)); cached || found || cache_only_) {
+    return cached;
+  }
+
+  // Listing takes the base catalog mutex, so it must run outside the alias publication lock.
   std::vector<ModelInfo> infos;
-  for (const auto* group : RemoteModelCatalog::ListModels()) {
+  for (const auto* group : RemoteModelCatalog::ListModels(policy)) {
     if (group->Alias() == alias) {
-      for (const auto* variant : group->Variants()) infos.push_back(variant->Info());
+      for (const auto* variant : group->Variants(/*include_hidden=*/true)) {
+        infos.push_back(variant->CapacityInfoSnapshot());
+      }
     }
   }
-  return make_alias(CreateModels(infos, Query::Listing));
+
+  return make_alias(CreateModels(infos, Query::Listing, policy));
 }
 
 Model* AzureRegistryCatalog::GetModelVariant(const std::string& model_id) const {
@@ -333,14 +391,17 @@ Model* AzureRegistryCatalog::GetModelVariant(const std::string& model_id) const 
   }
 
   const auto indexed = FindIndexedModelInfo(model_id);
-  auto models = indexed ? CreateModels({*indexed}) : FetchModelsByIds({model_id});
+  const auto policy = MakeVariantPolicy();
+  auto models = indexed ? CreateModels({*indexed}, Query::Exact, policy) : FetchModelsByIds({model_id}, policy);
   if (models.empty()) {
     logger_.Log(LogLevel::Information, "GetModelVariant: '" + model_id + "' not found in the Azure ML catalog.");
     return nullptr;
   }
   auto model = std::make_unique<Model>(std::move(models.front()));
   std::lock_guard lock(exact_models_mutex_);
-  return exact_models_.emplace(model_id, std::move(model)).first->second.get();
+  auto* retained = exact_models_.emplace(model_id, std::move(model)).first->second.get();
+  RefreshRetainedVariantCache(*retained);
+  return retained;
 }
 
 Model* AzureRegistryCatalog::GetLatestVersion(const Model* model) const {
@@ -412,7 +473,7 @@ std::vector<Model*> AzureRegistryCatalog::RetainedVariants() const {
   {
     std::lock_guard lock(alias_models_mutex_);
     for (const auto& [alias, container] : alias_models_) {
-      for (auto* variant : container->Variants()) {
+      for (auto* variant : container->Variants(/*include_hidden=*/true)) {
         models.push_back(variant);
       }
     }
@@ -428,7 +489,7 @@ std::string AzureRegistryCatalog::GetModelPath(const ModelInfo& info, Query) con
   return downloader_->GetCompletedModelCachePath(info);
 }
 
-std::vector<ModelInfo> AzureRegistryCatalog::FetchModelInfos() const {
+std::vector<ModelInfo> AzureRegistryCatalog::FetchModelInfos(const VariantPolicy&) const {
   std::lock_guard snapshot_lock(snapshot_mutex_);
   FileLock transaction(PathFromUtf8(cache_dir_) / "foundry.modelinfo.lock");
   CatalogCache cache(cache_dir_, logger_);
@@ -459,6 +520,7 @@ std::vector<ModelInfo> AzureRegistryCatalog::FetchModelInfos() const {
         }
       }
     }
+    RememberLiveCapacityRequirements(live_infos);
     cache.Save(snapshot_infos, true);
   }
   if (cache_only_) {
@@ -467,7 +529,7 @@ std::vector<ModelInfo> AzureRegistryCatalog::FetchModelInfos() const {
   return live_infos;
 }
 
-std::optional<std::vector<ModelInfo>> AzureRegistryCatalog::FetchLookupModelInfos() const {
+std::optional<std::vector<ModelInfo>> AzureRegistryCatalog::FetchLookupModelInfos(const VariantPolicy&) const {
   std::lock_guard snapshot_lock(snapshot_mutex_);
   CatalogCache cache(cache_dir_, logger_);
   cache.Load();
@@ -476,19 +538,25 @@ std::optional<std::vector<ModelInfo>> AzureRegistryCatalog::FetchLookupModelInfo
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "no Azure ML catalog snapshot; run online with this registry and cache first");
   }
   auto models = infos.value_or(std::vector<ModelInfo>{});
+  for (auto& model : models) {
+    ApplyLiveCapacityRequirement(model);
+  }
+
   std::erase_if(models, [&](const ModelInfo& info) { return GetModelPath(info, Query::Lookup).empty(); });
   return models;
 }
 
 std::vector<ModelInfo> AzureRegistryCatalog::FetchModelVersionInfos(const std::string& alias, const std::string& name,
-                                                                  int /*max_versions*/) const {
+                                                                  int /*max_versions*/,
+                                                                  const VariantPolicy& policy) const {
   std::vector<ModelInfo> models;
   if (name.empty() || cache_only_) {
-    models = FetchModelInfos();
+    models = FetchModelInfos(policy);
   } else {
     std::lock_guard snapshot_lock(snapshot_mutex_);
     FileLock transaction(PathFromUtf8(cache_dir_) / "foundry.modelinfo.lock");
     models = AdaptModels(Client().ListModelVersions(name));
+    RememberLiveCapacityRequirements(models);
     CatalogCache cache(cache_dir_, logger_);
     cache.Load();
     auto snapshot = cache.GetCachedModels().value_or(std::vector<ModelInfo>{});
@@ -504,7 +572,8 @@ std::vector<ModelInfo> AzureRegistryCatalog::FetchModelVersionInfos(const std::s
   return models;
 }
 
-std::vector<ModelInfo> AzureRegistryCatalog::FetchModelInfosByIds(const std::vector<std::string>& ids) const {
+std::vector<ModelInfo> AzureRegistryCatalog::FetchModelInfosByIds(const std::vector<std::string>& ids,
+                                                               const VariantPolicy&) const {
   std::lock_guard snapshot_lock(snapshot_mutex_);
   FileLock transaction(PathFromUtf8(cache_dir_) / "foundry.modelinfo.lock");
   CatalogCache cache(cache_dir_, logger_);
@@ -521,9 +590,13 @@ std::vector<ModelInfo> AzureRegistryCatalog::FetchModelInfosByIds(const std::vec
     });
     if (cached != snapshot.end()) {
       infos.push_back(*cached);
+      ApplyLiveCapacityRequirement(infos.back());
     } else if (!cache_only_) {
       if (const auto model = Client().GetModelVersion(name, std::to_string(version))) {
-        if (auto info = Adapt(*model)) infos.push_back(std::move(*info));
+        if (auto info = Adapt(*model)) {
+          infos.push_back(std::move(*info));
+          RememberLiveCapacityRequirements(std::span(infos).last(1));
+        }
       }
     }
   }
@@ -536,7 +609,47 @@ std::vector<ModelInfo> AzureRegistryCatalog::FetchModelInfosByIds(const std::vec
 }
 
 void AzureRegistryCatalog::RefreshRetainedVariantCache(Model& model) const {
+  {
+    std::lock_guard snapshot_lock(snapshot_mutex_);
+    if (live_capacity_requirements_.contains(model.Id())) {
+      auto info = model.CapacityInfoSnapshot();
+      ApplyLiveCapacityRequirement(info);
+      model.UpdateCapacityRequirement(info);
+    } else {
+      CatalogCache cache(cache_dir_, logger_);
+      cache.Load();
+      if (const auto infos = cache.GetCachedModels()) {
+        const auto found = std::find_if(infos->begin(), infos->end(), [&](const ModelInfo& info) {
+          return info.model_id == model.Id();
+        });
+        if (found != infos->end()) {
+          model.UpdateCapacityRequirement(*found);
+        }
+      }
+    }
+  }
+
   model.UpdateCachedState(downloader_->GetCompletedModelCachePath(model.Info()));
+}
+
+void AzureRegistryCatalog::RememberLiveCapacityRequirements(std::span<const ModelInfo> infos) const {
+  for (const auto& info : infos) {
+    const auto* bytes = info.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+    live_capacity_requirements_.insert_or_assign(
+        info.model_id, bytes && *bytes >= 0 ? std::optional<int64_t>(*bytes) : std::nullopt);
+  }
+}
+
+void AzureRegistryCatalog::ApplyLiveCapacityRequirement(ModelInfo& info) const {
+  const auto found = live_capacity_requirements_.find(info.model_id);
+  if (found == live_capacity_requirements_.end()) {
+    return;
+  }
+
+  info.int_properties.erase(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  if (found->second) {
+    info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = *found->second;
+  }
 }
 
 }  // namespace fl

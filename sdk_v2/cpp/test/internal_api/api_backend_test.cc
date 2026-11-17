@@ -123,7 +123,7 @@ class RecordingModel final : public fl::api::ModelBackend {
 
   void Unload() override { ++calls_.unloads; }
   void RemoveFromCache(std::optional<std::string_view> = std::nullopt) override {}
-  std::vector<fl::api::ModelBackend*> Variants() const override { return {const_cast<RecordingModel*>(this)}; }
+  std::vector<fl::api::ModelBackend*> Variants(bool) const override { return {const_cast<RecordingModel*>(this)}; }
 
   void SelectVariant(const ModelBackend&) override {}
   std::unique_ptr<fl::api::SessionBackend> CreateSession() const override {
@@ -159,7 +159,7 @@ class RecordingManager final : public fl::api::ManagerBackend {
   void StopWebService() override {}
   std::span<const flEpInfo> GetDiscoverableEps() const override { return {}; }
   fl::api::DeviceProviders GetRuntimeDevices() const override { return {}; }
-  void SetCatalogRuntimeDevices(fl::api::DeviceProviders) override {}
+  void SetCatalogRuntimeDevices(fl::api::DeviceProviders, std::vector<fl::ExecutionTarget>) override {}
   fl::EpDownloadResult DownloadAndRegisterEps(const std::vector<std::string>*,
                                               const fl::api::EpProgressCallback&) override {
     return {};

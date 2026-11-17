@@ -2,12 +2,14 @@
 // Licensed under the MIT License.
 #include "api/hosted_backend.h"
 #include "catalog.h"
+#include "catalog/catalog_cache.h"
 #include "configuration.h"
 #include "exception.h"
 #include "hosting/host_server.h"
 #include "hosting/sdk_values.h"
 #include "inferencing/session/request.h"
 #include "inferencing/session/response.h"
+#include "internal_api/test_helpers.h"
 #include "items/message_item.h"
 #include "model_info.h"
 #include "manager.h"
@@ -20,8 +22,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
@@ -34,6 +39,69 @@ namespace {
 using Json = nlohmann::json;
 using namespace std::chrono_literals;
 using State = HostLifetime::State;
+
+class CatalogSnapshotBackend final : public api::ManagerBackend {
+ public:
+  CatalogSnapshotBackend(std::shared_ptr<api::ManagerBackend> metadata, std::string gpu_provider,
+                         bool reject_capture = false)
+      : ManagerBackend(api::BackendKind::Embedded),
+        metadata_(std::move(metadata)),
+        gpu_provider_(std::move(gpu_provider)),
+        reject_capture_(reject_capture) {}
+
+  api::CatalogBackend& GetCatalog(CatalogType type) override { return metadata_->GetCatalog(type); }
+  std::unique_ptr<api::ModelBackend> CaptureModel(
+      const api::ModelBackend& model, std::unique_ptr<LoadedSelectionReservation>* reservation) override {
+    if (reject_capture_) {
+      captured_model_id = model.Info().model_id;
+      FL_THROW(FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED, "hosted catalog test stops before GPU inference");
+    }
+
+    return metadata_->CaptureModel(model, reservation);
+  }
+
+  bool IsModelArtifactLoaded(const std::string&, const std::string&) const override { return false; }
+  void ReconcileLoadedSelections(
+      const std::function<bool(const std::string&, const std::string&)>& is_loaded) override {
+    metadata_->ReconcileLoadedSelections(is_loaded);
+  }
+
+  void UnloadModelArtifact(const std::string&, const std::string&) override {}
+  void StartWebService() override {}
+  const std::vector<std::string>& GetWebServiceUrls() const override { return urls_; }
+  void StopWebService() override {}
+  std::span<const flEpInfo> GetDiscoverableEps() const override { return {}; }
+  api::DeviceProviders GetRuntimeDevices() const override {
+    return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", {gpu_provider_}}};
+  }
+
+  api::RuntimeDeviceSnapshot GetRuntimeDeviceSnapshot() const override {
+    return {GetRuntimeDevices(), execution_targets};
+  }
+
+  void AllowCapture() { reject_capture_ = false; }
+
+  void SetCatalogRuntimeDevices(api::DeviceProviders devices, std::vector<ExecutionTarget> targets) override {
+    metadata_->SetCatalogRuntimeDevices(std::move(devices), std::move(targets));
+  }
+
+  EpDownloadResult DownloadAndRegisterEps(const std::vector<std::string>*, const api::EpProgressCallback&) override {
+    return {};
+  }
+
+  bool IsEpDownloadInProgress() const override { return false; }
+  void Shutdown() override {}
+  bool IsShutdownRequested() const override { return false; }
+
+  std::string captured_model_id;
+  std::vector<ExecutionTarget> execution_targets;
+
+ private:
+  const std::shared_ptr<api::ManagerBackend> metadata_;
+  const std::string gpu_provider_;
+  bool reject_capture_;
+  const std::vector<std::string> urls_;
+};
 
 class HostServerTest : public testing::Test {
  protected:
@@ -61,6 +129,7 @@ class HostServerTest : public testing::Test {
     config.model_cache_dir = (root_ / "models").string();
     config.logs_dir = (root_ / "logs").string();
     config.disable_nonessential_telemetry = true;
+    Configure(config);
     manager_ = api::CreateEmbeddedBackend(config);
     ModelInfo info;
     info.SetPropertyStr(FOUNDRY_LOCAL_MODEL_PROP_TASK_STR, "coding");
@@ -69,9 +138,12 @@ class HostServerTest : public testing::Test {
                                 "host-model:1", info);
     lifetime_ = std::make_shared<HostLifetime>(Now() + 30s);
     Manager::Instance().SetSharedHostLifetime(lifetime_);
-    server_ = std::make_unique<HostServer>(manager_, endpoint_, "test-profile", "native-test-incarnation",
+    server_ = std::make_unique<HostServer>(CreateHostBackend(), endpoint_, "test-profile", "native-test-incarnation",
                                            CurrentProcessIdentity(), lifetime_, [this] { return Now(); });
   }
+
+  virtual void Configure(Configuration&) const {}
+  virtual std::shared_ptr<api::ManagerBackend> CreateHostBackend() { return manager_; }
 
   void TearDown() override {
     server_.reset();
@@ -162,6 +234,164 @@ class HostServerTest : public testing::Test {
   api::ModelBackend* model_ = nullptr;
   std::unique_ptr<HostServer> server_;
 };
+
+class HostedCatalogTest : public HostServerTest {
+ protected:
+  void Configure(Configuration& config) const override { config.external_service_url = "http://127.0.0.1:1"; }
+
+  std::shared_ptr<api::ManagerBackend> CreateHostBackend() override {
+    host_ = std::make_shared<CatalogSnapshotBackend>(manager_, "WebGpuExecutionProvider", true);
+    return host_;
+  }
+
+  void SetUp() override {
+    HostServerTest::SetUp();
+    if (HasFatalFailure()) {
+      return;
+    }
+
+    std::vector<ModelInfo> infos;
+    const auto add_variant = [&](const std::string& alias, const std::string& name, DeviceType device,
+                                 const std::string& provider) {
+      ModelInfo info;
+      info.alias = alias;
+      info.name = name;
+      info.model_id = name + ":1";
+      info.version = 1;
+      info.device_type = device;
+      info.execution_provider = provider;
+      if (device == DeviceType::kGPU) {
+        info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 16;
+      }
+      info.SetPropertyStr(FOUNDRY_LOCAL_MODEL_PROP_TASK_STR, "coding");
+      infos.push_back(info);
+      const auto path = root_ / "models" / name;
+      std::filesystem::create_directories(path);
+      std::ofstream(path / "genai_config.json") << "{}";
+      std::ofstream(path / "inference_model.json") << Json{{"Name", info.model_id}};
+    };
+    add_variant("gpu-only", "gpu-only-host", DeviceType::kGPU, "WebGpuExecutionProvider");
+    add_variant("dual", "dual-cpu", DeviceType::kCPU, "CPUExecutionProvider");
+    add_variant("dual", "dual-host-gpu", DeviceType::kGPU, "WebGpuExecutionProvider");
+    add_variant("dual", "dual-client-gpu", DeviceType::kGPU, "CUDAExecutionProvider");
+    CatalogCache((root_ / "models").string(), test::NullLog()).Save(infos, true);
+    ASSERT_TRUE(std::filesystem::exists(root_ / "models" / "foundry.modelinfo.json"));
+
+    ModelInfo cpu;
+    cpu.device_type = DeviceType::kCPU;
+    cpu.execution_provider = "CPUExecutionProvider";
+    cpu.SetPropertyStr(FOUNDRY_LOCAL_MODEL_PROP_TASK_STR, "coding");
+    ASSERT_NE(manager_->GetCatalog(CatalogType::kLocal)
+            .RegisterModel((std::filesystem::path(FOUNDRY_LOCAL_TEST_DATA_DIR) / "tiny-paged-attention").string(),
+                   "host-cpu:1", cpu),
+          nullptr);
+  }
+
+  void TearDown() override {
+    host_.reset();
+    HostServerTest::TearDown();
+  }
+
+  std::unique_ptr<api::ManagerBackend> ColdManager() {
+    auto metadata = std::make_shared<CatalogSnapshotBackend>(manager_, "CUDAExecutionProvider");
+    return api::CreateHostedBackend(metadata, [this](bool acquire) {
+      if (!acquire) {
+        return std::shared_ptr<api::HostedContext>{};
+      }
+
+      ++acquired_;
+      return Attach();
+    });
+  }
+
+  std::shared_ptr<CatalogSnapshotBackend> host_;
+  int acquired_ = 0;
+};
+
+TEST_F(HostedCatalogTest, ColdHostDiscoversGpuOnlyAliasLazilyAndUsesHostBeforeLoad) {
+  auto hosted = ColdManager();
+  auto& catalog = hosted->GetCatalog(CatalogType::kPublic);
+  ASSERT_EQ(acquired_, 0);
+  std::set<std::string> aliases;
+  for (const auto* model : catalog.ListModels()) {
+    aliases.insert(model->Info().alias);
+  }
+
+  EXPECT_EQ(aliases, (std::set<std::string>{"dual", "gpu-only"}));
+  auto* model = catalog.GetModel("gpu-only");
+  ASSERT_NE(model, nullptr);
+  EXPECT_EQ(model->Info().model_id, "gpu-only-host:1");
+  EXPECT_EQ(model->Info().execution_provider, "WebGpuExecutionProvider");
+  EXPECT_EQ(acquired_, 0);
+  EXPECT_THROW(model->Load(), Exception);
+  EXPECT_EQ(host_->captured_model_id, "gpu-only-host:1");
+  EXPECT_EQ(acquired_, 1);
+}
+
+TEST_F(HostedCatalogTest, ColdHostDualAliasSelectsHostGpuBeforeLoadCapture) {
+  auto hosted = ColdManager();
+  auto& catalog = hosted->GetCatalog(CatalogType::kPublic);
+  ASSERT_EQ(acquired_, 0);
+  auto* model = catalog.GetModel("dual");
+  ASSERT_NE(model, nullptr);
+  EXPECT_EQ(acquired_, 0);
+  EXPECT_TRUE(hosted->GetRuntimeDeviceSnapshot().execution_targets.empty());
+  std::set<std::string> ids;
+  for (const auto* variant : model->Variants()) {
+    ids.insert(variant->Info().model_id);
+  }
+
+  EXPECT_EQ(ids, (std::set<std::string>{"dual-client-gpu:1", "dual-cpu:1", "dual-host-gpu:1"}));
+  EXPECT_EQ(acquired_, 0);
+  EXPECT_THROW(model->Load(), Exception);
+  EXPECT_EQ(host_->captured_model_id, "dual-host-gpu:1");
+  EXPECT_EQ(model->Info().execution_provider, "WebGpuExecutionProvider");
+  EXPECT_EQ(acquired_, 1);
+}
+
+TEST_F(HostedCatalogTest, ColdHostCpuAndSnapshotAccessStayLazyWithoutClientGpuFallback) {
+  auto hosted = ColdManager();
+  EXPECT_TRUE(hosted->GetRuntimeDevices().empty());
+  const auto snapshot = hosted->GetRuntimeDeviceSnapshot();
+  EXPECT_TRUE(snapshot.devices.empty());
+  EXPECT_TRUE(snapshot.execution_targets.empty());
+  auto* cpu = hosted->GetCatalog(CatalogType::kLocal).GetModelVariant("host-cpu:1");
+  ASSERT_NE(cpu, nullptr);
+  EXPECT_EQ(cpu->Info().device_type, DeviceType::kCPU);
+  EXPECT_FALSE(cpu->IsLoaded());
+  EXPECT_EQ(acquired_, 0);
+}
+
+TEST_F(HostedCatalogTest, RetainedAliasRemovesExplicitGpuVariantAfterRefreshHidesIt) {
+  host_->execution_targets = {{"WebGpuExecutionProvider", 7, "GPU", {24}}};
+  auto hosted = ColdManager();
+  auto& catalog = hosted->GetCatalog(CatalogType::kPublic);
+  auto* alias = catalog.GetModel("dual");
+  auto* gpu = catalog.GetModelVariant("dual-host-gpu:1");
+  ASSERT_NE(alias, nullptr);
+  ASSERT_NE(gpu, nullptr);
+  EXPECT_EQ(acquired_, 0);
+  EXPECT_THROW(alias->Load(), Exception);
+  EXPECT_EQ(acquired_, 1);
+  EXPECT_EQ(host_->captured_model_id, "dual-host-gpu:1");
+  host_->AllowCapture();
+  alias->SelectVariant(*gpu);
+  const auto path = alias->GetPath();
+  ASSERT_TRUE(std::filesystem::exists(path));
+
+  host_->execution_targets = {{"WebGpuExecutionProvider", 7, "GPU", {8}}};
+  catalog.ListModels();
+  ASSERT_EQ(alias->Info().model_id, "dual-host-gpu:1");
+  for (const auto* variant : alias->Variants()) {
+    EXPECT_NE(variant->Info().model_id, "dual-host-gpu:1");
+  }
+
+  EXPECT_NO_THROW(alias->RemoveFromCache());
+  EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(path) / "genai_config.json"));
+  EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(path) / "inference_model.json"));
+  EXPECT_FALSE(gpu->IsCached());
+  EXPECT_FALSE(alias->IsCached());
+}
 
 TEST_F(HostServerTest, ObservationHasNoOwnershipAndCannotLoadOrExtendUnusedStartup) {
   auto observer = Attach(false);
