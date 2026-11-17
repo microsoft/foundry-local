@@ -35,6 +35,7 @@
 #include <optional>
 #include <sstream>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -383,10 +384,13 @@ std::vector<Fragment> FinalAnswer(const HarmonyProtocol& protocol) {
 
 class HarmonyOutputGenerator final : public ChatGenerator {
  public:
-  HarmonyOutputGenerator(std::vector<Fragment> fragments, HarmonyProtocol protocol, bool limited)
-      : fragments_(std::move(fragments)), protocol_(std::move(protocol)), limited_(limited) {}
+  HarmonyOutputGenerator(std::vector<Fragment> fragments, HarmonyProtocol protocol, bool limited,
+                         std::function<void()> generate_hook = {}, bool missing_usage = false)
+      : fragments_(std::move(fragments)), protocol_(std::move(protocol)), limited_(limited), generate_hook_(std::move(generate_hook)), missing_usage_(missing_usage) {}
   bool IsDone() const override { return cancelled_ || position_ == fragments_.size(); }
-  void GenerateNextToken() override {}
+  void GenerateNextToken() override {
+    if (generate_hook_) generate_hook_();
+  }
   std::string Decode() override { return fragments_.at(position_++).second; }
   std::optional<int32_t> CurrentTokenId() const override { return fragments_.at(position_).first; }
   int TokenCount() const override { return 4 + static_cast<int>(position_); }
@@ -401,6 +405,7 @@ class HarmonyOutputGenerator final : public ChatGenerator {
     return 4;
   }
   std::optional<ChatTurnUsage> GetTurnUsage() const override {
+    if (missing_usage_) return std::nullopt;
     return ChatTurnUsage{4, static_cast<int>(position_),
                          limited_ ? FOUNDRY_LOCAL_FINISH_LENGTH : FOUNDRY_LOCAL_FINISH_STOP,
                          limited_ ? BackendTerminationCause::kOutputTokenLimit : BackendTerminationCause::kNaturalEnd};
@@ -410,6 +415,8 @@ class HarmonyOutputGenerator final : public ChatGenerator {
   std::vector<Fragment> fragments_;
   HarmonyProtocol protocol_;
   bool limited_;
+  std::function<void()> generate_hook_;
+  bool missing_usage_;
   bool cancelled_ = false;
   size_t position_ = 0;
 };
@@ -603,6 +610,99 @@ TEST_F(HarmonySessionTest, BudgetInterruptionKeepsLengthPrefixAndHealthyNextTurn
       session.ProcessRequest(followup, healthy);
       EXPECT_EQ(healthy.finish_reason, FOUNDRY_LOCAL_FINISH_STOP);
       EXPECT_EQ(session.Transcript().Messages().back().VisibleText(), "healthy");
+    }
+  }
+}
+
+TEST_F(HarmonySessionTest, RecoveryRetainsErrorsAndHonorsBudgetAndCancellation) {
+  enum class RetryCase { kContextOverflow,
+                         kInvalidSchema,
+                         kBackendBudget,
+                         kHostBudget,
+                         kCanceledWithoutUsage };
+  for (const bool json_request : {false, true}) {
+    for (const auto retry_case : {RetryCase::kContextOverflow, RetryCase::kInvalidSchema, RetryCase::kBackendBudget,
+                                  RetryCase::kHostBudget, RetryCase::kCanceledWithoutUsage}) {
+      SCOPED_TRACE(json_request);
+      SCOPED_TRACE(static_cast<int>(retry_case));
+      Request request;
+      if (json_request) {
+        request.AddOwnedItem(std::make_unique<TextItem>(
+            R"({"model":"harmony-session:1","messages":[{"role":"user","content":"continue"}],)"
+            R"("tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object",)"
+            R"("properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto"})",
+            FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON));
+      } else {
+        request.AddOwnedItem(std::make_unique<MessageItem>(FOUNDRY_LOCAL_ROLE_USER, "continue"));
+      }
+
+      const auto protocol = *model_->GetHarmonyProtocol();
+      int attempts = 0;
+      int retry_tokens = 0;
+      TextChatGeneratorFactory factory = [&](const auto&, const auto&, auto&, const auto&, bool) {
+        const bool retry = attempts++ != 0;
+        if (retry && retry_case == RetryCase::kContextOverflow) {
+          throw fl::ContextLengthException(FL_WHERE, "simulated recovery context limit");
+        }
+
+        std::vector<Fragment> fragments{
+            {3, " to=functions.lookup"}, {protocol.channel, ""}, {3, "commentary json"}, {protocol.message, ""}, {3, retry ? R"({"city":7})" : "{}"}, {protocol.handoff, ""}};
+        auto hook = [&, retry] {
+          if (retry) {
+            ++retry_tokens;
+            if (retry_case == RetryCase::kCanceledWithoutUsage) request.Cancel();
+          }
+        };
+        return std::make_unique<HarmonyOutputGenerator>(
+            std::move(fragments), protocol, retry && retry_case == RetryCase::kBackendBudget,
+            std::move(hook), retry && retry_case == RetryCase::kCanceledWithoutUsage);
+      };
+      auto catalog = CatalogModel();
+      ChatSession session(catalog, *model_, *logger_, telemetry_, {}, std::move(factory));
+      if (!json_request) {
+        session.AddToolDefinition(
+            {"lookup", "", R"({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]})",
+             ToolKind::kFunction});
+      }
+      if (retry_case == RetryCase::kHostBudget) {
+        KeyValuePairs options;
+        options.Add("max_output_tokens", "9");
+        session.SetSessionOptions(options);
+      }
+
+      Response response;
+      try {
+        session.ProcessRequest(request, response);
+        FAIL() << "Expected Harmony recovery to fail";
+      } catch (const fl::Exception& error) {
+        if (retry_case == RetryCase::kCanceledWithoutUsage) {
+          EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_OPERATION_CANCELLED);
+        } else {
+          EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_INTERNAL);
+          const std::string message = error.what();
+          const auto original = message.find("Original tool-call error:");
+          const auto recovery = message.find("Recovery error:");
+          ASSERT_NE(original, std::string::npos) << message;
+          ASSERT_NE(recovery, std::string::npos) << message;
+          ASSERT_LT(original, recovery);
+          EXPECT_NE(message.substr(original, recovery - original).find("/required"), std::string::npos) << message;
+          const auto expected =
+              retry_case == RetryCase::kInvalidSchema
+                  ? "/type"
+              : retry_case == RetryCase::kContextOverflow
+                  ? "Private tool-call recovery exceeded context capacity"
+                  : "exhausted its remaining token budget";
+          EXPECT_NE(message.substr(recovery).find(expected), std::string::npos) << message;
+        }
+      }
+
+      EXPECT_EQ(attempts, 2);
+      if (retry_case == RetryCase::kHostBudget) {
+        EXPECT_EQ(retry_tokens, 3);
+      }
+
+      EXPECT_TRUE(response.items.empty());
+      EXPECT_TRUE(session.Transcript().Empty());
     }
   }
 }

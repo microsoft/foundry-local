@@ -1886,10 +1886,11 @@ class QwenNativeProductionIntegrationTest : public ::testing::Test {
     };
   }
 
-  static void AddFunctionTools(ChatSession& session, bool closed_schema = false) {
+  static void AddFunctionTools(ChatSession& session, bool closed_schema = false, const char* lookup_schema = nullptr) {
     session.AddToolDefinition(
         {"lookup", "Look up a city.",
-         closed_schema
+         lookup_schema != nullptr ? lookup_schema
+         : closed_schema
              ? R"({"type":"object","properties":{"city":{"type":"string"}},)"
                R"("required":["city"],"additionalProperties":false})"
              : R"({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]})",
@@ -1917,7 +1918,8 @@ class QwenNativeProductionIntegrationTest : public ::testing::Test {
                                            bool include_custom_tool = false,
                                            std::optional<bool> parallel_tool_calls = std::nullopt,
                                            bool closed_schema = false,
-                                           const std::vector<std::string>& stop_sequences = {}) {
+                                           const std::vector<std::string>& stop_sequences = {},
+                                           const char* lookup_schema = nullptr) {
     if (chunks != nullptr) {
       session.SetStreamingCallback(
           [chunks](flStreamingCallbackData event, void*) {
@@ -1968,6 +1970,10 @@ class QwenNativeProductionIntegrationTest : public ::testing::Test {
         function["parameters"]["required"] =
             nlohmann::json::array({function["name"] == "lookup" ? "city" : "zone"});
       }
+    }
+
+    if (lookup_schema != nullptr) {
+      body["tools"].at(0)["function"]["parameters"] = nlohmann::json::parse(lookup_schema);
     }
 
     if (include_custom_tool) {
@@ -2536,6 +2542,88 @@ TEST_F(QwenNativeProductionIntegrationTest, PrefilledNativeRecoveryRequiresValid
         EXPECT_TRUE(Calls(response).empty());
       }
       EXPECT_EQ(attempts, 2);
+    }
+  }
+}
+
+TEST_F(QwenNativeProductionIntegrationTest, PrefilledNativeRecoveryRetainsOriginalAndRetryErrors) {
+  struct InitialCase {
+    const char* output;
+    const char* expected_error;
+    const char* lookup_schema;
+  };
+  const std::array initial_cases{
+      InitialCase{"<tool_call>\n<function=lookup>\n<parameter=wrong>\nParis\n"
+                  "</parameter>\n</function>\n</tool_call>",
+                  "Native function arguments could not be decoded without changing their values", nullptr},
+      InitialCase{"<tool_call>\n<function=lookup>\n<parameter=city>\nParis\n"
+                  "</parameter>\n</function>\n</tool_call>",
+                  "/minLength",
+                  R"({"type":"object","properties":{"city":{"type":"string","minLength":6}},)"
+                  R"("required":["city"],"additionalProperties":false})"},
+  };
+  const std::array retry_cases{
+      std::pair{BackendTerminationCause::kNaturalEnd, "/type"},
+      std::pair{BackendTerminationCause::kOutputTokenLimit, "exhausted its remaining token budget"},
+  };
+  for (auto* model : qualified_models_) {
+    for (const bool json_request : {false, true}) {
+      for (const auto& initial : initial_cases) {
+        for (const auto& [cause, expected] : retry_cases) {
+          SCOPED_TRACE(model->ModelId());
+          SCOPED_TRACE(json_request);
+          SCOPED_TRACE(initial.expected_error);
+          SCOPED_TRACE(expected);
+          auto catalog = MakeCatalogModel(true);
+          int attempts = 0;
+          ChatSession session(
+              catalog, *model, *logger_, telemetry_, {},
+              [&](const auto& messages, const auto& options, auto& instance, const auto& context, bool retry) {
+                const bool recovery = attempts++ != 0;
+                const auto wire = recovery ? R"("lookup","arguments":{"city":123}})" : initial.output;
+                return OutputFactory(wire, {}, recovery ? cause : BackendTerminationCause::kNaturalEnd)(
+                    messages, options, instance, context, retry);
+              });
+          Response response;
+          std::vector<nlohmann::json> chunks;
+          try {
+            if (json_request) {
+              RunChatCompletions(session, "auto", &chunks, false, std::nullopt, /*closed_schema=*/true, {},
+                                 initial.lookup_schema);
+            } else {
+              AddFunctionTools(session, /*closed_schema=*/true, initial.lookup_schema);
+              auto request = MakeStatefulRequest("Look up Paris.");
+              session.ProcessRequest(request, response);
+            }
+            FAIL() << "Expected native recovery to reject the invalid call";
+          } catch (const fl::Exception& error) {
+            EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_INTERNAL);
+            const std::string message = error.what();
+            const auto original = message.find("Original tool-call error:");
+            const auto recovery = message.find("Recovery error:");
+            ASSERT_NE(original, std::string::npos) << message;
+            ASSERT_NE(recovery, std::string::npos) << message;
+            ASSERT_LT(original, recovery);
+            const auto original_error = message.substr(original, recovery - original);
+            EXPECT_NE(original_error.find(initial.expected_error), std::string::npos) << message;
+            if (initial.lookup_schema != nullptr) {
+              EXPECT_NE(original_error.find("tool 'lookup'"), std::string::npos) << message;
+              EXPECT_NE(original_error.find("/city"), std::string::npos) << message;
+            }
+
+            EXPECT_NE(message.substr(recovery).find(expected), std::string::npos) << message;
+          }
+
+          EXPECT_EQ(attempts, 2);
+          EXPECT_TRUE(response.items.empty());
+          EXPECT_TRUE(session.Transcript().Empty());
+          for (const auto& chunk : chunks) {
+            for (const auto& choice : chunk.value("choices", nlohmann::json::array())) {
+              EXPECT_FALSE(choice.value("delta", nlohmann::json::object()).contains("tool_calls"));
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -3812,6 +3900,90 @@ TEST_F(QwenNativeProductionIntegrationTest, CancellationWinsOverInvalidRetryBoun
     EXPECT_EQ(counters->canceled, 1);
     EXPECT_TRUE(response.items.empty());
     EXPECT_TRUE(session.Transcript().Empty());
+  }
+}
+
+TEST_F(QwenNativeProductionIntegrationTest, RecoveryFailuresRetainOriginalSchemaErrorAcrossBackendsAndApis) {
+  struct Case {
+    std::string output;
+    std::string error;
+    bool literal_closing = false;
+    bool exhaust_budget = false;
+    BackendTerminationCause termination_cause = BackendTerminationCause::kNaturalEnd;
+  };
+  const std::vector<Case> cases{
+      {"<tool_call>\n", "Missing token-owned tool-call boundaries"},
+      {R"(<tool_call>[{"name":"lookup","parameters":{"city":false}}]</tool_call>)", "/type"},
+      {std::string(kCanonicalLookupCall), "literal text", true},
+      {"<tool_call>\n\n\n\n\n\n\n\n\n\n", "exhausted its remaining token budget", false, true},
+      {std::string(kCanonicalLookupCall), "exhausted its remaining token budget", true, false,
+       BackendTerminationCause::kOutputTokenLimit},
+  };
+  for (auto* native_model : {engine_model_, model_}) {
+    for (const bool json_request : {false, true}) {
+      for (const auto& test_case : cases) {
+        SCOPED_TRACE(native_model == model_ ? "Generator" : "Engine");
+        SCOPED_TRACE(json_request);
+        SCOPED_TRACE(test_case.error);
+        auto counters = std::make_shared<GeneratorCounters>();
+        size_t attempts = 0;
+        TextChatGeneratorFactory factory = [&](const auto&, const auto&, auto&, const auto&, bool) {
+          const bool retry = attempts++ != 0;
+          auto generator = std::make_unique<FixedOutputGenerator>(
+              retry ? test_case.output : R"(<tool_call>[{"name":"lookup","parameters":{}}]</tool_call>)",
+              retry ? test_case.termination_cause : BackendTerminationCause::kNaturalEnd, false, counters, 4, 1,
+              std::function<void()>{}, nullptr, retry && test_case.exhaust_budget ? 1 : std::string::npos);
+          const auto offset = native_model == model_ ? kClassicControlOffset : 0;
+          generator->EnableAuthoritativeControls(offset);
+          if (retry && test_case.literal_closing) {
+            generator->ReplaceControlWithLiteral(kEngineToolEnd + offset);
+          }
+
+          return generator;
+        };
+        auto catalog_model = MakeCatalogModel();
+        ChatSession session(catalog_model, *native_model, *logger_, telemetry_, {}, std::move(factory));
+        KeyValuePairs options;
+        options.Add("max_output_tokens", "10");
+        session.SetSessionOptions(options);
+        Response response;
+        std::vector<nlohmann::json> chunks;
+        try {
+          if (json_request) {
+            RunChatCompletions(session, "auto", &chunks, false, std::nullopt, /*closed_schema=*/true);
+          } else {
+            AddFunctionTools(session, /*closed_schema=*/true);
+            auto request = MakeStatefulRequest("route this");
+            session.ProcessRequest(request, response);
+          }
+
+          FAIL() << "Expected guided recovery to reject the invalid call";
+        } catch (const fl::Exception& error) {
+          EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_INTERNAL);
+          const std::string message = error.what();
+          const auto original = message.find("Original tool-call error:");
+          const auto recovery = message.find("Recovery error:");
+          ASSERT_NE(original, std::string::npos) << message;
+          ASSERT_NE(recovery, std::string::npos) << message;
+          ASSERT_LT(original, recovery);
+          const auto original_error = message.substr(original, recovery - original);
+          EXPECT_NE(original_error.find("/required"), std::string::npos) << message;
+          EXPECT_NE(original_error.find("'city'"), std::string::npos) << message;
+          EXPECT_NE(message.substr(recovery).find(test_case.error), std::string::npos) << message;
+          if (test_case.exhaust_budget) {
+            EXPECT_EQ(message.find("Missing token-owned"), std::string::npos) << message;
+          }
+        }
+
+        EXPECT_EQ(attempts, 2u);
+        EXPECT_EQ(counters->canceled, test_case.exhaust_budget ? 1 : 0);
+        EXPECT_TRUE(response.items.empty());
+        EXPECT_TRUE(session.Transcript().Empty());
+        for (const auto& chunk : chunks) {
+          EXPECT_FALSE(chunk.at("choices").at(0).at("delta").contains("tool_calls"));
+        }
+      }
+    }
   }
 }
 

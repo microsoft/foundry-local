@@ -861,9 +861,11 @@ struct GuidedToolRetryResult {
   bool canceled = false;
 };
 
-[[noreturn]] void ThrowInvalidGuidedToolRetry(const std::string& detail) {
+[[noreturn]] void ThrowInvalidGuidedToolRetry(const std::string& validation_error, const std::string& detail) {
   FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
-           "Model emitted a malformed tool call and guided recovery did not produce a valid tool call: " + detail);
+           "Model emitted a malformed tool call and guided recovery did not produce a valid tool call. "
+           "Original tool-call error: " +
+               validation_error + ". Recovery error: " + detail);
 }
 
 std::vector<ParsedToolCall> ParseStrictGuidedToolCalls(const std::string& text, const ToolCallContext& tool_ctx) {
@@ -926,9 +928,25 @@ GuidedToolRetryResult RunHarmonyToolRetry(const chat_internal::PreparedChatMessa
       std::char_traits<char>::length(HarmonyProtocol::kAssistantPrefix)};
   context.supports_reasoning = false;
   HarmonyDecoder decoder(*context.harmony, context.tool_plan, *prompt, context.NativeRawToolNames());
-  auto generator =
-      CreatePreparedTextChatGenerator(messages, std::move(*prompt), options, model, context, false, factory);
   GuidedToolRetryResult result;
+  std::unique_ptr<ChatGenerator> generator;
+  try {
+    generator = CreatePreparedTextChatGenerator(messages, std::move(*prompt), options, model, context, false, factory);
+  } catch (const ContextLengthException& ex) {
+    if (request.IsCancellationRequested()) {
+      result.canceled = true;
+      return result;
+    }
+    ThrowInvalidGuidedToolRetry(validation_error,
+                                "Private tool-call recovery exceeded context capacity: " + std::string(ex.what()));
+  } catch (const std::exception&) {
+    if (request.IsCancellationRequested()) {
+      result.canceled = true;
+      return result;
+    }
+    throw;
+  }
+
   std::string error;
   const auto capture = [&](HarmonyDecoder::Output output) {
     if (output.malformed) error = std::move(output.error);
@@ -947,31 +965,74 @@ GuidedToolRetryResult RunHarmonyToolRetry(const chat_internal::PreparedChatMessa
       }
     }
   };
-  while (!generator->IsDone() && !request.IsCancellationRequested()) {
-    generator->GenerateNextToken();
-    const auto token = generator->CurrentTokenId();
-    capture(decoder.Push(token, generator->Decode()));
+  int output_tokens = 0;
+  try {
+    while (!generator->IsDone() && !request.IsCancellationRequested() &&
+           (!options.max_output_tokens || output_tokens < *options.max_output_tokens)) {
+      generator->GenerateNextToken();
+      ++output_tokens;
+      const auto token = generator->CurrentTokenId();
+      capture(decoder.Push(token, generator->Decode()));
+    }
+  } catch (const std::exception&) {
+    generator->Cancel();
+    if (request.IsCancellationRequested()) {
+      result.canceled = true;
+      result.events.clear();
+      return result;
+    }
+    throw;
   }
+
   result.canceled = request.IsCancellationRequested();
-  if (result.canceled) generator->Cancel();
-  const auto usage = generator->GetTurnUsage();
-  if (!usage) ThrowInvalidGuidedToolRetry("Harmony recovery did not report Engine usage");
+  const bool host_output_limit_reached =
+      options.max_output_tokens &&
+      chat_session_internal::DidHostOutputLimitTruncate(output_tokens, *options.max_output_tokens, generator->IsDone());
+  if (result.canceled || host_output_limit_reached) generator->Cancel();
+
+  std::optional<ChatTurnUsage> usage;
+  try {
+    usage = generator->GetTurnUsage();
+  } catch (const std::exception&) {
+    generator->Cancel();
+    if (result.canceled || request.IsCancellationRequested()) {
+      result.canceled = true;
+      result.events.clear();
+      return result;
+    }
+    throw;
+  }
+
+  const bool canceled_after_usage = result.canceled || request.IsCancellationRequested();
+  if (!result.canceled && canceled_after_usage && !host_output_limit_reached) generator->Cancel();
+  result.canceled = canceled_after_usage;
+  if (result.canceled) {
+    result.events.clear();
+    return result;
+  }
+
+  if (!usage) ThrowInvalidGuidedToolRetry(validation_error, "Harmony recovery did not report Engine usage");
   result.prompt_tokens = usage->prompt_tokens;
   result.total_tokens = usage->prompt_tokens + usage->generated_tokens;
   result.cached_prompt_tokens = usage->cached_prompt_tokens;
   result.finish_reason = usage->finish_reason;
   result.termination_cause = usage->termination_cause;
-  result.canceled |= request.IsCancellationRequested();
-  if (result.canceled) {
-    result.events.clear();
-    return result;
+
+  const bool output_budget_exhausted =
+      host_output_limit_reached ||
+      (options.max_output_tokens && usage->generated_tokens > *options.max_output_tokens) ||
+      usage->termination_cause == BackendTerminationCause::kOutputTokenLimit ||
+      usage->termination_cause == BackendTerminationCause::kSessionTokenLimit;
+  if (output_budget_exhausted) {
+    ThrowInvalidGuidedToolRetry(validation_error, "Guided recovery exhausted its remaining token budget");
   }
+
   const bool natural = usage->termination_cause == BackendTerminationCause::kNaturalEnd;
   capture(decoder.Finish(usage->terminal_token_id, natural));
-  if (!natural || !error.empty() || result.events.size() != 1 ||
-      (options.max_output_tokens && usage->generated_tokens > *options.max_output_tokens)) {
-    ThrowInvalidGuidedToolRetry(error.empty() ? "Incomplete or over-budget Harmony retry" : error);
+  if (!natural || !error.empty() || result.events.size() != 1) {
+    ThrowInvalidGuidedToolRetry(validation_error, error.empty() ? "Incomplete Harmony retry" : error);
   }
+
   return result;
 }
 
@@ -1037,13 +1098,13 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
     const auto markers = ResolveReasoningMarkers(tool_ctx, model);
     if (fl::PromptOpensReasoning(retry_prompt->token_ids, markers, retry_prompt->prompt)) {
       if (!tool_ctx.reasoning_end_token_id) {
-        ThrowInvalidGuidedToolRetry("Native correction requires an authoritative reasoning close");
+        ThrowInvalidGuidedToolRetry(validation_error, "Native correction requires an authoritative reasoning close");
       }
       retry_prompt->token_ids.push_back(*tool_ctx.reasoning_end_token_id);
       retry_prompt->prompt += tool_ctx.reasoning_end;
     }
     if (!tool_ctx.tool_call_start_token_id) {
-      ThrowInvalidGuidedToolRetry("Native correction requires an authoritative tool-call opening");
+      ThrowInvalidGuidedToolRetry(validation_error, "Native correction requires an authoritative tool-call opening");
     }
     tool_ctx.supports_reasoning = false;
     tool_ctx.native_qwen_xml_tool_calls = false;
@@ -1068,7 +1129,8 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
       canceled.canceled = true;
       return canceled;
     }
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "Private tool-call recovery exceeded context capacity: ", ex.what());
+    ThrowInvalidGuidedToolRetry(validation_error,
+                                "Private tool-call recovery exceeded context capacity: " + std::string(ex.what()));
   } catch (const std::exception&) {
     if (request.IsCancellationRequested()) {
       GuidedToolRetryResult canceled;
@@ -1181,44 +1243,65 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
     return result;
   }
 
+  const bool output_budget_exhausted =
+      host_output_limit_reached ||
+      (options.max_output_tokens && result.total_tokens - result.prompt_tokens > *options.max_output_tokens) ||
+      result.termination_cause == BackendTerminationCause::kOutputTokenLimit ||
+      result.termination_cause == BackendTerminationCause::kSessionTokenLimit;
+  if (output_budget_exhausted) {
+    ThrowInvalidGuidedToolRetry(validation_error, "Guided recovery exhausted its remaining token budget");
+  }
   if (!token_boundary_error.empty()) {
-    ThrowInvalidGuidedToolRetry(token_boundary_error);
+    ThrowInvalidGuidedToolRetry(validation_error, token_boundary_error);
   }
 
   const bool natural_end = chat_session_internal::IsNaturalToolOutputEnd(
       /*canceled=*/false, /*stop_sequence_matched=*/false,
-      host_output_limit_reached ||
-          (options.max_output_tokens && result.total_tokens - result.prompt_tokens > *options.max_output_tokens),
-      result.termination_cause);
+      output_budget_exhausted, result.termination_cause);
   result.reasoning_tokens = splitter.ReasoningTokenCount();
 
-  std::vector<ParsedToolCall> calls;
-  if (native_retry) {
-    if (natural_end && !boundary_validator.HasCompleteTokenOwnedEnvelope()) {
-      // Only this privately token-prefilled mandatory scope may end at confirmed backend EOS.
-      structured_output += tool_ctx.tool_call_end;
-    }
-    const auto parser = CreateQwenTaggedJsonToolCallPayloadParser(
-        tool_ctx.tools_json, tool_ctx.tool_kinds, tool_ctx.tool_call_start, tool_ctx.tool_call_end,
-        /*repair_extra_closes=*/false, tool_ctx.tool_plan);
-    auto parsed = parser(structured_output, /*end_of_stream=*/true);
-    if (parsed.disposition != ToolCallPayloadDisposition::kParsed ||
-        structured_output.find_first_not_of(" \t\r\n", parsed.consumed_size) != std::string::npos) {
-      ThrowInvalidGuidedToolRetry(parsed.error.empty() ? "Incomplete native JSON tool-call batch" : parsed.error);
-    }
-    tool_ctx.tool_plan->ValidateBatch(parsed.calls);
-    calls = std::move(parsed.calls);
-  } else {
-    if (!tool_ctx.fenced_tool_call_output &&
-        tool_ctx.tool_call_start_token_id && tool_ctx.tool_call_end_token_id &&
-        !boundary_validator.HasCompleteTokenOwnedEnvelope()) {
-      ThrowInvalidGuidedToolRetry("Missing token-owned tool-call boundaries");
-    }
-    calls = ParseStrictGuidedToolCalls(structured_output, tool_ctx);
+  if (!natural_end) {
+    ThrowInvalidGuidedToolRetry(validation_error, "Incomplete or interrupted tool-call output");
   }
 
-  if (!natural_end || calls.empty()) {
-    ThrowInvalidGuidedToolRetry("Incomplete, interrupted, or over-budget tool-call output");
+  std::vector<ParsedToolCall> calls;
+  std::string recovery_error;
+  try {
+    if (native_retry) {
+      if (!boundary_validator.HasCompleteTokenOwnedEnvelope()) {
+        // Only this privately token-prefilled mandatory scope may end at confirmed backend EOS.
+        structured_output += tool_ctx.tool_call_end;
+      }
+      const auto parser = CreateQwenTaggedJsonToolCallPayloadParser(
+          tool_ctx.tools_json, tool_ctx.tool_kinds, tool_ctx.tool_call_start, tool_ctx.tool_call_end,
+          /*repair_extra_closes=*/false, tool_ctx.tool_plan);
+      auto parsed = parser(structured_output, /*end_of_stream=*/true);
+      if (parsed.disposition != ToolCallPayloadDisposition::kParsed ||
+          structured_output.find_first_not_of(" \t\r\n", parsed.consumed_size) != std::string::npos) {
+        recovery_error = parsed.error.empty() ? "Incomplete native JSON tool-call batch" : parsed.error;
+      } else {
+        tool_ctx.tool_plan->ValidateBatch(parsed.calls);
+        calls = std::move(parsed.calls);
+      }
+    } else if (!tool_ctx.fenced_tool_call_output && tool_ctx.tool_call_start_token_id &&
+               tool_ctx.tool_call_end_token_id && !boundary_validator.HasCompleteTokenOwnedEnvelope()) {
+      recovery_error = "Missing token-owned tool-call boundaries";
+    } else {
+      calls = ParseStrictGuidedToolCalls(structured_output, tool_ctx);
+    }
+  } catch (const Exception& error) {
+    if (error.code() != FOUNDRY_LOCAL_ERROR_INTERNAL) {
+      throw;
+    }
+
+    recovery_error = error.what();
+  }
+
+  if (!recovery_error.empty()) {
+    ThrowInvalidGuidedToolRetry(validation_error, recovery_error);
+  }
+  if (calls.empty()) {
+    ThrowInvalidGuidedToolRetry(validation_error, "Incomplete tool-call output");
   }
 
   for (auto& call : calls) {
@@ -1226,7 +1309,8 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
     output.events.emplace_back(std::move(call));
     chat_session_internal::NormalizeToolOutputBatch(output, tool_ctx);
     if (output.malformed || output.events.empty()) {
-      ThrowInvalidGuidedToolRetry("Corrected tool call failed normalization");
+      ThrowInvalidGuidedToolRetry(validation_error,
+                                  output.error.empty() ? "Corrected tool call failed normalization" : output.error);
     }
     result.events.emplace_back(std::move(std::get<ParsedToolCall>(output.events.front())));
   }
