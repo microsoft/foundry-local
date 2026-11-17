@@ -1,0 +1,353 @@
+# sdk_v2 pipeline reference
+
+Reference for the CI/CD pipeline that builds, tests, and packs the
+`sdk_v2/` C++ runtime, C# SDK, and Python SDK. Documents the as-built
+shape of the pipeline, the architectural decisions behind it, and the
+operational details (artifact names, version contracts, pinned dependency
+versions) needed to maintain it.
+
+## Scope
+
+In scope: `sdk_v2/cpp` (native runtime), `sdk_v2/cs/src` (C# SDK),
+`sdk_v2/python` (Python SDK). The C++ SDK is the native runtime dependency
+for both C# (via NuGet) and Python (bundled in the wheel), replacing the
+legacy `foundry-local-core` from neutron-server.
+
+Out of scope: JS, Rust, and a standalone `foundry-local-runtime` Python wheel.
+
+## Top-level pipelines
+
+There is **no dedicated sdk_v2 top-level pipeline**. The sdk_v2 stage graph
+is emitted by a single coordinator template,
+`.pipelines/v2/templates/stages-sdk-v2.yml`, which is included by the
+existing `.pipelines/foundry-local-packaging.yml`. sdk_v2 is built
+unconditionally on every run (there is no v2 gate); the v1 legacy stages
+are gated separately via `.pipelines/v1/templates/stages-sdk-v1.yml`.
+
+## Supported platforms
+
+| Platform        | Pool                              | Build | Test | Notes                                   |
+|-----------------|-----------------------------------|-------|------|-----------------------------------------|
+| Windows x64     | `onnxruntime-Win-CPU-2022`        | ✅    | ✅   | Also stages public headers              |
+| Windows ARM64   | `onnxruntime-Win-CPU-2022`        | ✅    | ❌   | Cross-compiled from x64 host            |
+| Linux x64       | `onnxruntime-Ubuntu2404-AMD-CPU`  | ✅    | ✅   | Pulls extra `OnnxRuntime.Gpu.Linux` pkg |
+| macOS ARM64     | `AcesShared` (Sequoia)            | ✅    | ✅   | Native                                  |
+
+## Architectural decisions (locked)
+
+1. **C# Runtime version pinning.** SDK csproj is built with
+   `/p:FoundryLocalRuntimeVersion=$(sdkVersion)` where `sdkVersion` is the
+   same string used to pack the Runtime nupkg. SDK and Runtime always ship
+   as a matched pair.
+2. **C# WinML SKU.** `UseWinML=true` flips the `PackageReference` to
+   `Microsoft.AI.Foundry.Local.Runtime.WinML`. The csproj has two
+   `UseWinML`-conditional blocks (one for `.Runtime`, one for `.Runtime.WinML`).
+3. **Python SDK wheel bundles `foundry_local` directly** at
+   `_native/<rid>/foundry_local.{ext}`. No separate `foundry-local-runtime`
+   wheel. Trade-off accepted: SDK and runtime upgrade together. Non-SDK
+   consumers get native libs from the NuGet.
+
+   ORT and GenAI native libraries are **not** bundled in the wheel; they are
+   resolved at install time from public PyPI (see decision 9). The wheel
+   only contains `foundry_local` plus its non-ORT runtime closure.
+4. **Test stages set `FOUNDRY_TEST_DATA_DIR`** to the checked-out
+   `test-data-shared` path for all three languages. C++ stages set it
+   directly; Python's `conftest.py` reads it; C# `Utils.cs` prefers it
+   over `appsettings.Test.json`.
+5. **Parameter naming.** sdk_v2 templates use `flNugetDir` (not `flcNugetDir`).
+   `flc` was Foundry Local Core, which we are replacing.
+6. **Shared `compute_version` stage.** Defined inline in
+   `.pipelines/foundry-local-packaging.yml`. It is emitted once at the top
+   level and writes a `version-info` pipeline artifact that contains
+   per-track files (`sdkVersion.txt`, `pyVersion.txt`, plus `*.v1.txt`
+   counterparts). Both the sdk_v2 and sdk_v1 coordinators read from this
+   artifact rather than recomputing a timestamp.
+7. **Python WinML wheel name via custom PEP 517 backend.** The build
+   backend at `sdk_v2/python/_build_backend/__init__.py` wraps
+   `setuptools.build_meta` and rewrites the project name to
+   `foundry-local-sdk-winml` when `FL_PYTHON_PACKAGE_NAME` is set in the
+   environment. The same backend also handles ORT pin rewriting (decision 8).
+8. **Single source of truth for ORT/GenAI versions.** ORT and GenAI versions
+   live in `sdk_v2/deps_versions.json`. The file shape is
+   `{ "onnxruntime": { "version": "..." }, "onnxruntime-genai": { "version": "..." } }`.
+   Consumers:
+   - **C++ build:** `sdk_v2/cpp/cmake/Find{OnnxRuntime,OnnxRuntimeGenAI}.cmake`
+     read versions via `file(READ)` + `string(JSON ... GET ...)`. The
+     `if(NOT ORT_VERSION)` guard is preserved so `-DORT_VERSION=...`
+     overrides still work.
+   - **Python wheel build:** `pyproject.toml` declares ORT pins with
+     sentinel `==0.0.0`; the build backend rewrites the pins from JSON
+     at wheel-build time. If the backend is ever bypassed, `pip install`
+     fails fast with "no matching version" (intentional loud failure).
+
+   Bumping ORT/GenAI is a one-file edit per variant.
+9. **ORT/GenAI come from public PyPI.** No private feed plumbing required
+   for the wheel install path:
+   - `onnxruntime-core` (Windows/macOS, standard + WinML variants)
+   - `onnxruntime-genai-core` (Windows/macOS)
+   - `onnxruntime-gpu` / `onnxruntime-genai-cuda` (Linux)
+
+   Import-name mapping is platform-dependent: Linux uses `onnxruntime` /
+   `onnxruntime_genai`; Windows/macOS use `onnxruntime_core` /
+   `onnxruntime_genai_core`.
+10. **C++ staging step is the policy authority for native payload contents.**
+    `steps-build-{windows,linux,macos}.yml` stage the **full runtime closure**
+    of `foundry_local` into the `cpp-native-<rid>` artifact, with explicit
+    inclusions/exclusions. Downstream consumers (Python wheel build, C# pack)
+    copy the artifact verbatim — they do not re-filter. This keeps the
+    "what ships next to `foundry_local`" decision in exactly one place.
+
+    Staging includes all `*.dll`/`*.pdb` (Windows), `*.so`/`*.so.*`/`lib*.so*`
+    (Linux), `*.dylib` (macOS) from the build output bin directory and
+    excludes:
+    - ORT/GenAI (`onnxruntime*`, `Microsoft.Windows.AI.MachineLearning.*`) —
+      provided by pip on the Python side and by NuGet on the C# side.
+    - Test/example binaries (`*_tests.*`, `*_example.*`, `gtest*`,
+      `cmake_test_discovery_*`).
+
+    The step fails loudly if `foundry_local` itself is missing.
+11. **Python runtime ORT discovery.** `lib_loader.py::prepare_native_dependencies()`
+    bridges between the in-wheel `foundry_local` and the pip-installed ORT
+    packages:
+    - **Windows:** `os.add_dll_directory(...)` for each ORT package directory.
+    - **Linux/macOS:** create symlinks
+      `_native/<rid>/{onnxruntime,onnxruntime-genai}.{so,dylib}` pointing at
+      the package-installed `lib*` files (workaround for
+      [onnxruntime#27263](https://github.com/microsoft/onnxruntime/issues/27263)).
+
+    Wired into `_native/api.py` between `find_library()` and the cffi
+    extension import. Idempotent and silent on failure.
+12. **`foundry-local-install` CLI.** Declared via `[project.scripts]` in
+    `pyproject.toml`, backed by
+    `sdk_v2/python/src/foundry_local_sdk/_native/installer.py`. Flags:
+    `--winml`, `--verbose`. Verifies installed packages via
+    `importlib.util.find_spec` to avoid triggering DLL load during
+    verification.
+
+## Template layout
+
+```
+.pipelines/v2/
+└── templates/
+    ├── stages-sdk-v2.yml             # Coordinator: native + cs + python
+    ├── stages-build-native.yml       # 6 build stages + 2 pack stages (C++)
+    ├── stages-cs.yml                 # C# build + test (variant: base | winml)
+    ├── stages-python.yml             # Python build + test (variant: base | winml)
+    ├── steps-prefetch-nuget.yml      # ORT/GenAI/WinML NuGet pre-fetch (pwsh + bash)
+    ├── steps-build-windows.yml       # arch: x64 | arm64; useWinml: true | false
+    ├── steps-build-linux.yml
+    ├── steps-build-macos.yml
+    ├── steps-build-cs.yml            # restore + build + ESRP-sign + pack + ESRP-sign nupkg
+    ├── steps-test-cs.yml             # restore + build + run tests
+    ├── steps-build-python.yml        # pass-through copy + python -m build --wheel
+    ├── steps-test-python.yml         # install wheel + pytest
+    └── steps-pack-nuget.yml          # Runs sdk_v2/cpp/nuget/pack.py (variant: base | winml)
+```
+
+The repo-shared `.pipelines/templates/checkout-steps.yml` is reused for
+`test-data-shared` (LFS) checkout via the `FoundryLocalCore-SP` Azure CLI
+service connection.
+
+## Stage dependency graph
+
+```
+compute_version
+   |
+   |-- cpp_build_win_x64 ----------+
+   |-- cpp_build_win_arm64 --------|
+   |-- cpp_build_linux_x64 --------+--> pack_nuget --+--> cs_build_base --+--> cs_test_win_x64
+   |-- cpp_build_osx_arm64 --------+                 |                    |--> cs_test_linux_x64
+   |                                                 |                    +--> cs_test_osx_arm64
+   |                                                 +--> (cs-sdk-v2-base artifact)
+   |
+   |   +--> py_build_base_win_x64    --> py_test_base_win_x64
+   +-->|--> py_build_base_linux_x64  --> py_test_base_linux_x64
+   |   +--> py_build_base_osx_arm64  --> py_test_base_osx_arm64
+   |
+   |-- cpp_build_win_x64_winml ---+
+   |-- cpp_build_win_arm64_winml -+--> pack_nuget_winml --> cs_build_winml --> cs_test_win_x64_winml
+   |                              |
+   |                              +--> py_build_winml_win_x64 --> py_test_winml_win_x64
+   |                                   py_build_winml_win_arm64  (no test — cross-compile)
+```
+
+* All build stages are independent (`dependsOn: [compute_version]`) and run
+  in parallel.
+* Both pack stages run on every build (PR and `main`).
+* WinML and non-WinML build stages link against the same ORT version
+  (`ortVersion`, currently 1.25.x). WinML 2.x is reg-free and uses the
+  standard ORT package, so a separate WinML-aligned ORT pin is no longer
+  required.
+* Tests run on `cpp_build_win_x64`, `cpp_build_win_x64_winml`,
+  `cpp_build_linux_x64`, and `cpp_build_osx_arm64`. The two ARM64 Windows
+  stages cross-compile from an x64 host and skip tests.
+
+## Per-stage artifacts
+
+Published via 1ES `templateContext.outputs` (no manual `PublishPipelineArtifact`).
+
+| Stage                       | Artifact name                  | Contents                                                   |
+|-----------------------------|--------------------------------|------------------------------------------------------------|
+| `compute_version`           | `version-info`                 | `sdkVersion.txt`, `pyVersion.txt`, `flcVersion.txt`        |
+| `cpp_build_win_x64`         | `cpp-native-win-x64`           | `foundry_local.dll`, `foundry_local.pdb` + vcpkg closure   |
+| `cpp_build_win_x64`         | `cpp-native-include`           | Public headers (sourced once, from win-x64)                |
+| `cpp_build_win_arm64`       | `cpp-native-win-arm64`         | `foundry_local.dll`, `foundry_local.pdb` + vcpkg closure   |
+| `cpp_build_linux_x64`       | `cpp-native-linux-x64`         | `libfoundry_local.so` + vcpkg closure                      |
+| `cpp_build_osx_arm64`       | `cpp-native-osx-arm64`         | `libfoundry_local.dylib` + vcpkg closure                   |
+| `cpp_build_win_x64_winml`   | `cpp-native-win-x64-winml`     | `foundry_local.dll`, `foundry_local.pdb` (WinML)           |
+| `cpp_build_win_arm64_winml` | `cpp-native-win-arm64-winml`   | `foundry_local.dll`, `foundry_local.pdb` (WinML)           |
+| `cpp_pack_nuget`            | `cpp-nuget`                    | `Microsoft.AI.Foundry.Local.Runtime.<version>.nupkg`       |
+| `cpp_pack_nuget_winml`      | `cpp-nuget-winml`              | `Microsoft.AI.Foundry.Local.Runtime.WinML.<version>.nupkg` |
+
+## Versioning
+
+The `compute_version` stage emits three flavors of the same base version:
+
+* `sdkVersion` — semver for NuGet/JS/C#/Rust  (e.g. `0.1.0-dev.202605111234`)
+* `pyVersion`  — PEP 440 for Python           (e.g. `0.1.0.dev202605111234`)
+* `flcVersion` — Core/native-style            (e.g. `0.1.0-dev-202605111234-abc12345`)
+
+The C++ pack stage consumes `sdkVersion.txt`; the Python build stage
+consumes `pyVersion.txt`; `flcVersion.txt` exists for Core publishing.
+
+`sdkVersion` is baked into the native binary via the cmake cache variable
+`FOUNDRY_LOCAL_VERSION_STRING`, so `FoundryLocalGetVersionString()` returns
+the same string that appears in the `.nupkg` filename. Each platform build
+stage:
+
+1. Depends on `compute_version` and downloads the `version-info` artifact.
+2. Reads `sdkVersion.txt` and appends
+   `"FOUNDRY_LOCAL_VERSION_STRING=<version>"` to `cmakeFetchDefines` after
+   the NuGet prefetch step.
+3. Passes the combined defines to `build.py --cmake_extra_defines`.
+
+Local developer builds (no `-D` override) use the `PROJECT_VERSION` from
+`sdk_v2/cpp/CMakeLists.txt` as the fallback.
+
+Pipeline parameters allow override:
+
+* `version`        — base version, default `0.1.0`
+* `prereleaseId`   — `none` (default) or any string (`rc1`, `beta`, …)
+* `isRelease`      — boolean, drops the dev/timestamp suffix
+* `buildConfig`    — CMake config, default `RelWithDebInfo`
+
+## Dependency versions
+
+The pipeline pins ORT / GenAI / WinML versions and downloads the NuGet
+packages from **public nuget.org** (`https://www.nuget.org/api/v2/package`)
+before invoking CMake. This matches Foundry Local Core's own
+[nuget.config](../templates/build-core-steps.yml), which maps everything
+except `Microsoft.Telemetry*` to nuget.org. Pre-fetching serves two
+purposes:
+
+1. **Version pinning** — the `KEY=PATH` pairs are passed via
+   `--cmake_extra_defines` (`ORT_FETCH_URL`, `GENAI_FETCH_URL`,
+   `WINML_EP_CATALOG_FETCH_URL`, `ORT_GPU_LINUX_FETCH_URL`) so the cmake
+   defaults in `FindOnnxRuntime.cmake` / `FindOnnxRuntimeGenAI.cmake` are
+   never silently substituted.
+2. **Stage isolation** — the build step no longer needs network access to
+   the package feed once prefetch has completed.
+
+Versions are pipeline-level variables, currently:
+
+* `ortVersion`        `1.26.0`   (`Microsoft.ML.OnnxRuntime.Foundry`)
+* `genaiVersion`      `0.14.1`   (`Microsoft.ML.OnnxRuntimeGenAI.Foundry`)
+* `winmlVersion`      `2.1.70`    (`Microsoft.Windows.AI.MachineLearning`, WinML 2.x reg-free)
+
+These must be kept in sync with the cmake defaults and with
+`sdk_v2/deps_versions.json` (decision 8). When bumping, update both places
+in the same PR.
+
+The shared download logic is in `steps-prefetch-nuget.yml` and exposes both
+a PowerShell (Windows) and a bash (Linux/macOS) implementation behind a
+`shell` parameter. It emits a single pipeline variable `cmakeFetchDefines`
+containing the quoted `KEY=PATH` pairs to splice into the build command.
+
+WinML downloads `Microsoft.Windows.AI.MachineLearning` directly from
+nuget.org as a single self-contained reg-free package — no transitive
+WinAppSDK Foundation resolution needed. The bash branch fails fast if
+`includeWinml=true` is ever passed — WinML is Windows-only.
+
+## Test data
+
+All three SDKs honor `FOUNDRY_TEST_DATA_DIR` (env var) pointing at a
+checked-out `test-data-shared` working tree. CI test stages check out
+`test-data-shared` (LFS) via `.pipelines/templates/checkout-steps.yml` and
+set the env var. SDK *build* stages do not need test-data-shared.
+
+Test data is fetched on every stage that runs tests:
+
+* `cpp_build_win_x64`
+* `cpp_build_win_x64_winml`
+* `cpp_build_linux_x64`
+* `cpp_build_osx_arm64`
+* All `cs_test_*` and `py_test_*` stages
+
+Skipped on `cpp_build_win_arm64` and `cpp_build_win_arm64_winml`
+(cross-compile, no test execution on the host).
+
+## Build commands
+
+All platforms invoke the standard build driver (no out-of-band CMake calls):
+
+```bash
+python build.py --configure --build [--test] --config <buildConfig> \
+                --cmake_extra_defines $(cmakeFetchDefines)
+```
+
+Windows x64 explicitly passes `--cmake_generator "Visual Studio 17 2022"`.
+Windows ARM64 adds `--arm64`. macOS expects `cmake`/`ninja`/`pkg-config` and
+falls back to Homebrew if any are missing.
+
+Build output directories follow `build.py`'s convention:
+`sdk_v2/cpp/build/<Windows|Linux|macOS>/<Config>/...`.
+
+## Triggers
+
+* `pr: [main, releases/*]` — all build stages run; pack stages run too
+  (unsigned).
+* No CI trigger on push for the initial rollout.
+
+## What's deliberately deferred
+
+* **ESRP signing of native binaries.** Slot a signing stage between the
+  builds and pack once the unsigned end-to-end is fully stable.
+* **Publishing.** No push to NuGet/internal feeds from this pipeline.
+* **Linux ARM64 / macOS x64.** Add when there's a customer ask; pools and
+  pack support are both ready.
+* **Code coverage upload.** `run_coverage.ps1` exists for local use but is
+  not wired into CI.
+
+## Things explicitly out of scope
+
+- No `foundry-local-runtime` standalone wheel.
+- No JS or Rust sdk_v2 stages.
+- No multi-repo `Foundry-Local`/`test-data-shared` path-juggling logic in
+  the sdk_v2 templates — sdk_v2 paths are repo-relative.
+- No private Azure DevOps feed dependency for the Python wheel install
+  path — ORT/GenAI come from public PyPI (decision 9).
+
+## Future work (non-blocking)
+
+- **Static linkage of vcpkg deps.** Bundling currently adds ~12 DLLs /
+  ~14 MB to each Windows wheel. Static-linking the easy candidates
+  (spdlog, fmt) and discussing the harder ones (openssl, curl, oatpp)
+  would shrink the wheel and remove the "transitive vcpkg dep silently
+  breaks the wheel" risk class.
+- **Local-dev `_native/<rid>/` cleanup.** `build.py` populates the in-tree
+  staging dir but doesn't prune stale ORT DLLs from prior runs. Pipeline
+  is unaffected; only impacts inner-loop devs.
+- **Linux/macOS auditwheel/delocate.** Not needed today (the only non-system
+  shared deps are the bundled vcpkg libs, which already sit beside
+  `libfoundry_local`). Revisit if `manylinux` compliance becomes a
+  publishing gate.
+
+## Files
+
+* Coordinator: [stages-sdk-v2.yml](templates/stages-sdk-v2.yml)
+* Native build/pack: [templates/stages-build-native.yml](templates/stages-build-native.yml)
+* C# stages: [templates/stages-cs.yml](templates/stages-cs.yml)
+* Python stages: [templates/stages-python.yml](templates/stages-python.yml)
+* Pre-fetch: [templates/steps-prefetch-nuget.yml](templates/steps-prefetch-nuget.yml)
+* Pack tool: [sdk_v2/cpp/nuget/pack.py](../../sdk_v2/cpp/nuget/pack.py)
+* Top-level pipeline: [foundry-local-packaging.yml](../foundry-local-packaging.yml)
