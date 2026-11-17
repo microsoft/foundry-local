@@ -1,1 +1,2 @@
 foundry-local-sdk==2.2.1
+./cairn_boot-0.0.1-py3-none-any.whl
