@@ -14,11 +14,16 @@ import time
 import urllib.error
 import urllib.request
 
+from coding_agent_gate import write_json
 
 FAILED_TOOL_RECOVERY = "failed_tool_recovery_auto"
 CHAT_ROUND_TRIP = "chat_function_round_trip"
 CHAT_TOOL_ERROR = "chat_tool_error"
 RESPONSES_CHAT_ROUND_TRIP = "responses_chat_function_round_trip"
+RESPONSES_STORED_ROUND_TRIP = "responses_stored_function_round_trip"
+RAW_CUSTOM_ROUND_TRIP = "chat_raw_custom_round_trip"
+RESPONSES_RAW_CUSTOM_ROUND_TRIP = "responses_stored_raw_custom_round_trip"
+RAW_INPUT = '[scratch\n"caf\u00e9 \u6771\u4eac" C:\\receipts\\new\n<tool_call></tool_call><think></think>'
 TOOL_FAILURE = "Intentional qualification failure. Do not retry; write the requested Python function and test."
 
 
@@ -91,6 +96,11 @@ def cases():
     yield CHAT_ROUND_TRIP, request, [{"city": "Paris"}], None
     yield RESPONSES_CHAT_ROUND_TRIP, {
         "temperature": 0, "max_output_tokens": 2048, "store": False,
+        "input": request["messages"][0]["content"],
+        "tools": [{"type": "function", **tool["function"]} for tool in request["tools"]],
+    }, [{"city": "Paris"}], None
+    yield RESPONSES_STORED_ROUND_TRIP, {
+        "temperature": 0, "max_output_tokens": 2048, "store": True,
         "input": request["messages"][0]["content"],
         "tools": [{"type": "function", **tool["function"]} for tool in request["tools"]],
     }, [{"city": "Paris"}], None
@@ -224,6 +234,33 @@ def cases():
     ]
     yield "literal_tool_error_continuation", request, [{"city": "Rome"}], None
 
+    request = copy.deepcopy(base)
+    request["messages"] = [
+        {"role": "user", "content": "Call lookup with city Paris."},
+        {"role": "assistant", "content": "Checking Paris now.", "reasoning_content": "I need the current weather.",
+         "tool_calls": [{"id": "call_previous", "type": "function",
+                         "function": {"name": "lookup", "arguments": '{"city":"Paris"}'}}]},
+        {"role": "tool", "tool_call_id": "call_previous", "content": '{"city":"Paris","temperature_c":18.5}'},
+        {"role": "user", "content": "Do not call any tools. Reply exactly READY."},
+    ]
+    yield "reasoning_commentary_tool_continuation", request, [], "READY"
+
+    custom = {"name": "emit_text", "description": "Receive exact raw text without JSON wrapping or quotation.",
+              "format": {"type": "text"}}
+    prompt = (
+        "Call emit_text exactly once with the decoded value of this JSON string as its raw input. "
+        "Do not add fences, quotes, or whitespace: " + json.dumps(RAW_INPUT, ensure_ascii=False)
+    )
+    yield RAW_CUSTOM_ROUND_TRIP, {
+        "temperature": 0, "max_tokens": 2048,
+        "messages": [{"role": "user", "content": prompt}],
+        "tools": [{"type": "custom", "custom": custom}],
+    }, [], None
+    yield RESPONSES_RAW_CUSTOM_ROUND_TRIP, {
+        "temperature": 0, "max_output_tokens": 2048, "store": True, "input": prompt,
+        "tools": [{"type": "custom", **custom}],
+    }, [], None
+
     for choice in ("auto", "none"):
         request = copy.deepcopy(base)
         request["tool_choice"] = choice
@@ -262,8 +299,14 @@ def validate_tool_calls(calls):
         call_id = call.get("id")
         if not isinstance(call_id, str) or not call_id.strip() or call_id in ids:
             raise RuntimeError("Tool-call IDs must be nonempty unique strings")
-        if call.get("type") != "function":
-            raise RuntimeError("Expected tool-call type 'function'")
+        kind = call.get("type")
+        if kind not in {"function", "custom"}:
+            raise RuntimeError("Expected function or custom tool-call type")
+        body = call.get(kind)
+        field = "arguments" if kind == "function" else "input"
+        if (not isinstance(body, dict) or not isinstance(body.get("name"), str) or not body["name"]
+                or not isinstance(body.get(field), str) or ("custom" if kind == "function" else "function") in call):
+            raise RuntimeError("Tool-call body must match its declared kind and contain a name and string payload")
         ids.add(call_id)
 
 
@@ -321,14 +364,17 @@ def parse_stream(response):
             index = part["index"]
             if type(index) is not int or index < 0:
                 raise RuntimeError("Expected a nonnegative integer tool-call index")
-            call = calls.setdefault(index, {"function": {"name": "", "arguments": ""}})
+            call = calls.setdefault(index, {})
             for key in ("id", "type"):
                 if key in part:
                     if key in call and call[key] != part[key]:
                         raise RuntimeError(f"Conflicting streamed tool-call {key}")
                     call[key] = part[key]
-            call["function"]["name"] += part.get("function", {}).get("name", "")
-            call["function"]["arguments"] += part.get("function", {}).get("arguments", "")
+            for kind, field in (("function", "arguments"), ("custom", "input")):
+                if kind in part:
+                    body = call.setdefault(kind, {"name": "", field: ""})
+                    body["name"] += part[kind].get("name", "")
+                    body[field] += part[kind].get(field, "")
         reason = choice.get("finish_reason")
         if reason is not None:
             validate_finish_reason(reason, bool(calls))
@@ -350,6 +396,11 @@ def parse_responses_completion(result):
                 raise RuntimeError("Responses function call did not complete")
             calls.append({"id": item["call_id"], "type": "function",
                           "function": {"name": item["name"], "arguments": item["arguments"]}})
+        elif item["type"] == "custom_tool_call":
+            if item.get("status", "completed") != "completed":
+                raise RuntimeError("Responses custom tool call did not complete")
+            calls.append({"id": item["call_id"], "type": "custom",
+                          "custom": {"name": item["name"], "input": item["input"]}})
     validate_tool_calls(calls)
     message = {"tool_calls": calls}
     text = "".join(
@@ -361,6 +412,57 @@ def parse_responses_completion(result):
     return message, result
 
 
+def parse_responses_stream(response):
+    events = []
+    deltas = {}
+    terminal = None
+    done = False
+    for raw in response:
+        line = raw.decode("utf-8").strip()
+        if not line.startswith("data: "):
+            continue
+        if line == "data: [DONE]":
+            if terminal is None or done:
+                raise RuntimeError("Responses [DONE] must follow one completed response")
+            done = True
+            continue
+        if done or terminal is not None:
+            raise RuntimeError("Responses event received after terminal response")
+        event = json.loads(line[6:])
+        if not isinstance(event, dict) or event.get("error"):
+            raise RuntimeError("Invalid Responses streaming event")
+        events.append(event)
+        kind = event.get("type")
+        if kind in {"error", "response.failed", "response.incomplete"}:
+            raise RuntimeError("Responses stream failed or was interrupted: " + json.dumps(event))
+        if kind == "response.completed":
+            terminal = event["response"]
+        if kind in {"response.output_text.delta", "response.function_call_arguments.delta",
+                    "response.custom_tool_call_input.delta"}:
+            index = event.get("output_index")
+            content_index = event.get("content_index", 0)
+            if type(index) is not int or index < 0 or type(content_index) is not int or content_index < 0:
+                raise RuntimeError("Invalid Responses delta index")
+            key = (index, content_index, kind)
+            deltas[key] = deltas.get(key, "") + event["delta"]
+    if terminal is None:
+        raise RuntimeError("Responses stream ended without a completed response")
+    message, result = parse_responses_completion(terminal)
+    expected = {}
+    for index, item in enumerate(result["output"]):
+        if item["type"] in {"function_call", "custom_tool_call"}:
+            custom = item["type"] == "custom_tool_call"
+            kind = "response.custom_tool_call_input.delta" if custom else "response.function_call_arguments.delta"
+            expected[index, 0, kind] = item["input" if custom else "arguments"]
+        elif item["type"] == "message":
+            for content_index, part in enumerate(item.get("content", [])):
+                if part["type"] == "output_text":
+                    expected[index, content_index, "response.output_text.delta"] = part["text"]
+    if set(deltas) - set(expected) or any(deltas.get(key, "") != value for key, value in expected.items()):
+        raise RuntimeError("Responses streamed payloads differ from the completed response")
+    return message, {"response": result, "events": events}
+
+
 def complete(endpoint, request, timeout):
     responses = "input" in request
     wire = urllib.request.Request(
@@ -370,7 +472,8 @@ def complete(endpoint, request, timeout):
     )
     with urllib.request.urlopen(wire, timeout=timeout) as response:
         if responses:
-            return parse_responses_completion(json.load(response))
+            return parse_responses_stream(response) if request["stream"] else parse_responses_completion(
+                json.load(response))
         return parse_stream(response) if request["stream"] else parse_completion(json.load(response))
 
 
@@ -452,8 +555,6 @@ def complete_failed_tool_recovery(endpoint, request, timeout, transport=complete
     final, final_evidence = transport(endpoint, recovery, timeout)
     return {
         "passed": not final.get("tool_calls") and has_python_multiply_and_test(final.get("content") or ""),
-        "callback_count": 1,
-        "tools_unchanged": recovery["tools"] == request["tools"],
         "response": {"first": first_evidence, "recovery": final_evidence},
     }
 
@@ -472,11 +573,17 @@ def complete_chat_round_trip(endpoint, request, timeout, tool_error=False, trans
     )
     continuation = copy.deepcopy(request)
     if "input" in continuation:
-        continuation["input"] = [
-            {"role": "user", "content": request["input"]},
-            {"type": "function_call", "call_id": call["id"], **call["function"]},
-            {"type": "function_call_output", "call_id": call["id"], "output": json.dumps(tool_result)},
-        ]
+        result_item = {"type": "function_call_output", "call_id": call["id"], "output": json.dumps(tool_result)}
+        if request.get("store"):
+            first_response = first_evidence["response"] if request["stream"] else first_evidence
+            continuation["previous_response_id"] = first_response["id"]
+            continuation["input"] = [result_item]
+        else:
+            continuation["input"] = [
+                {"role": "user", "content": request["input"]},
+                {"type": "function_call", "call_id": call["id"], **call["function"]},
+                result_item,
+            ]
     else:
         continuation["messages"] += [
             dict(first, role="assistant"),
@@ -487,8 +594,32 @@ def complete_chat_round_trip(endpoint, request, timeout, tool_error=False, trans
     expected = "unavailable" in content.lower() if tool_error else "Paris" in content and "18.5" in content
     return {
         "passed": bool(content) and not final.get("tool_calls") and expected and "MESSAGE\n" not in content,
-        "callback_count": 1,
-        "tools_unchanged": continuation["tools"] == request["tools"],
+        "response": {"first": first_evidence, "continuation": final_evidence},
+    }
+
+
+def complete_raw_custom_round_trip(endpoint, request, timeout, transport=complete):
+    first, first_evidence = transport(endpoint, copy.deepcopy(request), timeout)
+    calls = first.get("tool_calls") or []
+    if len(calls) != 1 or calls[0].get("type") != "custom":
+        raise RuntimeError("Expected one custom emit_text call")
+    call = calls[0]
+    if call["custom"] != {"name": "emit_text", "input": RAW_INPUT}:
+        raise RuntimeError("Custom tool input did not preserve the exact requested raw bytes")
+    continuation = copy.deepcopy(request)
+    result = "Accepted exact text. Do not call tools again; reply exactly READY."
+    if "input" in continuation:
+        first_response = first_evidence["response"] if request["stream"] else first_evidence
+        continuation["previous_response_id"] = first_response["id"]
+        continuation["input"] = [{"type": "custom_tool_call_output", "call_id": call["id"], "output": result}]
+    else:
+        continuation["messages"] += [
+            dict(first, role="assistant"),
+            {"role": "tool", "tool_call_id": call["id"], "content": result},
+        ]
+    final, final_evidence = transport(endpoint, continuation, timeout)
+    return {
+        "passed": not final.get("tool_calls") and (final.get("content") or "").strip() == "READY",
         "response": {"first": first_evidence, "continuation": final_evidence},
     }
 
@@ -650,7 +781,7 @@ def self_test():
         require("recovery_preserves_real_call_reasoning_and_error", lambda: (
             seen[1]["messages"] == original["messages"] + [
                 first, {"role": "tool", "tool_call_id": "fresh_call", "content": TOOL_FAILURE}]))
-        require("recovery_executes_exactly_one_callback", lambda: result["callback_count"] == 1 and len(seen) == 2)
+        require("recovery_makes_exactly_two_requests", lambda: len(seen) == 2)
         return result
 
     require("recovery_qualifies_final_python", lambda: recovery_round_trip({"content": python})["passed"])
@@ -693,6 +824,113 @@ def self_test():
     require("chat_rejects_internal_frame", lambda: not chat_round_trip({"content": "MESSAGE\nParis is 18.5."}))
     require("responses_accepts_weather_result", lambda: chat_round_trip(
         {"content": "Paris is 18.5 degrees."}, responses=True))
+
+    custom_call = {"id": "call_raw", "type": "custom", "custom": {"name": "emit_text", "input": RAW_INPUT}}
+    custom_message = {"tool_calls": [custom_call]}
+    require("custom_completion_preserves_raw_input", lambda: parse_completion({
+        "choices": [{"message": custom_message, "finish_reason": "tool_calls"}]})[0] == custom_message)
+    require("custom_stream_preserves_raw_input", lambda: parse_stream(stream(
+        choice({"tool_calls": [{"index": 0, "id": "call_raw", "type": "custom",
+                               "custom": {"name": "emit_", "input": RAW_INPUT[:12]}}]}),
+        choice({"tool_calls": [{"index": 0, "custom": {"name": "text", "input": RAW_INPUT[12:]}}]}),
+        choice({}, "tool_calls")))[0] == dict(custom_message, content=""))
+    require("reject_custom_json_arguments_instead_of_raw_input", lambda: parse_completion({
+        "choices": [{"message": {"tool_calls": [dict(custom_call, custom={
+            "name": "emit_text", "arguments": json.dumps(RAW_INPUT)})]}, "finish_reason": "tool_calls"}]}), rejects=True)
+
+    response = {
+        "id": "resp_first", "status": "completed", "error": None,
+        "output": [{"type": "custom_tool_call", "call_id": "call_raw", "name": "emit_text", "input": RAW_INPUT}],
+    }
+    delta = {"type": "response.custom_tool_call_input.delta", "output_index": 0, "delta": RAW_INPUT}
+    completed = {"type": "response.completed", "response": response}
+    require("responses_custom_json_preserves_raw_input", lambda: (
+        parse_responses_completion(response)[0] == custom_message))
+    require("responses_custom_sse_preserves_raw_input", lambda: (
+        parse_responses_stream(stream(delta, completed, done=False))[0] == custom_message))
+    for kind, field, content in (
+        ("function_call", "arguments", '{"city":"Paris"}'),
+        ("message", "text", "READY"),
+    ):
+        item = (
+            {"type": kind, "content": [{"type": "output_text", "text": content}]} if kind == "message" else
+            {"type": kind, "status": "completed", "call_id": "call_lookup", "name": "lookup", field: content}
+        )
+        final = dict(response, output=[item])
+        event_type = "response.output_text.delta" if kind == "message" else "response.function_call_arguments.delta"
+        require("responses_sse_assembles_" + kind, lambda f=final, t=event_type, c=content: (
+            parse_responses_stream(stream(
+                {"type": t, "output_index": 0, "delta": c[:3]},
+                {"type": t, "output_index": 0, "delta": c[3:]},
+                {"type": "response.completed", "response": f}, done=False))[1]["response"] == f))
+    for name, events in {
+        "missing_terminal": (delta,),
+        "interrupted": ({"type": "response.incomplete", "response": dict(response, status="incomplete")},),
+        "error_event": ({"type": "error", "message": "failed"},),
+        "duplicate_terminal": (delta, completed, completed),
+        "mismatched_streamed_input": (dict(delta, delta=RAW_INPUT + "\n"), completed),
+        "missing_streamed_input": (completed,),
+        "failed_terminal": (delta, dict(completed, response=dict(response, status="failed"))),
+    }.items():
+        require("responses_reject_" + name, lambda es=events: parse_responses_stream(
+            stream(*es, done=False)), rejects=True)
+
+    for responses in (False, True):
+        for streaming in (False, True):
+            case = RESPONSES_RAW_CUSTOM_ROUND_TRIP if responses else RAW_CUSTOM_ROUND_TRIP
+            request = dict(next(source for name, source, _, _ in cases() if name == case),
+                           model="offline-model", stream=streaming)
+            original = copy.deepcopy(request)
+            seen = []
+
+            def raw_transport(endpoint, body, timeout):
+                seen.append(copy.deepcopy(body))
+                if len(seen) == 1:
+                    return custom_message, {"response": response} if streaming else response
+                return {"content": "READY"}, {}
+
+            result = complete_raw_custom_round_trip("offline-endpoint", request, 1, raw_transport)
+            suffix = f"_{responses}_{streaming}"
+            require("raw_round_trip_preserves_request_and_tools" + suffix, lambda: (
+                result["passed"] and request == original and len(seen) == 2
+                and seen[0]["tools"] == seen[1]["tools"] == request["tools"]
+                and "tool_choice" not in seen[1]))
+            if responses:
+                require("raw_stored_round_trip_uses_call_and_response_ids" + suffix, lambda: (
+                    seen[1]["previous_response_id"] == "resp_first"
+                    and len(seen[1]["input"]) == 1
+                    and seen[1]["input"][0]["type"] == "custom_tool_call_output"
+                    and seen[1]["input"][0]["call_id"] == "call_raw"))
+            else:
+                require("raw_chat_round_trip_replays_exact_input" + suffix, lambda: (
+                    seen[1]["messages"][-2]["tool_calls"] == [custom_call]
+                    and seen[1]["messages"][-1]["tool_call_id"] == "call_raw"))
+
+    raw_request = dict(next(source for name, source, _, _ in cases() if name == RAW_CUSTOM_ROUND_TRIP), stream=False)
+    require("raw_round_trip_rejects_reencoded_input", lambda: complete_raw_custom_round_trip(
+        "offline-endpoint", raw_request, 1, lambda *_: (
+            {"tool_calls": [dict(custom_call, custom={"name": "emit_text", "input": json.dumps(RAW_INPUT)})]}, {})),
+        rejects=True)
+    require("raw_round_trip_rejects_repeated_call", lambda: not complete_raw_custom_round_trip(
+        "offline-endpoint", raw_request, 1, lambda *_: (custom_message, {}))["passed"])
+
+    for streaming in (False, True):
+        request = dict(next(source for name, source, _, _ in cases() if name == RESPONSES_STORED_ROUND_TRIP),
+                       model="offline-model", stream=streaming)
+        seen = []
+
+        def stored_transport(endpoint, body, timeout):
+            seen.append(copy.deepcopy(body))
+            if len(seen) == 1:
+                return tool, {"response": {"id": "resp_first"}} if streaming else {"id": "resp_first"}
+            return {"content": "Paris is 18.5 degrees."}, {}
+
+        result = complete_chat_round_trip("offline-endpoint", request, 1, transport=stored_transport)
+        require("stored_function_round_trip_correlates_ids_" + str(streaming), lambda: (
+            result["passed"] and seen[1]["previous_response_id"] == "resp_first"
+            and len(seen[1]["input"]) == 1 and seen[1]["input"][0]["call_id"] == tool_call["id"]
+            and seen[1]["input"][0]["type"] == "function_call_output"
+            and seen[1]["tools"] == request["tools"]))
     passed = all(checks.values())
     print(json.dumps({"self_test_passed": passed, "endpoint_qualification_performed": False,
                       "checks": checks}, indent=2))
@@ -717,17 +955,22 @@ def main():
         parser.error("Unknown or empty case selection")
     args.output_dir.mkdir(parents=True, exist_ok=False)
     results = []
+    summary = {"qualified": False, "completed": False, "results": results}
+    write_json(args.output_dir / "summary.json", summary)
     for name, source, expected_calls, expected_text in selected:
-        for stream in ((False,) if "input" in source else (False, True)):
+        for stream in (False, True):
             request = dict(source, model=args.model, stream=stream)
             result = {"case": name, "stream": stream, "passed": False}
             start = time.perf_counter()
             try:
                 if name == FAILED_TOOL_RECOVERY:
                     result.update(complete_failed_tool_recovery(args.endpoint, request, args.timeout_seconds))
-                elif name in (CHAT_ROUND_TRIP, CHAT_TOOL_ERROR, RESPONSES_CHAT_ROUND_TRIP):
+                elif name in (CHAT_ROUND_TRIP, CHAT_TOOL_ERROR, RESPONSES_CHAT_ROUND_TRIP,
+                              RESPONSES_STORED_ROUND_TRIP):
                     result.update(complete_chat_round_trip(
                         args.endpoint, request, args.timeout_seconds, name == CHAT_TOOL_ERROR))
+                elif name in (RAW_CUSTOM_ROUND_TRIP, RESPONSES_RAW_CUSTOM_ROUND_TRIP):
+                    result.update(complete_raw_custom_round_trip(args.endpoint, request, args.timeout_seconds))
                 else:
                     message, evidence = complete(args.endpoint, request, args.timeout_seconds)
                     calls = message.get("tool_calls") or []
@@ -748,9 +991,10 @@ def main():
                 json.dumps({"request": request, **result}, indent=2), encoding="utf-8",
             )
             results.append({key: value for key, value in result.items() if key != "response"})
+            write_json(args.output_dir / "summary.json", summary)
             print(json.dumps(results[-1]), flush=True)
-    summary = {"qualified": all(result["passed"] for result in results), "results": results}
-    (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    summary.update(qualified=all(result["passed"] for result in results), completed=True)
+    write_json(args.output_dir / "summary.json", summary)
     return 0 if summary["qualified"] else 1
 
 
