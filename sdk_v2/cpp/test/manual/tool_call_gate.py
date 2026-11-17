@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.request
 
+from coding_agent_gate import write_json
 
 FAILED_TOOL_RECOVERY = "failed_tool_recovery_auto"
 CHAT_ROUND_TRIP = "chat_function_round_trip"
@@ -554,8 +555,6 @@ def complete_failed_tool_recovery(endpoint, request, timeout, transport=complete
     final, final_evidence = transport(endpoint, recovery, timeout)
     return {
         "passed": not final.get("tool_calls") and has_python_multiply_and_test(final.get("content") or ""),
-        "callback_count": 1,
-        "tools_unchanged": recovery["tools"] == request["tools"],
         "response": {"first": first_evidence, "recovery": final_evidence},
     }
 
@@ -595,8 +594,6 @@ def complete_chat_round_trip(endpoint, request, timeout, tool_error=False, trans
     expected = "unavailable" in content.lower() if tool_error else "Paris" in content and "18.5" in content
     return {
         "passed": bool(content) and not final.get("tool_calls") and expected and "MESSAGE\n" not in content,
-        "callback_count": 1,
-        "tools_unchanged": continuation["tools"] == request["tools"],
         "response": {"first": first_evidence, "continuation": final_evidence},
     }
 
@@ -623,8 +620,6 @@ def complete_raw_custom_round_trip(endpoint, request, timeout, transport=complet
     final, final_evidence = transport(endpoint, continuation, timeout)
     return {
         "passed": not final.get("tool_calls") and (final.get("content") or "").strip() == "READY",
-        "callback_count": 1,
-        "tools_unchanged": continuation["tools"] == request["tools"],
         "response": {"first": first_evidence, "continuation": final_evidence},
     }
 
@@ -786,7 +781,7 @@ def self_test():
         require("recovery_preserves_real_call_reasoning_and_error", lambda: (
             seen[1]["messages"] == original["messages"] + [
                 first, {"role": "tool", "tool_call_id": "fresh_call", "content": TOOL_FAILURE}]))
-        require("recovery_executes_exactly_one_callback", lambda: result["callback_count"] == 1 and len(seen) == 2)
+        require("recovery_makes_exactly_two_requests", lambda: len(seen) == 2)
         return result
 
     require("recovery_qualifies_final_python", lambda: recovery_round_trip({"content": python})["passed"])
@@ -960,6 +955,8 @@ def main():
         parser.error("Unknown or empty case selection")
     args.output_dir.mkdir(parents=True, exist_ok=False)
     results = []
+    summary = {"qualified": False, "completed": False, "results": results}
+    write_json(args.output_dir / "summary.json", summary)
     for name, source, expected_calls, expected_text in selected:
         for stream in (False, True):
             request = dict(source, model=args.model, stream=stream)
@@ -994,9 +991,10 @@ def main():
                 json.dumps({"request": request, **result}, indent=2), encoding="utf-8",
             )
             results.append({key: value for key, value in result.items() if key != "response"})
+            write_json(args.output_dir / "summary.json", summary)
             print(json.dumps(results[-1]), flush=True)
-    summary = {"qualified": all(result["passed"] for result in results), "results": results}
-    (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    summary.update(qualified=all(result["passed"] for result in results), completed=True)
+    write_json(args.output_dir / "summary.json", summary)
     return 0 if summary["qualified"] else 1
 
 

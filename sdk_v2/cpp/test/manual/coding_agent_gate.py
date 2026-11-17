@@ -192,7 +192,12 @@ sys.exit(2)
 
 
 def write_json(path: Path, value: object) -> None:
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        temporary.write_text(json.dumps(value, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def digest(data: bytes) -> str:
@@ -312,6 +317,8 @@ def isolated_environment(run: Path, model: str, prompt_tokens: int, output_token
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_TERMINAL_PROMPT": "0",
     })
+    if "FOUNDRY_GATE_PROCESS_TREE_DIR" in os.environ:
+        env["FOUNDRY_GATE_PROCESS_TREE_DIR"] = os.environ["FOUNDRY_GATE_PROCESS_TREE_DIR"]
     return env
 
 
@@ -321,7 +328,7 @@ class ProcessTree:
     def __init__(self) -> None:
         self.process: subprocess.Popen | None = None
         self.job = None
-        self.shared_group = os.name != "nt" and os.environ.get("FOUNDRY_GATE_SHARED_PROCESS_GROUP") == "1"
+        self.registration: Path | None = None
         if os.name == "nt":
             from ctypes import wintypes
 
@@ -363,20 +370,24 @@ class ProcessTree:
     def start(self, command: list[str], cwd: Path, env: dict, stdout, stderr) -> subprocess.Popen:
         self.process = subprocess.Popen(
             command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-            start_new_session=os.name != "nt" and not self.shared_group,
+            start_new_session=os.name != "nt",
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         )
         if self.job and not self.kernel.AssignProcessToJobObject(self.job, int(self.process._handle)):
             self.process.kill()
             self.process.wait()
             raise RuntimeError("process_tree_assignment_failed")
+        registry = env.get("FOUNDRY_GATE_PROCESS_TREE_DIR")
+        if os.name != "nt" and registry:
+            self.registration = Path(registry) / str(self.process.pid)
+            self.registration.touch(exist_ok=False)
         return self.process
 
     def close(self) -> None:
         if self.job:
             self.kernel.CloseHandle(self.job)
             self.job = None
-        elif self.process and os.name != "nt" and not self.shared_group:
+        elif self.process and os.name != "nt":
             try:
                 os.killpg(self.process.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -385,6 +396,8 @@ class ProcessTree:
             if self.process.poll() is None:
                 self.process.kill()
             self.process.wait(timeout=10)
+        if self.registration:
+            self.registration.unlink(missing_ok=True)
 
 
 def run_process(command: list[str], cwd: Path, env: dict, prefix: Path, deadline: float,
