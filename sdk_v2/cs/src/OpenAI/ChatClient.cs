@@ -117,7 +117,9 @@ public class OpenAIChatClient
         return NativeRequestRunner.RunAsync(
             _model,
             chatRequestJson,
-            json => JsonSerializer.Deserialize(json, JsonSerializationContext.Default.ChatCompletionCreateResponse)
+            json => JsonSerializer.Deserialize(
+                        json.SanitizeMalformedToolCalls(_logger),
+                        JsonSerializationContext.Default.ChatCompletionCreateResponse)
                     ?? throw new FoundryLocalException("Failed to deserialize chat completion response."),
             _logger,
             ct);
@@ -135,7 +137,9 @@ public class OpenAIChatClient
         return NativeRequestRunner.RunStreamingAsync<ChatCompletionCreateResponse>(
             _model,
             chatRequestJson,
-            json => JsonSerializer.Deserialize(json, JsonSerializationContext.Default.ChatCompletionCreateResponse),
+            json => JsonSerializer.Deserialize(
+                json.SanitizeMalformedToolCalls(_logger),
+                JsonSerializationContext.Default.ChatCompletionCreateResponse),
             _logger,
             "Error processing streaming chat completion callback data.",
             "Error executing streaming chat completion.",

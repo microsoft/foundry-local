@@ -8,6 +8,7 @@ namespace Microsoft.AI.Foundry.Local.OpenAI;
 
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 using Betalgo.Ranul.OpenAI.ObjectModels.RequestModels;
@@ -90,7 +91,9 @@ internal static class ChatCompletionsRequestResponseExtensions
 
     internal static ChatCompletionCreateResponse ToChatCompletion(this string responseData, ILogger logger)
     {
-        var output = JsonSerializer.Deserialize(responseData, JsonSerializationContext.Default.ChatCompletionCreateResponse);
+        var output = JsonSerializer.Deserialize(
+            responseData.SanitizeMalformedToolCalls(logger),
+            JsonSerializationContext.Default.ChatCompletionCreateResponse);
         if (output == null)
         {
             logger.LogError("Failed to deserialize chat completion response: {ResponseData}", responseData);
@@ -98,5 +101,71 @@ internal static class ChatCompletionsRequestResponseExtensions
         }
 
         return output;
+    }
+
+    internal static string SanitizeMalformedToolCalls(this string responseData, ILogger logger)
+    {
+        var payload = JsonNode.Parse(responseData);
+        if (payload is not JsonObject root ||
+            root["object"] is not JsonValue objectType ||
+            !objectType.TryGetValue<string>(out var responseType) ||
+            responseType != "chat.completion" ||
+            root["choices"] is not JsonArray choices)
+        {
+            return responseData;
+        }
+
+        var changed = false;
+        foreach (var choice in choices)
+        {
+            if (choice is not JsonObject choiceObject ||
+                choiceObject["message"] is not JsonObject message ||
+                message["tool_calls"] is not JsonArray toolCalls)
+            {
+                continue;
+            }
+
+            var droppedMalformedCall = false;
+            for (var index = toolCalls.Count - 1; index >= 0; index--)
+            {
+                if (IsValidToolCall(toolCalls[index]))
+                {
+                    continue;
+                }
+
+                logger.LogWarning("Dropping malformed tool call from Foundry Local response");
+                toolCalls.RemoveAt(index);
+                droppedMalformedCall = true;
+                changed = true;
+            }
+
+            if (droppedMalformedCall && toolCalls.Count == 0)
+            {
+                message.Remove("tool_calls");
+            }
+        }
+
+        return changed ? root.ToJsonString() : responseData;
+    }
+
+    private static bool IsValidToolCall(JsonNode? toolCall)
+    {
+        if (toolCall is not JsonObject call ||
+            call["type"] is not JsonValue callType ||
+            !callType.TryGetValue<string>(out var type))
+        {
+            return false;
+        }
+
+        if (type == "custom")
+        {
+            return call["custom"] is JsonObject;
+        }
+
+        return type == "function" &&
+               call["function"] is JsonObject function &&
+               function["name"] is JsonValue name &&
+               name.TryGetValue<string>(out var functionName) &&
+               !string.IsNullOrEmpty(functionName);
     }
 }

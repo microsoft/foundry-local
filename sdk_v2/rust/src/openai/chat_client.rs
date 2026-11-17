@@ -222,8 +222,7 @@ impl ChatClient {
 
         let raw = crate::detail::session::run_openai_json(model, request_json).await?;
 
-        let parsed: CreateChatCompletionResponse = serde_json::from_str(&raw)?;
-        Ok(parsed)
+        parse_chat_completion_response(&raw)
     }
 
     /// Perform a streaming chat completion, returning a [`ChatCompletionStream`].
@@ -275,6 +274,49 @@ impl ChatClient {
         }
 
         Ok(Value::Object(map))
+    }
+}
+
+fn parse_chat_completion_response(raw: &str) -> Result<CreateChatCompletionResponse> {
+    let mut payload: Value = serde_json::from_str(raw)?;
+    drop_malformed_tool_calls(&mut payload);
+    Ok(serde_json::from_value(payload)?)
+}
+
+fn drop_malformed_tool_calls(payload: &mut Value) {
+    let Some(choices) = payload.get_mut("choices").and_then(Value::as_array_mut) else {
+        return;
+    };
+
+    for choice in choices {
+        let Some(message) = choice.get_mut("message").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let remove_tool_calls = {
+            let Some(tool_calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            let original_len = tool_calls.len();
+            tool_calls.retain(is_valid_tool_call);
+            tool_calls.len() != original_len && tool_calls.is_empty()
+        };
+        if remove_tool_calls {
+            message.remove("tool_calls");
+        }
+    }
+}
+
+fn is_valid_tool_call(tool_call: &Value) -> bool {
+    match tool_call.get("type").and_then(Value::as_str) {
+        Some("function") => tool_call
+            .get("function")
+            .and_then(Value::as_object)
+            .and_then(|function| function.get("name"))
+            .and_then(Value::as_str)
+            .is_some_and(|name| !name.is_empty()),
+        Some("custom") => tool_call.get("custom_tool").is_some_and(Value::is_object),
+        _ => false,
     }
 }
 
@@ -395,5 +437,100 @@ mod tests {
         });
         assert_eq!(v["metadata"]["top_k"], "40");
         assert_eq!(v["metadata"]["random_seed"], "7");
+    }
+
+    #[test]
+    fn malformed_calls_are_dropped_while_valid_function_and_custom_calls_survive() {
+        let raw = json!({
+            "id": "chatcmpl-x",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "smollm3-3b",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "a", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+                        {"id": "b", "type": "function", "function": {"arguments": "null"}},
+                        {"id": "c", "type": "custom", "custom_tool": {"name": "lookup", "input": "city"}}
+                    ]
+                }
+            }]
+        });
+
+        let parsed = parse_chat_completion_response(&raw.to_string()).unwrap();
+        let value = serde_json::to_value(parsed).unwrap();
+        let calls = value["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(calls[1]["type"], "custom");
+    }
+
+    #[test]
+    fn all_malformed_calls_are_removed_without_changing_finish_reason() {
+        let raw = json!({
+            "id": "chatcmpl-x",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "smollm3-3b",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "b", "type": "function", "function": {"arguments": "null"}}
+                    ]
+                }
+            }]
+        });
+
+        let parsed = parse_chat_completion_response(&raw.to_string()).unwrap();
+        let value = serde_json::to_value(parsed).unwrap();
+        let choice = &value["choices"][0];
+
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert!(choice["message"].get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn streaming_normalization_preserves_partial_tool_call_fragments() {
+        let chunk = json!({
+            "id": "chatcmpl-x",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "smollm3-3b",
+            "choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "type": "function",
+                        "function": {"arguments": "{"}
+                    }]
+                }
+            }]
+        });
+
+        let normalized = normalize_chat_chunk(chunk.to_string()).unwrap();
+        let parsed: CreateChatCompletionStreamResponse = serde_json::from_str(&normalized).unwrap();
+
+        assert_eq!(
+            parsed.choices[0].delta.tool_calls.as_ref().unwrap()[0]
+                .function
+                .as_ref()
+                .unwrap()
+                .arguments
+                .as_deref(),
+            Some("{")
+        );
     }
 }
