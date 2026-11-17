@@ -16,16 +16,12 @@ std::string NormalizeModelPath(std::string_view path);
 /// Compare normalized artifact paths. Windows matching folds ASCII letters only; other UTF-8 bytes must match.
 bool ModelPathsEqual(std::string_view left, std::string_view right);
 
-/// Returns true if `candidate` resolves to a path inside (or equal to) `root`.
-/// Uses fl::platform::GetWeaklyCanonicalPath so the paths need not exist on
-/// disk. This is used to defend against path-traversal where untrusted input
-/// contains `..` segments or absolute paths that would escape the destination
-/// directory.
-bool IsPathWithinDirectory(const std::filesystem::path& candidate,
-                           const std::filesystem::path& root);
-
-/// Like IsPathWithinDirectory, but returns nullopt when either path cannot be resolved.
+/// Returns containment, or nullopt if either path cannot be resolved. Paths need not exist on disk.
 std::optional<bool> TryIsPathWithinDirectory(const std::filesystem::path& candidate,
                                              const std::filesystem::path& root);
+
+/// Returns true if `candidate` resolves inside (or equal to) `root`; returns false on resolution errors.
+bool IsPathWithinDirectory(const std::filesystem::path& candidate,
+                           const std::filesystem::path& root);
 
 }  // namespace fl
