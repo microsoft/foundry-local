@@ -9,3 +9,5 @@ deterministically unloads and closes everything.
 python -m pip install -r requirements.txt
 python src/app.py
 ```
+
+<!-- ci dependency resolution check -->
