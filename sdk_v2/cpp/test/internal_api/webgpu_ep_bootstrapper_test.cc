@@ -9,12 +9,17 @@
 #include "logger.h"
 #include "util/scope_guard.h"
 #include "util/utf8_path.h"
+#include "utils.h"
 #include "utils/scoped_environment_variable.h"
 #include "utils/temp_path.h"
 
+#include <foundry_local/foundry_local_cpp.h>
 #include <gtest/gtest.h>
 #include <onnxruntime_c_api.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -100,6 +105,64 @@ struct BuiltInEpInventory {
 };
 
 }  // namespace
+
+#ifdef _WIN32
+TEST(WebGpuManagerLifecycleTest, ReleasesAndRecreatesAfterModelLoad) {
+  const auto provider_path = Utils::GetPathEnv(kOverrideEnv);
+  if (!provider_path || provider_path->empty()) {
+    GTEST_SKIP() << "Set FOUNDRY_LOCAL_WEBGPU_EP_LIBRARY to a local WebGPU provider to run this test";
+  }
+
+  ASSERT_TRUE(std::filesystem::is_regular_file(PathFromUtf8(*provider_path))) << *provider_path;
+  const auto model_path = PathFromUtf8(FOUNDRY_LOCAL_TEST_DATA_DIR) / "tiny-random-gpt2-fp32-1";
+  ASSERT_TRUE(std::filesystem::exists(model_path / "genai_config.json"));
+
+  static std::atomic<uint64_t> sequence{0};
+  const auto scratch = PathFromUtf8(FOUNDRY_LOCAL_TEST_SCRATCH_DIR);
+  ASSERT_TRUE(scratch.is_absolute());
+  std::filesystem::create_directories(scratch);
+  ASSERT_FALSE(std::filesystem::is_symlink(scratch));
+  std::filesystem::path root;
+  do {
+    root = scratch / ("webgpu-lifecycle-" + std::to_string(test::CurrentPid()) + "-" +
+                      std::to_string(sequence.fetch_add(1)));
+  } while (!std::filesystem::create_directory(root));
+
+  ScopeGuard cleanup([&]() noexcept {
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+  });
+
+  for (const bool unload_before_release : {false, true}) {
+    SCOPED_TRACE(unload_before_release ? "explicit unload" : "manager unload");
+    const auto cycle_dir = root / (unload_before_release ? "explicit" : "manager");
+    foundry_local::Configuration config("webgpu-lifecycle-test");
+    config.SetAppDataDir(PathToUtf8(cycle_dir / "app"))
+        .SetModelCacheDir(PathToUtf8(cycle_dir / "models"))
+        .SetDisableNonessentialTelemetry(true);
+    foundry_local::Manager manager(std::move(config));
+    manager.DownloadAndRegisterEps({"WebGpuExecutionProvider"});
+    const auto eps = manager.GetDiscoverableEps();
+    ASSERT_TRUE(std::any_of(eps.begin(), eps.end(), [](const auto& ep) {
+      return ep.name == "WebGpuExecutionProvider" && ep.is_registered;
+    }));
+
+    foundry_local::ModelInfo metadata;
+    metadata.SetStringProperty(FOUNDRY_LOCAL_MODEL_PROP_TASK_STR, "chat-completion")
+        .SetStringProperty(FOUNDRY_LOCAL_MODEL_PROP_DEVICE_TYPE_STR, "GPU")
+        .SetStringProperty(FOUNDRY_LOCAL_MODEL_PROP_EP_STR, "WebGPU");
+    auto model = manager.GetCatalog(FOUNDRY_LOCAL_CATALOG_LOCAL)
+                     .RegisterModel(PathToUtf8(model_path), "webgpu-lifecycle:1", metadata);
+    ASSERT_NE(model, nullptr);
+    model->Load();
+    ASSERT_TRUE(model->IsLoaded());
+    if (unload_before_release) {
+      model->Unload();
+      EXPECT_FALSE(model->IsLoaded());
+    }
+  }
+}
+#endif
 
 TEST(BuiltInWebGpuEpBootstrapperTest, DiscoveryAndRepeatedRegistrationUseBuiltInProviderWithoutInstalling) {
   BuiltInEpInventory inventory;
