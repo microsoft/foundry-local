@@ -30,7 +30,7 @@ class LocalModelCatalog final : public BaseModelCatalog {
   };
 
  protected:
-  std::vector<Model> FetchModels() const override;
+  std::vector<Model> FetchModels(const VariantPolicy&) const override;
   bool IsAuthoritativeSnapshot() const override { return true; }
 
  private:

@@ -11,6 +11,7 @@
 #include "util/path_safety.h"
 #include "util/scope_guard.h"
 #include "util/string_utils.h"
+#include "util/utf8_path.h"
 #include "utils.h"
 
 #include <foundry_local/foundry_local_c.h>
@@ -29,6 +30,16 @@ void RequireSelectedArtifact(std::string_view path, std::optional<std::string_vi
   if (expected && (path.empty() || expected->empty() ? path != *expected : !ModelPathsEqual(path, *expected))) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model artifact changed; refresh the catalog selection");
   }
+}
+
+bool SameArtifactMetadata(const ModelInfo& current, ModelInfo incoming) {
+  if (const auto* bytes = current.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT)) {
+    incoming.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = *bytes;
+  } else {
+    incoming.int_properties.erase(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  }
+
+  return current == incoming;
 }
 
 // ---------------------------------------------------------------------------
@@ -144,12 +155,16 @@ Model::Model(ModelInfo info,
              DownloadManager& download_manager,
              ModelLoadManager& model_load_manager,
              bool external_registration)
-    : info_(std::make_unique<const ModelInfo>(std::move(info))),
+    : info_(std::move(info)),
       cached_(!local_path.empty()),
       local_path_(std::move(local_path)),
       external_registration_(external_registration),
       download_manager_(&download_manager),
-      model_load_manager_(&model_load_manager) {}
+      model_load_manager_(&model_load_manager) {
+  if (const auto* bytes = info_->GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT)) {
+    minimum_vram_bytes_ = *bytes;
+  }
+}
 
 Model::Model(ContainerTag, Model first_variant) {
   if (!first_variant.info_) {
@@ -161,7 +176,8 @@ Model::Model(ContainerTag, Model first_variant) {
 }
 
 Model::Model(Model&& other) noexcept
-    : info_(std::move(other.info_)),
+  : info_(std::move(other.info_)),
+      minimum_vram_bytes_(other.minimum_vram_bytes_),
       cached_(other.cached_.load()),
       active_(other.active_.load()),
       local_path_(std::move(other.local_path_)),
@@ -171,6 +187,7 @@ Model::Model(Model&& other) noexcept
       model_load_manager_(other.model_load_manager_),
       variants_(std::move(other.variants_)),
       retired_variants_(std::move(other.retired_variants_)),
+      catalog_visible_(other.catalog_visible_.load()),
       selected_variant_(other.selected_variant_.load(std::memory_order_relaxed)),
       selection_is_explicit_(other.selection_is_explicit_),
       has_eligible_default_variant_(other.has_eligible_default_variant_),
@@ -186,6 +203,7 @@ Model::Model(Model&& other) noexcept
 Model& Model::operator=(Model&& other) noexcept {
   if (this != &other) {
     info_ = std::move(other.info_);
+    minimum_vram_bytes_ = other.minimum_vram_bytes_;
     cached_.store(other.cached_.load());
     active_.store(other.active_.load());
     local_path_ = std::move(other.local_path_);
@@ -195,6 +213,7 @@ Model& Model::operator=(Model&& other) noexcept {
     model_load_manager_ = other.model_load_manager_;
     variants_ = std::move(other.variants_);
     retired_variants_ = std::move(other.retired_variants_);
+    catalog_visible_.store(other.catalog_visible_.load());
     selected_variant_.store(other.selected_variant_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     selection_is_explicit_ = other.selection_is_explicit_;
     has_eligible_default_variant_ = other.has_eligible_default_variant_;
@@ -275,9 +294,11 @@ bool Model::TryReconcileVariants(Model& incoming) {
 
   for (auto current = variants_.begin(); current != variants_.end();) {
     const auto match = std::find_if(incoming.variants_.begin(), incoming.variants_.end(), [&](const auto& candidate) {
-      return (*current)->Info() == candidate->Info() && (*current)->LocalPath() == candidate->LocalPath();
+      return (*current)->Id() == candidate->Id() && (*current)->LocalPath() == candidate->LocalPath() &&
+             SameArtifactMetadata((*current)->Info(), candidate->Info());
     });
     if (match != incoming.variants_.end()) {
+      (*current)->UpdateCapacityRequirement((*match)->CapacityInfoSnapshot());
       incoming.variants_.erase(match);
       ++current;
       continue;
@@ -326,7 +347,7 @@ bool Model::TryDeactivateForRefresh() {
   if (!lifecycle_lock.owns_lock()) {
     return false;
   }
-  for (const auto* variant : Variants()) {
+  for (const auto* variant : Variants(/*include_hidden=*/true)) {
     if (variant->HasPreservedLoadedSelection() || variant->IsLoaded() || variant->active_downloads_.load() != 0) {
       return false;
     }
@@ -517,13 +538,53 @@ const ModelInfo& Model::Info() const {
   return *info_;
 }
 
-std::vector<Model*> Model::Variants() const {
+void Model::UpdateVariantVisibility(const std::function<bool(const Model&)>& is_visible) {
+  std::lock_guard lock(state_mutex_);
+  for (auto& variant : variants_) {
+    variant->catalog_visible_.store(!is_visible || is_visible(*variant));
+  }
+}
+
+std::optional<uint64_t> Model::MinimumVramBytes() const {
+  if (const auto* selected = selected_variant_.load(std::memory_order_acquire)) {
+    return selected->MinimumVramBytes();
+  }
+
+  std::lock_guard lock(state_mutex_);
+  return minimum_vram_bytes_ && *minimum_vram_bytes_ >= 0
+             ? std::optional<uint64_t>(static_cast<uint64_t>(*minimum_vram_bytes_)) : std::nullopt;
+}
+
+ModelInfo Model::CapacityInfoSnapshot() const {
+  if (const auto* selected = selected_variant_.load(std::memory_order_acquire)) {
+    return selected->CapacityInfoSnapshot();
+  }
+
+  std::lock_guard lock(state_mutex_);
+  return CapacityInfoSnapshotLocked();
+}
+
+ModelInfo Model::CapacityInfoSnapshotLocked() const {
+  auto info = Info();
+  if (minimum_vram_bytes_) {
+    info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = *minimum_vram_bytes_;
+  } else {
+    info.int_properties.erase(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  }
+
+  return info;
+}
+
+std::vector<Model*> Model::Variants(bool include_hidden) const {
   std::lock_guard<std::mutex> lock(state_mutex_);
 
   std::vector<Model*> result;
   if (IsContainer()) {
     result.reserve(variants_.size());
     for (auto& v : variants_) {
+      if (!include_hidden && !v->catalog_visible_.load()) {
+        continue;
+      }
       // const_cast: the *set* of variants is fixed (this method is const), but each
       // variant is independently mutable. See header.
       result.push_back(const_cast<Model*>(v.get()));
@@ -542,9 +603,10 @@ bool Model::IsCached() const {
 
   if (external_registration_) {
     std::error_code ec;
-    return std::filesystem::is_directory(local_path_, ec) &&
-           (std::filesystem::is_regular_file(std::filesystem::path(local_path_) / "genai_config.json", ec) ||
-            std::filesystem::is_regular_file(std::filesystem::path(local_path_) / "component_manifest.json", ec));
+    const auto path = PathFromUtf8(local_path_);
+    return std::filesystem::is_directory(path, ec) &&
+           (std::filesystem::is_regular_file(path / "genai_config.json", ec) ||
+            std::filesystem::is_regular_file(path / "component_manifest.json", ec));
   }
 
   return active_ && cached_;
@@ -702,10 +764,11 @@ Model Model::CaptureExecutionModel(std::unique_ptr<LoadedSelectionReservation>* 
   }
 
   std::lock_guard state_lock(state_mutex_);
-  Model snapshot(*info_, local_path_, *download_manager_, *model_load_manager_, external_registration_);
+  const auto info = CapacityInfoSnapshotLocked();
+  Model snapshot(info, local_path_, *download_manager_, *model_load_manager_, external_registration_);
   snapshot.cached_.store(cached_.load(std::memory_order_acquire), std::memory_order_release);
   if (reservation) {
-    *reservation = model_load_manager_->ReserveLoadedSelection(info_->model_id, local_path_);
+    *reservation = model_load_manager_->ReserveLoadedSelection(info.model_id, local_path_);
   }
   return snapshot;
 }
@@ -724,6 +787,21 @@ void Model::UpdateCachedState(std::string local_path) {
 
   local_path_ = std::move(local_path);
   cached_.store(!local_path_.empty(), std::memory_order_release);
+}
+
+void Model::UpdateCapacityRequirement(const ModelInfo& info) {
+  std::lock_guard state_lock(state_mutex_);
+  if (!active_ || external_registration_) {
+    return;
+  }
+
+  const auto& current = Info();
+  if (current.model_id != info.model_id) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "capacity requirement refresh requires the same model ID");
+  }
+
+  const auto* requirement = info.GetPropertyInt(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT);
+  minimum_vram_bytes_ = requirement ? std::optional<int64_t>(*requirement) : std::nullopt;
 }
 
 void Model::RefreshCachedState() {
@@ -747,7 +825,7 @@ void Model::RefreshCachedState() {
     }
   }
 
-  auto path = download_manager_->GetCompletedModelCachePath(*info_);
+  auto path = download_manager_->GetCompletedModelCachePath(Info());
   std::lock_guard state_lock(state_mutex_);
   local_path_ = std::move(path);
   cached_.store(!local_path_.empty(), std::memory_order_release);
@@ -817,7 +895,7 @@ void Model::Load(ExecutionProvider ep, std::optional<std::string_view> expected_
         *this, [&] { lifecycle_lock.unlock(); });
     return;
   }
-  auto result = model_load_manager_->LoadModel(path, Info().model_id, ep);
+  auto result = model_load_manager_->LoadModel(path, info.model_id, ep);
 
   if (result.status == ModelLoadManager::LoadStatus::kModelNotFound) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "model not found at path: " + path);
@@ -882,7 +960,7 @@ void Model::RemoveFromCache(std::optional<std::string_view> expected_path) {
 void Model::Deactivate() {
   active_.store(false);
   if (IsContainer()) {
-    for (auto* variant : Variants()) {
+    for (auto* variant : Variants(/*include_hidden=*/true)) {
       variant->Deactivate();
     }
   }

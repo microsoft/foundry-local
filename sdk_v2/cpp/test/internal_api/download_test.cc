@@ -25,6 +25,7 @@
 #include "test_model_cache.h"
 #include "util/path_safety.h"
 #include "util/region_fallback.h"
+#include "util/utf8_path.h"
 #include <foundry_local/foundry_local_c.h>
 #include <nlohmann/json.hpp>
 #include <gtest/gtest.h>
@@ -257,6 +258,12 @@ class AllDevicesEpDetector : public IEpDetector {
         {"GPU", {"CUDAExecutionProvider"}},
         {"NPU", {"QNNExecutionProvider"}},
     };
+  }
+
+  std::vector<ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}},
+            {"CUDAExecutionProvider", 0, "GPU", {}},
+            {"QNNExecutionProvider", 0, "NPU", {}}};
   }
 };
 
@@ -1214,6 +1221,28 @@ TEST_F(ModelCacheRemovalTest, RejectsLoadedSiblingRevisionForCachedAndUncachedHa
       EXPECT_TRUE(fs::is_empty(deletion_root));
     }
   }
+}
+
+TEST_F(ModelCacheRemovalTest, UnicodeCachePathRejectsRemovalWhileSiblingIsLoaded) {
+  const auto cache = cache_.path() / u8"caf\u00e9-\u6f22\U0001f600";
+  services_.download_manager.SetCacheDirectory(PathToUtf8(cache));
+  root_ = cache / "TestPublisher" / "test-model-1";
+  const auto loaded_path = root_ / "v2";
+  fs::create_directories(root_);
+  fs::copy(fl::test::GetTestDataPath("tiny-random-gpt2-fp32-1"), loaded_path, fs::copy_options::recursive);
+  fs::create_directories(root_ / "v3");
+  std::ofstream(root_ / "v3" / "weights.onnx") << "preserve";
+  WriteInferenceModelJson(PathToUtf8(loaded_path), info_.model_id, {});
+  const auto loaded = services_.model_load_manager.LoadModel(PathToUtf8(loaded_path), info_.model_id);
+  ASSERT_EQ(loaded.status, ModelLoadManager::LoadStatus::kSuccess);
+  auto model = MakeModel(PathToUtf8(root_ / "v3"));
+
+  EXPECT_THROW(model.RemoveFromCache(), fl::Exception);
+  EXPECT_EQ(ReadFile(root_ / "v3" / "weights.onnx"), "preserve");
+  EXPECT_TRUE(fs::exists(loaded_path / "genai_config.json"));
+  ASSERT_TRUE(services_.model_load_manager.UnloadModel(info_.model_id));
+  ASSERT_NO_THROW(model.RemoveFromCache());
+  EXPECT_TRUE(fs::is_empty(root_));
 }
 
 TEST_F(ModelCacheRemovalTest, RejectsLoadedFilesWithDifferentIdAndCorruptMetadata) {
@@ -2636,6 +2665,23 @@ TEST(AzureBlobDownloaderIntegrityTest, BindsHeadAndRangesToListingETagWithoutPub
   EXPECT_EQ(transport->range_requests, 1);
 }
 
+TEST(AzureBlobDownloaderIntegrityTest, DownloadsAndReusesVerifiedBlobUnderUnicodeDirectory) {
+  auto tmpdir = TempPath::CreateTempDir();
+  const auto output = tmpdir.path() / u8"caf\u00e9-\u6f22\U0001f600";
+  fs::create_directories(output);
+  auto transport = std::make_shared<BlobIntegrityTransport>();
+  ListedAzureBlobDownloader downloader(fl::test::NullLog(), transport);
+  downloader.blobs = {{"blob.bin", 32, {}, "\"test-etag\""}};
+
+  ASSERT_NO_THROW(DownloadBlobsToDirectoryForTest(
+      downloader, "https://test.blob.core.windows.net/container", PathToUtf8(output), {}));
+  EXPECT_EQ(ReadFile(output / "blob.bin"), std::string(32, '*'));
+  EXPECT_TRUE(fs::exists(BlobDownloadState::GetVerifiedStateFilePath(output / "blob.bin")));
+  ASSERT_NO_THROW(DownloadBlobsToDirectoryForTest(
+      downloader, "https://test.blob.core.windows.net/container", PathToUtf8(output), {}));
+  EXPECT_EQ(transport->range_requests, 1);
+}
+
 TEST(AzureBlobDownloaderIntegrityTest, DownloadsWithQuotedAndUnquotedServiceListingETags) {
   for (const auto* etag : {"test-etag", "\"test-etag\""}) {
     SCOPED_TRACE(etag);
@@ -2931,6 +2977,33 @@ TEST(AzureBlobDownloaderResumeTest, SkipsChunksAlreadyMarkedCompleteInSidecar) {
 
   // Sidecar should be gone on full success.
   EXPECT_FALSE(fs::exists(BlobDownloadState::GetStateFilePath(local)));
+}
+
+TEST(AzureBlobDownloaderResumeTest, ResumesFromSidecarUnderUnicodeDirectory) {
+  auto tmpdir = TempPath::CreateTempDir();
+  const auto directory = tmpdir.path() / u8"caf\u00e9-\u6f22\U0001f600";
+  fs::create_directories(directory);
+  const auto local = directory / "blob.bin";
+  constexpr int32_t kChunkSize = 2 * 1024 * 1024;
+  constexpr int64_t kBlobSize = 2 * int64_t{kChunkSize};
+  {
+    std::ofstream file(local, std::ios::binary);
+    file.seekp(kBlobSize - 1);
+    file.put('\0');
+  }
+  auto state = BlobDownloadState::CreateNew("blob", local, kBlobSize, kChunkSize, 2);
+  const auto digest = Md5(std::string(kChunkSize, '\0'));
+  std::copy(digest.begin(), digest.end(), state->chunk_md5[0].begin());
+  state->MarkChunkComplete(0);
+  ASSERT_TRUE(state->SaveState(fl::test::NullLog()));
+
+  FakeChunkAzureDownloader downloader;
+  downloader.blob_size = kBlobSize;
+  ASSERT_NO_THROW(downloader.DownloadBlob("", "blob", PathToUtf8(local), 1));
+  EXPECT_EQ(downloader.chunk_call_count.load(), 1);
+  EXPECT_EQ(downloader.requested_offsets, std::vector<int64_t>{kChunkSize});
+  EXPECT_FALSE(fs::exists(BlobDownloadState::GetStateFilePath(local)));
+  EXPECT_TRUE(fs::exists(BlobDownloadState::GetVerifiedStateFilePath(local)));
 }
 
 TEST(AzureBlobDownloaderResumeTest, IgnoresSidecarWhenDataFileTruncated) {

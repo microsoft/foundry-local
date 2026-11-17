@@ -34,13 +34,14 @@ class AzureModelCatalog : public RemoteModelCatalog {
   ~AzureModelCatalog() override;
 
  protected:
-  std::vector<ModelInfo> FetchModelInfos() const override;
-  std::vector<ModelInfo> FetchModelVersionInfos(const std::string& model_alias,
-                                        const std::string& model_name,
-                                        int max_versions) const override;
-  std::vector<ModelInfo> FetchModelInfosByIds(const std::vector<std::string>& model_ids) const override;
+  std::vector<ModelInfo> FetchModelInfos(const VariantPolicy& policy) const override;
+  std::vector<ModelInfo> FetchModelVersionInfos(const std::string& model_alias, const std::string& model_name,
+                                               int max_versions, const VariantPolicy& policy) const override;
+  std::vector<ModelInfo> FetchModelInfosByIds(const std::vector<std::string>& model_ids,
+                                            const VariantPolicy& policy) const override;
   virtual std::unique_ptr<ICatalogClient> CreateCatalogClient(const std::string& url,
-                                                              const std::string& filter) const;
+                                                              const std::string& filter,
+                                                              const IEpDetector& devices) const;
   std::string GetModelPath(const ModelInfo& info, Query query) const override;
   void RefreshRetainedVariantCache(Model& model) const override;
 
@@ -60,7 +61,8 @@ class AzureModelCatalog : public RemoteModelCatalog {
   static constexpr const char* kDefaultCatalogUrl = Configuration::kDefaultCatalogUrl;
   static constexpr const char* kDefaultCatalogFilter = Configuration::kDefaultCatalogFilter;
 
-  CatalogResult GetLiveCatalogOrLocalSnapshot(const std::vector<std::string>& cached_model_ids) const;
+  CatalogResult GetLiveCatalogOrLocalSnapshot(const std::vector<std::string>& cached_model_ids,
+                                             const VariantPolicy& policy) const;
   std::vector<std::pair<std::string, std::optional<std::string>>> catalog_urls_;
   std::string cache_dir_;
   mutable std::mutex paths_mutex_;

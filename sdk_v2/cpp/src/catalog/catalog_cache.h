@@ -6,6 +6,7 @@
 #include "model_info.h"
 
 #include <chrono>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -43,7 +44,7 @@ class CatalogCache {
   std::optional<std::vector<ModelInfo>> GetCachedModels() const;
 
  private:
-  std::string CacheFilePath() const;
+  std::filesystem::path CacheFilePath() const;
 
   std::string cache_directory_;
   std::optional<std::vector<ModelInfo>> cached_models_;

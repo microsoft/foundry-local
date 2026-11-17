@@ -36,7 +36,7 @@ class SortTestCatalog : public BaseModelCatalog {
   }
 
  protected:
-  std::vector<Model> FetchModels() const override {
+  std::vector<Model> FetchModels(const VariantPolicy&) const override {
     return std::move(models_);
   }
 

@@ -8,6 +8,10 @@ if(NOT CMAKE_CROSSCOMPILING AND NOT ANDROID AND NOT IOS)
     target_include_directories(sdk-dependency-probe PRIVATE ../include)
     target_compile_options(sdk-dependency-probe PRIVATE ${FOUNDRY_LOCAL_COMPILE_OPTIONS})
     target_link_libraries(sdk-dependency-probe PRIVATE ${CMAKE_DL_LIBS})
+    if(WIN32)
+        add_test(NAME sdk-dependency-probe-unicode-home
+            COMMAND sdk-dependency-probe "$<TARGET_FILE:foundry_local>" "${CMAKE_CURRENT_BINARY_DIR}/probe-é")
+    endif()
 
     add_executable(cpp-api-v2-compatibility cpp-api-v2-compatibility.cc)
     target_include_directories(cpp-api-v2-compatibility PRIVATE ../include)
@@ -99,6 +103,7 @@ add_executable(foundry_local_tests
     internal_api/c_api_test.cc
     internal_api/callback_handler_test.cc
     internal_api/catalog_cache_test.cc
+    internal_api/capacity_compatibility_test.cc
     internal_api/azure_registry_catalog_test.cc
     internal_api/chat/chat_generator_test.cc
     internal_api/chat/harmony_decoder_test.cc

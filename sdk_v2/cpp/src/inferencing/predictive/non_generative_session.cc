@@ -71,7 +71,7 @@ NonGenerativeSession::NonGenerativeSession(
   SetCatalogModel(*execution_model_);
   const auto& selected = *execution_model_;
   Model* live_model = nullptr;
-  for (auto* variant : model.Variants()) {
+  for (auto* variant : model.Variants(/*include_hidden=*/true)) {
     if (variant->Id() == selected.Id() &&
         ModelPathsEqual(variant->GetPath(), selected.GetPath())) {
       live_model = variant;

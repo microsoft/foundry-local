@@ -7,6 +7,9 @@
 #include "configuration.h"
 #include "download/download_manager.h"
 
+#include <span>
+#include <unordered_map>
+
 namespace fl {
 
 class ModelLoadManager;
@@ -29,11 +32,12 @@ class AzureRegistryCatalog final : public RemoteModelCatalog {
   std::vector<Model*> GetLoadedModels() const override;
 
  protected:
-  std::vector<ModelInfo> FetchModelInfos() const override;
-  std::optional<std::vector<ModelInfo>> FetchLookupModelInfos() const override;
+  std::vector<ModelInfo> FetchModelInfos(const VariantPolicy& policy) const override;
+  std::optional<std::vector<ModelInfo>> FetchLookupModelInfos(const VariantPolicy& policy) const override;
   std::vector<ModelInfo> FetchModelVersionInfos(const std::string& alias, const std::string& name,
-                                       int max_versions) const override;
-  std::vector<ModelInfo> FetchModelInfosByIds(const std::vector<std::string>& ids) const override;
+                                               int max_versions, const VariantPolicy& policy) const override;
+  std::vector<ModelInfo> FetchModelInfosByIds(const std::vector<std::string>& ids,
+                                            const VariantPolicy& policy) const override;
   bool IsAuthoritativeSnapshot() const override { return true; }
   bool RefreshOnEveryAccess() const override { return false; }
   bool ShouldRethrowFetchErrors() const override { return true; }
@@ -42,11 +46,19 @@ class AzureRegistryCatalog final : public RemoteModelCatalog {
   void RefreshRetainedVariantCache(Model& model) const override;
 
  private:
+  friend class AzureRegistryCatalogTestAccess;
+
   std::optional<ModelInfo> Adapt(const nlohmann::json& model) const;
   std::vector<ModelInfo> AdaptModels(const std::vector<nlohmann::json>& models) const;
   std::vector<Model*> RetainedVariants() const;
-  std::vector<Model> CachedVariants(const std::string& alias) const;
-  void ReconcileCachedAlias(Model& model) const;
+  std::vector<Model> CachedVariants(const std::string& alias, const VariantPolicy& policy) const;
+  Model* GetModel(const std::string& alias, VariantPolicy policy) const;
+  void PublishAliasPolicy(VariantPolicy& policy,
+                          const std::function<void(const VariantPolicy&)>& publish) const;
+  void RefreshCachedAlias(Model& model, VariantPolicy policy) const;
+  void ReconcileCachedAlias(Model& model, const VariantPolicy& policy) const;
+  void RememberLiveCapacityRequirements(std::span<const ModelInfo> infos) const;
+  void ApplyLiveCapacityRequirement(ModelInfo& info) const;
   AzureMlRegistryClient& Client() const;
 
   std::string registry_;
@@ -56,6 +68,7 @@ class AzureRegistryCatalog final : public RemoteModelCatalog {
   ILogger& logger_;
   ModelLoadManager& load_manager_;
   mutable std::mutex snapshot_mutex_;
+  mutable std::unordered_map<std::string, std::optional<int64_t>> live_capacity_requirements_;
   mutable std::mutex client_mutex_;
   mutable std::unique_ptr<AzureMlRegistryClient> client_;
   std::unique_ptr<DownloadManager> downloader_;

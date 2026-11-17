@@ -28,6 +28,7 @@
 #include "service/web_service.h"
 #include "util/path_safety.h"
 #include "util/scope_guard.h"
+#include "util/utf8_path.h"
 #include "utils/temp_path.h"
 
 #include <foundry_local/foundry_local_c.h>
@@ -75,6 +76,10 @@ class CpuCudaEpDetector : public IEpDetector {
   GetAvailableDevicesToEPs() const override {
     return {{"CPU", {"CPUExecutionProvider"}},
             {"GPU", {"CUDAExecutionProvider"}}};
+  }
+
+  std::vector<ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}, {"CUDAExecutionProvider", 0, "GPU", {}}};
   }
 
   bool PrepareForModelLoad(std::string_view ep_name) override {
@@ -756,15 +761,15 @@ TEST_P(WebServiceModelManagementTest, WindowsExtendedPathAndCaseDifferencesMatch
 
 TEST_P(WebServiceModelManagementTest, LocalExpectedPathDecodesSpacesPlusPercentAndQueryDelimitersExactlyOnce) {
   auto root = test::TempPath::CreateTempDir("fl_expected_path_");
-  const auto path = root.path() / "artifact space+%2F & #=";
+  const auto path = root.path() / u8"artifact space+%2F & #= \u6f22\U0001f600";
   std::filesystem::copy(test::GetTestDataModelPath("tiny-paged-attention"), path,
                         std::filesystem::copy_options::recursive);
   auto info = test::MakeTestModelInfo("encoded-artifact");
   info.uri = "test://not-the-artifact-path";
   auto& catalog = GetParam() ? local_catalog_ : public_catalog_;
-  catalog.AddModel(Model::FromLocalRegistration(std::move(info), path.string(), bindings_.download_manager,
+  catalog.AddModel(Model::FromLocalRegistration(std::move(info), PathToUtf8(path), bindings_.download_manager,
                                                 bindings_.model_load_manager));
-  auto encoded = httplib::encode_uri_component((path / ".").string());
+  auto encoded = httplib::encode_uri_component(PathToUtf8(path / "."));
   ASSERT_NE(encoded.find("%252F"), std::string::npos);
   // Form encoders use '+' for spaces, but literal '+' must remain percent-encoded.
   for (auto pos = encoded.find("%20"); pos != std::string::npos; pos = encoded.find("%20")) {
@@ -778,10 +783,10 @@ TEST_P(WebServiceModelManagementTest, LocalExpectedPathDecodesSpacesPlusPercentA
     const auto body = json::parse(response->body);
     EXPECT_EQ(body.at("status"), status);
     EXPECT_EQ(body.at("model_id"), "encoded-artifact:1");
-    EXPECT_EQ(body.at("model_path"), NormalizeModelPath(path.string()));
+    EXPECT_EQ(body.at("model_path"), NormalizeModelPath(PathToUtf8(path)));
   }
 
-  const auto response = ManageWithExpectedPath("unload", "encoded-artifact%3A1", path.string());
+  const auto response = ManageWithExpectedPath("unload", "encoded-artifact%3A1", PathToUtf8(path));
   ASSERT_TRUE(response);
   EXPECT_EQ(response->status, 200) << response->body;
   EXPECT_EQ(json::parse(response->body).at("status"), "unloaded");

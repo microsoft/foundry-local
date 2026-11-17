@@ -6,6 +6,7 @@
 #include "telemetry/telemetry_environment.h"
 #include "util/sha256.h"
 #include "util/string_utils.h"
+#include "util/utf8_path.h"
 
 #include <algorithm>
 #include <array>
@@ -19,12 +20,12 @@ namespace {
 using Json = nlohmann::json;
 
 std::string NormalizePath(const std::string& value) {
-  auto path = std::filesystem::weakly_canonical(std::filesystem::absolute(value));
+  auto path = std::filesystem::weakly_canonical(std::filesystem::absolute(PathFromUtf8(value)));
   while (path.has_relative_path() && path.filename().empty()) {
     path = path.parent_path();
   }
 
-  return path.string();
+  return PathToUtf8(path);
 }
 
 bool IsTruthy(std::string_view value) {

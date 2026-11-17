@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #pragma once
 
+#include <filesystem>
 #include <map>
 #include <cstddef>
 #include <optional>
@@ -65,6 +66,14 @@ struct GenAIConfig {
   /// Borrowed until the config is modified or destroyed; avoids owning copies during telemetry name mapping.
   std::string_view DefaultProviderView() const;
 
+  struct DeviceSelection {
+    std::optional<std::string> device_id;
+    bool has_hardware_filter = false;
+    bool IsConstrained() const { return device_id.has_value() || has_hardware_filter; }
+  };
+
+  DeviceSelection ProviderDeviceSelection(std::string_view provider) const;
+
   /// Selects the chat inference backend declared by the model artifact.
   ChatBackendKind GetChatBackendKind() const;
 
@@ -72,7 +81,7 @@ struct GenAIConfig {
   std::optional<size_t> EngineMaxBatchSize() const;
 
   /// Load and parse a genai_config.json file. Throws fl::Exception on failure.
-  static GenAIConfig LoadFromFile(const std::string& path);
+  static GenAIConfig LoadFromFile(const std::filesystem::path& path);
 };
 
 }  // namespace fl

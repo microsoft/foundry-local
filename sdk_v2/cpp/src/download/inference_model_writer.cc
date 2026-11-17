@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #include "download/inference_model_writer.h"
 #include "exception.h"
+#include "util/utf8_path.h"
 
 #include <nlohmann/json.hpp>
 
@@ -33,29 +34,30 @@ void WriteInferenceModelJson(const std::string& directory,
     j["PromptTemplate"] = pt;
   }
 
-  auto path = std::filesystem::path(directory) / kInferenceModelFileName;
+  auto path = PathFromUtf8(directory) / kInferenceModelFileName;
   std::ofstream out(path);
   if (!out) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "failed to create " + path.string());
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "failed to create " + PathToUtf8(path));
   }
   out << j.dump(2);
   out.close();
   if (out.fail()) {
     std::error_code ec;
     std::filesystem::remove(path, ec);
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "failed to write " + path.string());
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "failed to write " + PathToUtf8(path));
   }
 }
 
 void FixVariantInferenceModelJson(const std::string& model_directory) {
-  auto inference_model_path = std::filesystem::path(model_directory) / kInferenceModelFileName;
+  const auto native_directory = PathFromUtf8(model_directory);
+  auto inference_model_path = native_directory / kInferenceModelFileName;
   if (!std::filesystem::exists(inference_model_path)) {
     return;  // Nothing to fix
   }
 
   // Copy inference_model.json into each subdirectory that doesn't have one
   bool copied_to_subdir = false;
-  for (const auto& entry : std::filesystem::directory_iterator(model_directory)) {
+  for (const auto& entry : std::filesystem::directory_iterator(native_directory)) {
     if (!entry.is_directory()) {
       continue;
     }

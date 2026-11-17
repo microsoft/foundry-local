@@ -40,12 +40,51 @@ class TestCatalog : public BaseModelCatalog {
   }
 
  protected:
-  std::vector<Model> FetchModels() const override {
+  std::vector<Model> FetchModels(const VariantPolicy&) const override {
     return std::move(models_);
   }
 
  private:
   mutable std::vector<Model> models_;
+};
+
+class CopyCountingTestCatalog : public TestCatalog {
+ public:
+  explicit CopyCountingTestCatalog(ILogger& logger) : TestCatalog(logger) {}
+
+  size_t EligibilityCopies() const { return eligibility_copies_; }
+  size_t EligibilityCacheMisses() const { return eligibility_cache_misses_; }
+
+ protected:
+  VariantPolicy MakeVariantPolicy() const override {
+    return {CopyCountingEligibility(eligibility_copies_, eligibility_cache_misses_), {}, {}};
+  }
+
+ private:
+  struct CopyCountingEligibility {
+    CopyCountingEligibility(size_t& copies, size_t& cache_misses) : copies_(copies), cache_misses_(cache_misses) {}
+    CopyCountingEligibility(const CopyCountingEligibility& other)
+        : copies_(other.copies_), cache_misses_(other.cache_misses_), checked_ids_(other.checked_ids_) {
+      ++copies_;
+    }
+
+    CopyCountingEligibility(CopyCountingEligibility&&) = default;
+
+    bool operator()(const Model& model) {
+      if (checked_ids_.insert(model.Id()).second) {
+        ++cache_misses_;
+      }
+
+      return true;
+    }
+
+    size_t& copies_;
+    size_t& cache_misses_;
+    std::unordered_set<std::string> checked_ids_;
+  };
+
+  mutable size_t eligibility_copies_ = 0;
+  mutable size_t eligibility_cache_misses_ = 0;
 };
 
 class QueryingTestCatalog : public BaseModelCatalog {
@@ -65,13 +104,13 @@ class QueryingTestCatalog : public BaseModelCatalog {
   }
 
  protected:
-  std::vector<Model> FetchModels() const override {
+  std::vector<Model> FetchModels(const VariantPolicy&) const override {
     return std::move(models_);
   }
 
   std::vector<Model> FetchModelVersions(const std::string& model_alias,
                                         const std::string& model_name,
-                                        int) const override {
+                                        int, const VariantPolicy&) const override {
     std::vector<Model> result;
     for (const auto& model : version_fetch_results_) {
       const auto& info = model.Info();
@@ -89,7 +128,7 @@ class QueryingTestCatalog : public BaseModelCatalog {
     return result;
   }
 
-  std::vector<Model> FetchModelsByIds(const std::vector<std::string>& model_ids) const override {
+  std::vector<Model> FetchModelsByIds(const std::vector<std::string>& model_ids, const VariantPolicy&) const override {
     std::unordered_set<std::string> requested(model_ids.begin(), model_ids.end());
     std::vector<Model> result;
     for (const auto& model : id_fetch_results_) {
@@ -140,6 +179,93 @@ class BaseModelCatalogTest : public ::testing::Test {
 TEST_F(BaseModelCatalogTest, GetName_ReturnsNameFromConstruction) {
   TestCatalog catalog(logger_);
   EXPECT_EQ(catalog.GetName(), "test-catalog");
+}
+
+TEST_F(BaseModelCatalogTest, LookupAndFallbackSharePolicyCapturedBeforeFetch) {
+  class LookupContextCatalog : public TestCatalog {
+   public:
+    using TestCatalog::TestCatalog;
+
+   protected:
+    VariantPolicy MakeVariantPolicy() const override {
+      auto policy = TestCatalog::MakeVariantPolicy();
+      policy.generation = ++policy_captures_;
+      return policy;
+    }
+
+    std::optional<std::vector<Model>> FetchLookupModels(const VariantPolicy& policy) const override {
+      EXPECT_EQ(policy_captures_, 1u);
+      EXPECT_EQ(policy.generation, policy_captures_);
+      lookup_policy_ = &policy;
+      return std::nullopt;
+    }
+
+    std::vector<Model> FetchModels(const VariantPolicy& policy) const override {
+      EXPECT_EQ(&policy, lookup_policy_);
+      EXPECT_EQ(policy_captures_, 1u);
+      return TestCatalog::FetchModels(policy);
+    }
+
+   private:
+    mutable uint64_t policy_captures_ = 0;
+    mutable const VariantPolicy* lookup_policy_ = nullptr;
+  };
+
+  LookupContextCatalog catalog(logger_);
+  catalog.AddModel(MakeModel("lookup-context:1", "lookup-context", 1, "lookup-context"));
+  ASSERT_NE(catalog.GetModel("lookup-context"), nullptr);
+}
+
+TEST_F(BaseModelCatalogTest, SameIdRefreshUpdatesCapacityRequirementAndRetainsBorrowedMetadata) {
+  test::FakeServiceBindings services;
+  TestCatalog catalog(logger_);
+  auto info = MakeModel("refresh-gpu:1", "refresh", 1, "refresh").Info();
+  info.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = 8;
+  auto publish = [&](int64_t requirement) {
+    auto incoming = Model::FromModelInfo(info, "", services.download_manager, services.model_load_manager);
+    auto corrected = info;
+    corrected.int_properties[FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT] = requirement;
+    incoming.UpdateCapacityRequirement(corrected);
+    catalog.AddModel(std::move(incoming));
+    catalog.InvalidateCache();
+    return catalog.GetModel("refresh");
+  };
+
+  auto* group = publish(8);
+  auto* leaf = catalog.GetModelVariant(info.model_id);
+  ASSERT_NE(group, nullptr);
+  ASSERT_NE(leaf, nullptr);
+  const auto& original = leaf->Info();
+  const auto* original_id = original.model_id.c_str();
+  for (const int64_t requirement : {16, 4}) {
+    EXPECT_EQ(publish(requirement), group);
+    EXPECT_EQ(catalog.GetModelVariant(info.model_id), leaf);
+    EXPECT_EQ(leaf->CapacityInfoSnapshot().GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}),
+              requirement);
+    EXPECT_EQ(leaf->Info().GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}), 8);
+    EXPECT_EQ(original.GetPropertyWithDefault(FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT, int64_t{-1}), 8);
+    EXPECT_STREQ(original_id, "refresh-gpu:1");
+  }
+}
+
+TEST_F(BaseModelCatalogTest, DefaultSelectionSharesEligibilityWithoutCopyingItsSnapshotAcrossAliases) {
+  CopyCountingTestCatalog catalog(logger_);
+  for (const auto& alias : {"first", "second", "third"}) {
+    catalog.AddModel(MakeModel(std::string(alias) + ":1", alias, 1, alias));
+  }
+
+  EXPECT_EQ(catalog.ListModels().size(), 3u);
+  EXPECT_EQ(catalog.EligibilityCopies(), 0u);
+  EXPECT_EQ(catalog.EligibilityCacheMisses(), 3u);
+  for (const auto& alias : {"first", "second", "third"}) {
+    auto* model = catalog.GetModel(alias);
+    ASSERT_NE(model, nullptr);
+    EXPECT_EQ(model->Id(), std::string(alias) + ":1");
+    EXPECT_EQ(model->CaptureExecutionModel().Id(), std::string(alias) + ":1");
+  }
+
+  EXPECT_EQ(catalog.EligibilityCopies(), 0u);
+  EXPECT_EQ(catalog.EligibilityCacheMisses(), 3u);
 }
 
 TEST_F(BaseModelCatalogTest, GetLoadedModelsReturnsNonSelectedLeafVariants) {

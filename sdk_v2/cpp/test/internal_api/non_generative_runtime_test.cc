@@ -540,6 +540,10 @@ TEST(NonGenerativeSessionTest,
       [fake]() -> std::shared_ptr<void> { return fake; });
   seeded.reset();
 
+  model = Model::MakeContainer(std::move(model));
+  model.UpdateVariantVisibility([](const Model&) { return false; });
+  ASSERT_TRUE(model.Variants().empty());
+
   {
     auto session = std::make_unique<NonGenerativeSession>(
         model, service.model_load_manager, service.logger, service.telemetry);
