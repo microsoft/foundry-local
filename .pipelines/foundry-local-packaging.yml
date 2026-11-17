@@ -38,6 +38,8 @@ parameters:
 
 variables:
 - group: FoundryLocal-ESRP-Signing
+- name: system.enableAccessToken
+  value: 'true'
 - name: AGENT_USE_NODE24
   value: 'true'
 # .NET 10.0.13 validates TMPDIR when creating Unix named mutexes.
