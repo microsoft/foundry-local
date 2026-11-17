@@ -15,11 +15,13 @@
 #include "catalog.h"
 #include "catalog/azure_model_catalog.h"
 #include "catalog/local_model_catalog.h"
+#include "catalog/azure_registry_catalog.h"
 #include "download/download_manager.h"
 #if FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS
 #include "ep_detection/cuda_ep_bootstrapper.h"
 #endif
 #include "ep_detection/ep_detector.h"
+#include "ep_detection/ep_library_lifecycle.h"
 #include "ep_detection/ep_types.h"
 #include "ep_detection/runtime_version_info.h"
 #if FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS
@@ -35,6 +37,7 @@
 #include "telemetry/telemetry_metadata.h"
 #include "util/process_shutdown.h"
 #include "util/string_utils.h"
+#include "util/utf8_path.h"
 #include "utils.h"
 
 #if FOUNDRY_LOCAL_HAS_EP_CATALOG
@@ -314,8 +317,8 @@ Manager::Manager(const Configuration& config) : config_(config) {
           "WebGpuExecutionProvider";
       try {
         OgaRegisterExecutionProviderLibrary(oga_registration_name.data(),
-                                            library_path.string().c_str());
-        oga_registered_ep_libraries_.emplace_back(oga_registration_name);
+                                            PathToUtf8(library_path).c_str());
+        registered_ep_libraries_.emplace_back(oga_registration_name);
       } catch (const std::exception& error) {
         OrtStatus* unregister_status =
             ort_api_->UnregisterExecutionProviderLibrary(
@@ -332,7 +335,7 @@ Manager::Manager(const Configuration& config) : config_(config) {
 
     auto version = GetEpVersion(*ort_api_, *ort_env_, registration_name);
     log.Log(LogLevel::Information, std::string("EP registration: '") + registration_name +
-                                       "' registered successfully (library=" + library_path.string() +
+                                       "' registered successfully (library=" + PathToUtf8(library_path) +
                                        ", version=" + version + ")");
     return true;
   };
@@ -361,16 +364,23 @@ Manager::Manager(const Configuration& config) : config_(config) {
   // CUDA EP — only if an NVIDIA GPU is detected. Rooted under app_data_dir (not the model cache
   // parent) so the install survives a user pointing model_cache_dir somewhere ephemeral.
   if (has_nvidia_gpu) {
-    const auto cuda_ep_root = std::filesystem::path(*config_.app_data_dir) / "ep" / "cuda-ep";
-    bootstrappers.push_back(std::make_unique<CudaEpBootstrapper>(cuda_ep_root.string(), register_ep));
+    const auto cuda_ep_root = PathFromUtf8(*config_.app_data_dir) / "ep" / "cuda-ep";
+    bootstrappers.push_back(std::make_unique<CudaEpBootstrapper>(PathToUtf8(cuda_ep_root), register_ep));
   }
 
+#if defined(__APPLE__)
+#if defined(__aarch64__)
+  // macOS uses ORT's built-in WebGPU provider, never the separately downloaded plugin.
+  bootstrappers.push_back(std::make_unique<BuiltInWebGpuEpBootstrapper>(*ort_api_, *ort_env_, *logger_));
+#endif
+#else
   // Avoid downloading WebGPU when ORT's pre-registration hardware inventory has no GPU.
   if (WebGpuEpBootstrapper::IsSupportedPlatform() &&
       Utils::HasGpuHardwareDevice(*ort_api_, *ort_env_, *logger_)) {
-    const auto webgpu_ep_root = std::filesystem::path(*config_.app_data_dir) / "ep" / "webgpu-ep";
-    bootstrappers.push_back(std::make_unique<WebGpuEpBootstrapper>(webgpu_ep_root.string(), register_ep));
+    const auto webgpu_ep_root = PathFromUtf8(*config_.app_data_dir) / "ep" / "webgpu-ep";
+    bootstrappers.push_back(std::make_unique<WebGpuEpBootstrapper>(PathToUtf8(webgpu_ep_root), register_ep));
   }
+#endif
 #endif
 
   const bool disable_nonessential_telemetry =
@@ -434,7 +444,7 @@ Manager::Manager(const Configuration& config) : config_(config) {
       [this](ModelInfo info, std::string local_path) { return CreateModel(std::move(info), std::move(local_path)); },
       *ep_detector_, *logger_, config_.external_service_url.has_value(), *telemetry_);
   local_catalog_ = std::make_unique<LocalModelCatalog>(
-      download_manager_->GetCacheDirectory(),
+      PathFromUtf8(download_manager_->GetCacheDirectory()),
       [this](ModelInfo info, std::string local_path) {
         return CreateLocalModel(std::move(info), std::move(local_path));
       },
@@ -472,33 +482,19 @@ Manager::~Manager() {
   download_manager_.reset();
   local_catalog_.reset();
   public_catalog_.reset();
+  azure_registry_catalogs_.clear();
   telemetry_.reset();
 
-  for (auto it = oga_registered_ep_libraries_.rbegin();
-       it != oga_registered_ep_libraries_.rend(); ++it) {
-    try {
-      OgaUnregisterExecutionProviderLibrary(it->c_str());
-    } catch (const std::exception& error) {
-      safe_log(LogLevel::Warning,
-               std::string("EP unregister: ORT GenAI unregister failed for '") +
-                   *it + "': " + error.what());
-    }
-  }
-  oga_registered_ep_libraries_.clear();
-  OgaShutdown();
-
-  if (ort_api_ != nullptr && ort_env_ != nullptr) {
-    for (auto it = registered_ep_libraries_.rbegin(); it != registered_ep_libraries_.rend(); ++it) {
-      const auto& name = *it;
-      OrtStatus* status = ort_api_->UnregisterExecutionProviderLibrary(ort_env_, name.c_str());
-      if (status != nullptr) {
-        const char* msg = ort_api_->GetErrorMessage(status);
+  // GenAI retains EP-backed helper sessions until shutdown; ORT requires those sessions to be gone before unregistering.
+  // Use our ORT environment to unregister both names; GenAI's unregister would recreate globals after shutdown.
+  detail::ShutdownAndUnregisterEpLibraries(
+      ort_api_, ort_env_, registered_ep_libraries_, [] { OgaShutdown(); },
+      [&safe_log](const std::string& name, const char* msg) {
         safe_log(LogLevel::Warning, std::string("EP unregister: UnregisterExecutionProviderLibrary failed for '") +
                                         name + "': " + (msg ? msg : "unknown"));
-        ort_api_->ReleaseStatus(status);
-      }
-    }
+      });
 
+  if (ort_api_ != nullptr && ort_env_ != nullptr) {
     ep_detector_.reset();
     ort_api_->ReleaseEnv(ort_env_);
     ort_env_ = nullptr;
@@ -587,9 +583,42 @@ ICatalog& Manager::GetCatalog(CatalogType type) {
       return *public_catalog_;
     case CatalogType::kLocal:
       return *local_catalog_;
+    case CatalogType::kAzureRegistry:
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
+               "Azure Registry catalog requires option 'name'; call GetCatalog(type, options)");
     default:
       FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "unknown catalog type");
   }
+}
+
+ICatalog& Manager::GetCatalog(CatalogType type, const KeyValuePairs& options) {
+  if (type != CatalogType::kAzureRegistry) {
+    if (!options.empty()) FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "this catalog does not accept options");
+    return GetCatalog(type);
+  }
+  const auto settings = AzureRegistryCatalog::NormalizeOptions(options);
+  std::lock_guard lock(azure_registry_catalogs_mutex_);
+  auto& catalog = azure_registry_catalogs_[settings.Entries()];
+  if (!catalog) {
+    catalog = std::make_unique<AzureRegistryCatalog>(settings.Find("name"), config_, *ep_detector_, *model_load_manager_,
+                                                     *logger_, *telemetry_, nullptr, settings.Find("credential"),
+                                                     IsAdditionalOptionEnabled(config_, "AzureRegistryModelCacheOnly"));
+    if (catalog_runtime_devices_) {
+      static_cast<RemoteModelCatalog&>(*catalog).SetRuntimeDevices(*catalog_runtime_devices_, catalog_execution_targets_);
+    }
+  }
+  return *catalog;
+}
+
+void Manager::SetCatalogRuntimeDevices(std::map<std::string, std::vector<std::string>> devices,
+                                      std::vector<ExecutionTarget> execution_targets) {
+  std::lock_guard lock(azure_registry_catalogs_mutex_);
+  static_cast<RemoteModelCatalog&>(*public_catalog_).SetRuntimeDevices(devices, execution_targets);
+  for (auto& [registry, catalog] : azure_registry_catalogs_) {
+    static_cast<RemoteModelCatalog&>(*catalog).SetRuntimeDevices(devices, execution_targets);
+  }
+  catalog_runtime_devices_ = std::move(devices);
+  catalog_execution_targets_ = std::move(execution_targets);
 }
 
 void Manager::StartWebService() {
@@ -755,6 +784,8 @@ EpDownloadResult Manager::DownloadAndRegisterEps(const std::vector<std::string>*
   // another EP failed — so the next catalog query re-fetches with the updated filters.
   if (!result.registered_eps.empty()) {
     public_catalog_->InvalidateCache();
+    std::lock_guard lock(azure_registry_catalogs_mutex_);
+    for (auto& [registry, catalog] : azure_registry_catalogs_) catalog->InvalidateCache();
   }
 
   // Warn if any EPs failed to download or register, but keep going: CPU is always available and

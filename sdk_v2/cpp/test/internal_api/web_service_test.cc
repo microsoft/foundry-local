@@ -28,6 +28,7 @@
 #include "service/web_service.h"
 #include "util/path_safety.h"
 #include "util/scope_guard.h"
+#include "util/utf8_path.h"
 #include "utils/temp_path.h"
 
 #include <foundry_local/foundry_local_c.h>
@@ -75,6 +76,10 @@ class CpuCudaEpDetector : public IEpDetector {
   GetAvailableDevicesToEPs() const override {
     return {{"CPU", {"CPUExecutionProvider"}},
             {"GPU", {"CUDAExecutionProvider"}}};
+  }
+
+  std::vector<ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}, {"CUDAExecutionProvider", 0, "GPU", {}}};
   }
 
   bool PrepareForModelLoad(std::string_view ep_name) override {
@@ -756,15 +761,15 @@ TEST_P(WebServiceModelManagementTest, WindowsExtendedPathAndCaseDifferencesMatch
 
 TEST_P(WebServiceModelManagementTest, LocalExpectedPathDecodesSpacesPlusPercentAndQueryDelimitersExactlyOnce) {
   auto root = test::TempPath::CreateTempDir("fl_expected_path_");
-  const auto path = root.path() / "artifact space+%2F & #=";
+  const auto path = root.path() / u8"artifact space+%2F & #= \u6f22\U0001f600";
   std::filesystem::copy(test::GetTestDataModelPath("tiny-paged-attention"), path,
                         std::filesystem::copy_options::recursive);
   auto info = test::MakeTestModelInfo("encoded-artifact");
   info.uri = "test://not-the-artifact-path";
   auto& catalog = GetParam() ? local_catalog_ : public_catalog_;
-  catalog.AddModel(Model::FromLocalRegistration(std::move(info), path.string(), bindings_.download_manager,
+  catalog.AddModel(Model::FromLocalRegistration(std::move(info), PathToUtf8(path), bindings_.download_manager,
                                                 bindings_.model_load_manager));
-  auto encoded = httplib::encode_uri_component((path / ".").string());
+  auto encoded = httplib::encode_uri_component(PathToUtf8(path / "."));
   ASSERT_NE(encoded.find("%252F"), std::string::npos);
   // Form encoders use '+' for spaces, but literal '+' must remain percent-encoded.
   for (auto pos = encoded.find("%20"); pos != std::string::npos; pos = encoded.find("%20")) {
@@ -778,10 +783,10 @@ TEST_P(WebServiceModelManagementTest, LocalExpectedPathDecodesSpacesPlusPercentA
     const auto body = json::parse(response->body);
     EXPECT_EQ(body.at("status"), status);
     EXPECT_EQ(body.at("model_id"), "encoded-artifact:1");
-    EXPECT_EQ(body.at("model_path"), NormalizeModelPath(path.string()));
+    EXPECT_EQ(body.at("model_path"), NormalizeModelPath(PathToUtf8(path)));
   }
 
-  const auto response = ManageWithExpectedPath("unload", "encoded-artifact%3A1", path.string());
+  const auto response = ManageWithExpectedPath("unload", "encoded-artifact%3A1", PathToUtf8(path));
   ASSERT_TRUE(response);
   EXPECT_EQ(response->status, 200) << response->body;
   EXPECT_EQ(json::parse(response->body).at("status"), "unloaded");
@@ -952,7 +957,7 @@ TEST_P(WebServiceModelManagementTest, EmptyNameDoesNotMatchManagementRoute) {
   }
 }
 
-TEST_P(WebServiceModelManagementTest, SameIdAtDifferentArtifactPathCannotReturnLoadedContextOrUnloadOriginal) {
+TEST_P(WebServiceModelManagementTest, SameIdAtDifferentArtifactPathsLoadAndUnloadIndependently) {
   auto& other_catalog = GetParam() ? public_catalog_ : local_catalog_;
   auto replacement = test::MakeTestModelInfo("replacement-model");
   replacement.model_id = kExactId;
@@ -961,19 +966,31 @@ TEST_P(WebServiceModelManagementTest, SameIdAtDifferentArtifactPathCannotReturnL
   other_catalog.AddModel(Model::FromModelInfo(std::move(replacement), other_path, bindings_.download_manager,
                                               bindings_.model_load_manager));
   ExpectStatus("load", kEncodedId, "loaded");
+  auto* const original = ExactModel();
+  auto* const alternate = other_catalog.GetModelVariant(kExactId);
+  ASSERT_NE(original, nullptr);
+  ASSERT_NE(alternate, nullptr);
+  EXPECT_NE(NormalizeModelPath(original->GetPath()), NormalizeModelPath(alternate->GetPath()));
+  EXPECT_NE(bindings_.model_load_manager.GetLoadedModel(kExactId, original->GetPath()), nullptr);
 
   const std::string other_prefix = GetParam() ? "" : "/catalogs/local";
   const auto response = client_->Get(other_prefix + "/models/load/" + kEncodedId);
   ASSERT_TRUE(response);
-  EXPECT_EQ(response->status, 500) << response->body;
+  ASSERT_EQ(response->status, 200) << response->body;
   const auto body = json::parse(response->body);
-  EXPECT_NE(body.at("error").at("message").get<std::string>().find("different path"), std::string::npos);
-  EXPECT_FALSE(body.contains("context_length"));
+  EXPECT_EQ(body.at("status"), "loaded");
+  EXPECT_EQ(body.at("model_id"), kExactId);
+  EXPECT_EQ(body.at("model_path"), NormalizeModelPath(alternate->GetPath()));
+  EXPECT_EQ(body.at("context_length"), 512);
+  EXPECT_NE(bindings_.model_load_manager.GetLoadedModel(kExactId, alternate->GetPath()), nullptr);
+
   const auto unload = client_->Get(other_prefix + "/models/unload/" + kEncodedId);
   ASSERT_TRUE(unload);
-  EXPECT_EQ(unload->status, 200) << unload->body;
-  EXPECT_EQ(json::parse(unload->body).at("status"), "not_loaded");
-  EXPECT_TRUE(ExactModel()->IsLoaded());
+  ASSERT_EQ(unload->status, 200) << unload->body;
+  EXPECT_EQ(json::parse(unload->body).at("status"), "unloaded");
+  EXPECT_EQ(bindings_.model_load_manager.GetLoadedModel(kExactId, alternate->GetPath()), nullptr);
+  EXPECT_NE(bindings_.model_load_manager.GetLoadedModel(kExactId, original->GetPath()), nullptr);
+  EXPECT_TRUE(original->IsLoaded());
   ExpectStatus("load", kEncodedId, "already_loaded");
   ExpectStatus("unload", kEncodedId, "unloaded");
 }
@@ -1319,6 +1336,21 @@ TEST_F(WebServiceTest, ChatCompletionsRejectsUnknownModel) {
   // 404 for unknown model
   EXPECT_THROW(TestHttpPost(base_url_ + "/v1/chat/completions", body.dump()),
                std::exception);
+}
+
+TEST_F(WebServiceTest, ExpectContinueRequestsReceiveAFinalResponse) {
+  // curl and httplib send Expect: 100-continue for large bodies such as inline images. The interim response must end
+  // its header block, or the client keeps waiting for it while the server waits for the body.
+  json body = {
+      {"model", "nonexistent-model"},
+      {"messages", json::array({{{"role", "user"}, {"content", std::string(4096, 'x')}}})},
+  };
+  httplib::Client client(base_url_);
+  client.set_read_timeout(10, 0);
+  const auto result =
+      client.Post("/v1/chat/completions", httplib::Headers{{"Expect", "100-continue"}}, body.dump(), "application/json");
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 404) << result->body;
 }
 
 TEST_F(WebServiceTest, ChatCompletionsRejectsInvalidMessage) {
@@ -1748,10 +1780,6 @@ struct HttpResult {
 };
 
 /// POST a JSON body and report the status alongside the parsed body.
-///
-/// Uses the product's own HTTP client rather than httplib: httplib keeps the connection alive and
-/// stalls against this server once a request body grows past a few kilobytes, which a realistic
-/// tool inventory does immediately.
 HttpResult PostJson(const std::string& url, const json& body) {
   http::HttpRequestOptions options;
   options.close_connection = true;

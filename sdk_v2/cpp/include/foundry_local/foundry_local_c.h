@@ -60,7 +60,7 @@
  * Incremented with each release.
  * Used to request the API function table via FoundryLocalGetApi.
  * ----------------------------------------------------------------------- */
-#define FOUNDRY_LOCAL_API_VERSION 3
+#define FOUNDRY_LOCAL_API_VERSION 4
 
 // Payload schemas evolve independently of the function-table ABI.
 #define FOUNDRY_LOCAL_DATA_VERSION 2
@@ -213,6 +213,7 @@ typedef enum flDeviceType {
 typedef enum flCatalogType {
   FOUNDRY_LOCAL_CATALOG_PUBLIC = 0,
   FOUNDRY_LOCAL_CATALOG_LOCAL = 1,
+  FOUNDRY_LOCAL_CATALOG_AZURE_REGISTRY = 2,
 } flCatalogType;
 
 /// Tensor element data types. Values match ONNX TensorProto.DataType.
@@ -280,6 +281,7 @@ typedef enum flTensorDataType {
 #define FOUNDRY_LOCAL_MODEL_PROP_SUPPORTS_TOOL_CALLING_INT "supports_tool_calling"          ///< optional bool (not set or -1=unknown, 0=false, 1=true)
 #define FOUNDRY_LOCAL_MODEL_PROP_SUPPORTS_REASONING_INT "supports_reasoning"                ///< optional bool (not set or -1=unknown, 0=false, 1=true)
 #define FOUNDRY_LOCAL_MODEL_PROP_FILESIZE_MB_INT "filesize_mb"                              ///< optional int32_t
+#define FOUNDRY_LOCAL_MODEL_PROP_MIN_VRAM_BYTES_INT "min_vram_bytes"                        ///< optional int64_t
 #define FOUNDRY_LOCAL_MODEL_PROP_MAX_OUTPUT_TOKENS_INT "max_output_tokens"                  ///< optional int32_t
 #define FOUNDRY_LOCAL_MODEL_PROP_CREATED_AT_UNIX_INT "created_at_unix"                      ///< Unix timestamp. default=0
 #define FOUNDRY_LOCAL_MODEL_PROP_IS_TEST_MODEL_INT "is_test_model"                          ///< bool (0=false, 1=true)
@@ -778,6 +780,10 @@ typedef struct flApi {
                 _Outptr_ flCatalog** out_catalog);
 
   // End V2
+  // V3 adds versioned inference structures without extending this table.
+  FL_API_STATUS(Manager_GetCatalogWithOptions, _In_ const flManager* manager, flCatalogType catalog_type,
+                _In_opt_ const flKeyValuePairs* options, _Outptr_ flCatalog** out_catalog);
+  // End V4
   /* Append new function pointers at the end for future versions and add marker for the end of each version */
 } flApi;
 
@@ -996,6 +1002,7 @@ struct flInferenceApi {
 
 /* --- Configuration API ------------------------------------------------- */
 struct flConfigurationApi {
+  /// Directory paths passed to this API are UTF-8, including on Windows.
   /// Create a configuration. app_name is required and must not be null/empty.
   FL_API_STATUS(Create, _In_ const char* app_name, _Outptr_ flConfiguration** out_config);
   FL_TYPE_RELEASE(Configuration);
@@ -1090,7 +1097,7 @@ struct flCatalogApi {
 
   // End V1
   /// Register a model in a local catalog without taking ownership of its assets.
-  /// `model_path` must identify a model directory containing genai_config.json.
+  /// `model_path` is UTF-8 and must identify a model directory containing genai_config.json.
   /// `model_id` must use the canonical `<name>:<version>` format and be unique in the local catalog.
   /// `metadata.task` is required. The metadata is copied; model identity and location come from the explicit arguments.
   /// Missing display name and modalities receive defaults, while context length comes from model.context_length, then
@@ -1123,7 +1130,7 @@ struct flModelApi {
 
   /* Model handle operations. Catalog owns Model instances. */
   FL_API_STATUS(IsCached, _In_ const flModel* model, _Out_ int* out_cached);
-  /// Returns the inference directory, which may be a revision subdirectory, not the complete cache root.
+  /// Returns the UTF-8 inference directory, which may be a revision subdirectory, not the complete cache root.
   /// Returned path string is owned by the model and valid until the owning manager is destroyed or the model's cache
   /// state changes via Download or RemoveFromCache.
   FL_API_STATUS(GetPath, _In_ const flModel* model, _Out_ const char** out_path);

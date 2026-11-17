@@ -26,6 +26,10 @@ class CpuOnlyEpDetector : public IEpDetector {
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
     return {{"CPU", {"CPUExecutionProvider"}}};
   }
+
+  std::vector<ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}};
+  }
 };
 
 /// Sink logger that drops every message. Test-only — production code that needs an `ILogger&`

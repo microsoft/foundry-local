@@ -5,6 +5,7 @@
 #include "internal_api/test_helpers.h"
 #include "internal_api/test_model_cache.h"
 #include "items/item.h"
+#include "util/utf8_path.h"
 #include "utils/temp_path.h"
 
 #include <foundry_local/foundry_local_c.h>
@@ -68,7 +69,7 @@ class LocalModelCatalogTest : public ::testing::Test {
       std::ofstream(path / relative) << "synthetic";
       components[name] = {{"role", role}, {"filename", relative}};
     };
-    if (task == "text-ranking") {
+    if (task == "ranking") {
       add_component("encoder", "backbone");
       add_component("state_head", "head");
       add_component("action_head", "head");
@@ -83,7 +84,7 @@ class LocalModelCatalogTest : public ::testing::Test {
                           {"components", components}};
     nlohmann::json metadata = {
         {"Name", model_id},
-        {"Alias", task == "text-ranking" ? "clm" : "kev"},
+        {"Alias", task == "ranking" ? "clm" : "kev"},
         {"Task", task},
         {"ComponentManifest", "component_manifest.json"},
         {"License", "MIT"},
@@ -113,6 +114,30 @@ class LocalModelCatalogTest : public ::testing::Test {
   FakeServiceBindings bindings_;
   LocalModelCatalog catalog_;
 };
+
+TEST_F(LocalModelCatalogTest, UnicodePathsSurviveRegistrationAndReload) {
+  const auto unicode_root = root_.path() / u8"caf\u00e9-\u6f22\U0001f600";
+  const auto model_path = unicode_root / "model";
+  const auto cache_path = unicode_root / "cache";
+  WriteConfig(model_path);
+
+  const auto factory = [this](ModelInfo info, std::string path) {
+    return Model::FromLocalRegistration(std::move(info), std::move(path), bindings_.download_manager,
+                                        bindings_.model_load_manager);
+  };
+  {
+    LocalModelCatalog catalog(cache_path, factory, NullLog());
+    auto* registered = catalog.RegisterModel(PathToUtf8(model_path), "unicode-model:1", MakeMetadata());
+    ASSERT_NE(registered, nullptr);
+    EXPECT_TRUE(registered->IsCached());
+  }
+
+  LocalModelCatalog restored(cache_path, factory, NullLog());
+  auto* registered = restored.GetModelVariant("unicode-model:1");
+  ASSERT_NE(registered, nullptr);
+  EXPECT_TRUE(registered->IsCached());
+  EXPECT_EQ(registered->GetPath(), PathToUtf8(std::filesystem::canonical(model_path)));
+}
 
 TEST_F(LocalModelCatalogTest, RegisterResolvesMetadataAndWritesLocalModelInfoCache) {
   auto info = MakeMetadata();
@@ -458,13 +483,13 @@ TEST_F(LocalModelCatalogTest, RegistrationRequiresSupportedTask) {
 
 TEST_F(LocalModelCatalogTest, RegistersMultiComponentTasksAndResolvesAlias) {
   const auto clm_path = root_.path() / "clm";
-  WriteBundle(clm_path, "clm-generic-cpu:1", "text-ranking");
+  WriteBundle(clm_path, "clm-generic-cpu:1", "ranking");
 
   auto* registered = catalog_.RegisterModel(
-      clm_path.string(), "clm-generic-cpu:1", MakeMetadata("text-ranking"));
+      clm_path.string(), "clm-generic-cpu:1", MakeMetadata("ranking"));
 
   ASSERT_NE(registered, nullptr);
-  EXPECT_EQ(registered->Info().task, "text-ranking");
+  EXPECT_EQ(registered->Info().task, "ranking");
   EXPECT_TRUE(registered->IsCached());
   ASSERT_NE(catalog_.GetModel("clm"), nullptr);
   EXPECT_EQ(catalog_.GetModel("clm")->Id(), "clm-generic-cpu:1");
@@ -472,10 +497,10 @@ TEST_F(LocalModelCatalogTest, RegistersMultiComponentTasksAndResolvesAlias) {
 
 TEST_F(LocalModelCatalogTest, BundleRegistrationUsesExplicitIdentityAndTask) {
   const auto bundle_path = root_.path() / "bundle";
-  WriteBundle(bundle_path, "clm-generic-cpu:1", "text-ranking");
+  WriteBundle(bundle_path, "clm-generic-cpu:1", "ranking");
 
   EXPECT_NE(catalog_.RegisterModel(bundle_path.string(), "other:1",
-                                   MakeMetadata("text-ranking")),
+                                   MakeMetadata("ranking")),
             nullptr);
   catalog_.UnregisterModel("other:1");
   EXPECT_THROW(catalog_.RegisterModel(bundle_path.string(), "clm-generic-cpu:1",
@@ -491,28 +516,28 @@ TEST_F(LocalModelCatalogTest, BundleRegistrationUsesExplicitIdentityAndTask) {
   inference.erase("ComponentManifest");
   std::ofstream(inference_path) << inference;
   EXPECT_NE(catalog_.RegisterModel(bundle_path.string(), "clm-generic-cpu:1",
-                                   MakeMetadata("text-ranking")),
+                                   MakeMetadata("ranking")),
             nullptr);
 }
 
 TEST_F(LocalModelCatalogTest, MalformedDeclaredBundleCannotFallBackToGenAiConfig) {
   const auto bundle_path = root_.path() / "bundle";
-  WriteBundle(bundle_path, "clm-generic-cpu:1", "text-ranking");
+  WriteBundle(bundle_path, "clm-generic-cpu:1", "ranking");
   std::filesystem::remove(bundle_path / "inference_model.json");
   std::ofstream(bundle_path / "genai_config.json")
       << R"({"model":{"type":"phi3"}})";
 
   EXPECT_NE(catalog_.RegisterModel(bundle_path.string(), "clm-generic-cpu:1",
-                                   MakeMetadata("text-ranking")),
+                                   MakeMetadata("ranking")),
             nullptr);
 }
 
 TEST_F(LocalModelCatalogTest, PreservesPackageAliasAcrossRegistrationReload) {
   const auto bundle_path = root_.path() / "bundle";
-  WriteBundle(bundle_path, "clm-v0.1-8b-generic-cpu:1", "text-ranking");
+  WriteBundle(bundle_path, "clm-v0.1-8b-generic-cpu:1", "ranking");
   auto* model = catalog_.RegisterModel(
       bundle_path.string(), "clm-v0.1-8b-generic-cpu:1",
-      MakeMetadata("text-ranking"));
+      MakeMetadata("ranking"));
   ASSERT_NE(model, nullptr);
   EXPECT_EQ(model->Alias(), "clm");
 
@@ -526,10 +551,10 @@ TEST_F(LocalModelCatalogTest, PreservesPackageAliasAcrossRegistrationReload) {
 TEST_F(LocalModelCatalogTest,
        DamagedPackageDoesNotMakeRegistrationIndexUnreadable) {
   const auto bundle_path = root_.path() / "bundle";
-  WriteBundle(bundle_path, "clm-v0.1-8b-generic-cpu:1", "text-ranking");
+  WriteBundle(bundle_path, "clm-v0.1-8b-generic-cpu:1", "ranking");
   ASSERT_NE(catalog_.RegisterModel(
                 bundle_path.string(), "clm-v0.1-8b-generic-cpu:1",
-                MakeMetadata("text-ranking")),
+                MakeMetadata("ranking")),
             nullptr);
   std::filesystem::remove(bundle_path / "tokenizer.json");
 
@@ -543,44 +568,44 @@ TEST_F(LocalModelCatalogTest,
 
 TEST_F(LocalModelCatalogTest, RejectsPackageAndRegistrationTaskMismatch) {
   const auto bundle_path = root_.path() / "bundle";
-  WriteBundle(bundle_path, "clm-v0.1-8b-generic-cpu:1", "text-ranking");
+  WriteBundle(bundle_path, "clm-v0.1-8b-generic-cpu:1", "ranking");
 
   EXPECT_THROW(
       catalog_.RegisterModel(
           bundle_path.string(), "clm-v0.1-8b-generic-cpu:1",
-          MakeMetadata("typed-decision")),
+          MakeMetadata("decision")),
       Exception);
   EXPECT_EQ(catalog_.GetModelVariant("clm-v0.1-8b-generic-cpu:1"), nullptr);
 }
 
 TEST_F(LocalModelCatalogTest, NormalizesSupportedPackageProvidersAndRejectsUnknown) {
   const auto cpu_path = root_.path() / "cpu";
-  WriteBundle(cpu_path, "clm-generic-cpu:1", "text-ranking",
+  WriteBundle(cpu_path, "clm-generic-cpu:1", "ranking",
               "CPUExecutionProvider");
   auto* cpu = catalog_.RegisterModel(cpu_path.string(), "clm-generic-cpu:1",
-                                     MakeMetadata("text-ranking"));
+                                     MakeMetadata("ranking"));
   EXPECT_TRUE(cpu->Info().execution_provider.empty());
 
   const auto cuda_path = root_.path() / "cuda";
-  WriteBundle(cuda_path, "clm-cuda-gpu:1", "text-ranking",
+  WriteBundle(cuda_path, "clm-cuda-gpu:1", "ranking",
               "CUDAExecutionProvider");
   auto* cuda = catalog_.RegisterModel(cuda_path.string(), "clm-cuda-gpu:1",
-                                      MakeMetadata("text-ranking"));
+                                      MakeMetadata("ranking"));
   EXPECT_EQ(cuda->Info().execution_provider, "cuda");
 
   for (const auto provider : {"DmlExecutionProvider", "AMDGPUExecutionProvider"}) {
     const auto path = root_.path() / provider;
-    WriteBundle(path, "clm-unsupported:1", "text-ranking", provider);
+    WriteBundle(path, "clm-unsupported:1", "ranking", provider);
     EXPECT_THROW(
         catalog_.RegisterModel(path.string(), "clm-unsupported:1",
-                               MakeMetadata("text-ranking")),
+                               MakeMetadata("ranking")),
         Exception);
   }
 
   const auto unknown_path = root_.path() / "unknown";
-  WriteBundle(unknown_path, "clm-unknown:1", "text-ranking", "mystery");
+  WriteBundle(unknown_path, "clm-unknown:1", "ranking", "mystery");
   EXPECT_THROW(catalog_.RegisterModel(unknown_path.string(), "clm-unknown:1",
-                                      MakeMetadata("text-ranking")),
+                                      MakeMetadata("ranking")),
                Exception);
 }
 

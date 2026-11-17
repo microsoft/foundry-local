@@ -68,7 +68,7 @@ class LocalModelScannerTest : public ::testing::Test {
 
   void CreateBundleDir(const std::string& relative_path,
                        const std::string& model_name,
-                       const std::string& task = "text-ranking") {
+                       const std::string& task = "ranking") {
     const auto root = fs::path(test_dir_) / relative_path;
     CreateFile(relative_path + "/genai_config.json");
     CreateFile(relative_path + "/tokenizer.json");
@@ -79,7 +79,7 @@ class LocalModelScannerTest : public ::testing::Test {
       CreateFile(relative_path + "/" + relative, "synthetic");
       components[name] = {{"role", role}, {"filename", relative}};
     };
-    if (task == "text-ranking") {
+    if (task == "ranking") {
       add_component("encoder", "backbone");
       add_component("state_head", "head");
       add_component("action_head", "head");
@@ -237,6 +237,9 @@ TEST_F(LocalModelScannerTest, IncompleteBundleDownloadIsExcluded) {
   CreateBundleDir("microsoft/clm", "clm-generic-cpu:1");
   CreateFile("microsoft/clm/download.tmp", "");
   EXPECT_TRUE(ScanLocalModels(test_dir_, logger_).empty());
+  const auto root = fs::path(test_dir_) / "microsoft" / "clm";
+  EXPECT_THROW(ReadNonGenerativePackage(root), std::invalid_argument);
+  EXPECT_TRUE(ReadNonGenerativePackage(root, /*allow_in_progress=*/true).has_value());
 }
 
 TEST_F(LocalModelScannerTest, BundleWithoutGenAiConfigIsExcluded) {

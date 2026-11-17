@@ -7,6 +7,7 @@
 #include "inferencing/generative/genai_config.h"
 #include "util/file_lock.h"
 #include "util/time_utils.h"
+#include "util/utf8_path.h"
 
 #include <foundry_local/foundry_local_c.h>
 #include <nlohmann/json.hpp>
@@ -40,8 +41,8 @@ const std::unordered_set<std::string> kSupportedTasks = {
     "chat-completion",
     "coding",
     "embeddings",
-    "text-ranking",
-    "typed-decision",
+    "ranking",
+    "decision",
     "vision-language-chat",
 };
 
@@ -224,7 +225,7 @@ LocalModelCatalog::LocalModelCatalog(std::filesystem::path model_cache_dir, Mode
       lock_path_(model_cache_dir_ / "foundry.local.modelinfo.lock"),
       model_factory_(std::move(model_factory)) {}
 
-std::vector<Model> LocalModelCatalog::FetchModels() const {
+std::vector<Model> LocalModelCatalog::FetchModels(const VariantPolicy&) const {
   std::lock_guard<std::mutex> guard(registration_mutex_);
   FileLock file_lock(lock_path_);
   const auto registrations = LoadRegistrations();
@@ -248,7 +249,7 @@ Model* LocalModelCatalog::RegisterModel(const std::string& model_path_value, con
 
   const auto parsed_id = ValidateRegistrationMetadata(model_id, metadata);
 
-  const std::filesystem::path supplied_path(model_path_value);
+  const auto supplied_path = PathFromUtf8(model_path_value);
   if (HasParentTraversal(supplied_path)) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "model_path must not contain '..' path components");
   }
@@ -268,9 +269,9 @@ Model* LocalModelCatalog::RegisterModel(const std::string& model_path_value, con
     if (package) {
       const auto* task = metadata.GetPropertyStr(FOUNDRY_LOCAL_MODEL_PROP_TASK_STR);
       if (!task ||
-          (*task != "text-ranking" && *task != "typed-decision")) {
+          (*task != "ranking" && *task != "decision")) {
         FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
-                 "multi-component registration requires text-ranking or typed-decision task");
+                 "multi-component registration requires ranking or decision task");
       }
       if (!package->task.empty() && package->task != *task) {
         FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
@@ -280,17 +281,17 @@ Model* LocalModelCatalog::RegisterModel(const std::string& model_path_value, con
       resolved_input_metadata.SetPropertyStr(FOUNDRY_LOCAL_MODEL_PROP_EP_STR,
                                              package->execution_provider);
       package_alias = package->alias;
-      genai_config = GenAIConfig::LoadFromFile(config_path.string());
+      genai_config = GenAIConfig::LoadFromFile(config_path);
     } else if (!DeclaresNonGenerativePackage(model_path) &&
                std::filesystem::is_regular_file(config_path, ec)) {
       const auto* task =
           metadata.GetPropertyStr(FOUNDRY_LOCAL_MODEL_PROP_TASK_STR);
       if (task &&
-          (*task == "text-ranking" || *task == "typed-decision")) {
+          (*task == "ranking" || *task == "decision")) {
         FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
                  "non-generative registration requires component_manifest.json");
       }
-      genai_config = GenAIConfig::LoadFromFile(config_path.string());
+      genai_config = GenAIConfig::LoadFromFile(config_path);
     } else {
       FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
                "model_path must contain genai_config.json or multi-component package metadata");
@@ -317,7 +318,7 @@ Model* LocalModelCatalog::RegisterModel(const std::string& model_path_value, con
     registration = {
         ResolveMetadata(resolved_input_metadata, model_id, parsed_id.name, parsed_id.version, genai_config,
                         package_alias),
-        model_path.string()};
+        PathToUtf8(model_path)};
 
     registrations.push_back(registration);
     SaveRegistrations(registrations);
@@ -450,7 +451,7 @@ std::vector<LocalModelCatalog::Registration> LocalModelCatalog::LoadRegistration
 
   std::ifstream stream(index_path_, std::ios::binary);
   if (!stream) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "failed to open local model registration index: " + index_path_.string());
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "failed to open local model registration index: " + PathToUtf8(index_path_));
   }
 
   nlohmann::json root;
@@ -462,13 +463,13 @@ std::vector<LocalModelCatalog::Registration> LocalModelCatalog::LoadRegistration
 
   if (!root.is_object()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
-             "unsupported or malformed local model registration index: " + index_path_.string());
+             "unsupported or malformed local model registration index: " + PathToUtf8(index_path_));
   }
 
   const auto schema_version = root.value("version", 0);
   if ((schema_version != 1 && schema_version != 2) || !root.contains("models") || !root["models"].is_array()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
-             "unsupported or malformed local model registration index: " + index_path_.string());
+             "unsupported or malformed local model registration index: " + PathToUtf8(index_path_));
   }
 
   std::vector<Registration> registrations;
@@ -498,7 +499,7 @@ std::vector<LocalModelCatalog::Registration> LocalModelCatalog::LoadRegistration
       }
 
       const auto parsed_id = ValidateRegistrationMetadata(model_id, info);
-      std::filesystem::path model_path = item["model_path"].get<std::string>();
+      auto model_path = PathFromUtf8(item["model_path"].get<std::string>());
       if (model_path.empty() || HasParentTraversal(model_path)) {
         FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "model_path is empty or contains '..' components");
       }
@@ -506,7 +507,7 @@ std::vector<LocalModelCatalog::Registration> LocalModelCatalog::LoadRegistration
 
       RemoveLegacyRegistrationProperties(info);
       const bool typed_registration =
-          info.task == "text-ranking" || info.task == "typed-decision";
+          info.task == "ranking" || info.task == "decision";
       if (!typed_registration || info.alias.empty())
         info.alias = DeriveAlias(parsed_id.name);
       info.name = parsed_id.name;
@@ -521,7 +522,7 @@ std::vector<LocalModelCatalog::Registration> LocalModelCatalog::LoadRegistration
         FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "duplicate model_id: " + info.model_id);
       }
 
-      registrations.push_back({std::move(info), model_path.string()});
+      registrations.push_back({std::move(info), PathToUtf8(model_path)});
     } catch (const std::exception& ex) {
       FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL,
                "invalid local model registration at index " + std::to_string(item_index) + ": " + ex.what());
@@ -542,7 +543,8 @@ void LocalModelCatalog::SaveRegistrations(const std::vector<Registration>& regis
 
   const nlohmann::json root = {{"version", 2}, {"catalog_name", "local"}, {"models", std::move(models)}};
   const auto serialized = root.dump(2) + '\n';
-  const auto temp_path = index_path_.string() + ".tmp";
+  auto temp_path = index_path_;
+  temp_path += ".tmp";
   const auto remove_temp = [&temp_path]() noexcept {
     std::error_code ec;
     std::filesystem::remove(temp_path, ec);
@@ -569,7 +571,7 @@ void LocalModelCatalog::SaveRegistrations(const std::vector<Registration>& regis
   }
 
 #ifdef _WIN32
-  if (!MoveFileExW(std::filesystem::path(temp_path).wstring().c_str(), index_path_.wstring().c_str(),
+  if (!MoveFileExW(temp_path.c_str(), index_path_.c_str(),
                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
     remove_temp();
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "failed to commit local model registration index");

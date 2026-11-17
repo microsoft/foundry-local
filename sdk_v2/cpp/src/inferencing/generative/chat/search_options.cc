@@ -105,11 +105,12 @@ RequestBudget ComputeRequestBudget(int64_t prompt_tokens,
 int ValidateGeneratorRequestBudget(int64_t prompt_tokens, int max_output_tokens, int context_limit_tokens) {
   const auto budget = ComputeRequestBudget(prompt_tokens, max_output_tokens, context_limit_tokens);
   if (!budget.fits) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
-             "request requires " + std::to_string(budget.required_tokens) + " total tokens (" +
-                 std::to_string(prompt_tokens) + " input + " + std::to_string(max_output_tokens) +
-                 " output), which exceeds the model's maximum context length of " +
-                 std::to_string(context_limit_tokens) + " tokens");
+    throw ContextLengthException(
+        FL_WHERE_WITH_STACK,
+        "request requires " + std::to_string(budget.required_tokens) + " total tokens (" +
+            std::to_string(prompt_tokens) + " input + " + std::to_string(max_output_tokens) +
+            " output), which exceeds the model's maximum context length of " +
+            std::to_string(context_limit_tokens) + " tokens");
   }
 
   return static_cast<int>(budget.required_tokens);
@@ -155,7 +156,7 @@ std::optional<TurnGuidanceOptions> ResolveTurnGuidanceOptions(const ToolCallCont
 
   const bool tool_call_only = tool_ctx.tool_output && !tool_ctx.text_output;
   if (!guidance_type.empty() && !guidance_data.empty() &&
-      (user_specified_guidance || tool_call_only || tool_ctx.tool_plan)) {
+      (user_specified_guidance || tool_call_only || tool_ctx.tool_plan || tool_ctx.harmony)) {
     return TurnGuidanceOptions{
         std::move(guidance_type),
         std::move(guidance_data),
@@ -248,8 +249,8 @@ EngineTurnOptionsPlan BuildEngineTurnOptionsPlan(const SearchOptions& options,
     plan.seed = *options.seed;
   }
 
-  // Native stops see hidden MESSAGE framing too; framed turns instead match ordinary visible text on the host.
-  if (ShouldForwardStopSequencesToEngine(backend_kind) && !tool_ctx.UsesAssistantTextFraming()) {
+  // Backend stops also see hidden framing and reasoning; protocol-aware turns match only visible text on the host.
+  if (ShouldForwardStopSequencesToEngine(backend_kind) && !tool_ctx.UsesAssistantTextFraming() && !tool_ctx.harmony) {
     plan.stop_sequences = options.stop_sequences;
   }
 
@@ -322,12 +323,9 @@ int ApplySearchOptions(const SearchOptions& options,
     gen_params.SetSearchOption("random_seed", static_cast<double>(*options.seed));
   }
 
-  // Preserve the established Generator default of sampling when the caller supplies no sampling policy.
-  if (sampling.do_sample.has_value()) {
-    gen_params.SetSearchOptionBool("do_sample", *sampling.do_sample);
-  } else {
-    gen_params.SetSearchOptionBool("do_sample", true);
-  }
+  // Honor explicit model defaults; absent metadata retains Foundry's established sampling default.
+  const bool model_do_sample = config.search ? config.search->do_sample.value_or(true) : true;
+  gen_params.SetSearchOptionBool("do_sample", sampling.do_sample.value_or(model_do_sample));
 
   // Early stopping is a beam-search policy, independent from decoded stop strings.
   if (options.early_stopping.value_or(false)) {

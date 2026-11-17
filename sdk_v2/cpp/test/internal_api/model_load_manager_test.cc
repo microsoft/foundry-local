@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #include "inferencing/model_load_manager.h"
 
+#include "catalog/local_model_scanner.h"
 #include "ep_detection/ep_detector.h"
 #include "exception.h"
 #include "inferencing/generative/chat/onnx_chat_engine.h"
@@ -10,14 +11,24 @@
 #include "internal_api/test_model_cache.h"
 #include "logger.h"
 #include "util/path_safety.h"
+#include "util/scope_guard.h"
+#include "util/utf8_path.h"
 #include "utils/temp_path.h"
 
 #include <gtest/gtest.h>
 
+#include <clocale>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <utility>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -25,10 +36,11 @@ namespace {
 class GpuEpDetector : public fl::IEpDetector {
  public:
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-    return {
-        {"CPU", {"CPUExecutionProvider"}},
-        {"GPU", {"CUDAExecutionProvider"}},
-    };
+    return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"CUDAExecutionProvider"}}};
+  }
+
+  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}, {"CUDAExecutionProvider", 0, "GPU", {}}};
   }
 
   bool PrepareForModelLoad(std::string_view ep_name) override {
@@ -42,10 +54,11 @@ class GpuEpDetector : public fl::IEpDetector {
 class WebGpuEpDetector : public fl::IEpDetector {
  public:
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-    return {
-        {"CPU", {"CPUExecutionProvider"}},
-        {"GPU", {"WebGpuExecutionProvider"}},
-    };
+    return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", {"WebGpuExecutionProvider"}}};
+  }
+
+  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}, {"WebGpuExecutionProvider", 0, "GPU", {}}};
   }
 
   bool PrepareForModelLoad(std::string_view ep_name) override {
@@ -63,6 +76,10 @@ class CpuOnlyDetector : public fl::IEpDetector {
     return {{"CPU", {"CPUExecutionProvider"}}};
   }
 
+  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
+    return {{"CPUExecutionProvider", 0, "CPU", {}}};
+  }
+
   bool PrepareForModelLoad(std::string_view ep_name) override {
     prepared_ep = ep_name;
     return true;
@@ -75,7 +92,16 @@ class CpuOnlyDetector : public fl::IEpDetector {
 class AmdGpuEpDetector : public fl::IEpDetector {
  public:
   std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-    return {{"GPU", providers}};
+    return {{"CPU", {"CPUExecutionProvider"}}, {"GPU", providers}};
+  }
+
+  std::vector<fl::ExecutionTarget> GetExecutionTargets() const override {
+    std::vector<fl::ExecutionTarget> targets;
+    for (const auto& provider : providers) {
+      targets.push_back({provider, 0, "GPU", {}});
+    }
+
+    return targets;
   }
 
   bool PrepareForModelLoad(std::string_view ep_name) override {
@@ -91,14 +117,16 @@ class AmdGpuEpDetector : public fl::IEpDetector {
 /// Cleans up on destruction.
 class TempModelDir {
  public:
-  explicit TempModelDir(const std::string& model_name, const std::string& provider = "")
+  explicit TempModelDir(const std::string& model_name,
+                        const std::string& provider = "",
+                        const std::string& model_type = "phi3")
       : root_(fl::test::TempPath::CreateTempDir("fl_model_load_" + model_name + "_")), path_(root_.string()) {
     // Write a minimal genai_config.json
     std::ofstream config(std::filesystem::path(path_) / "genai_config.json");
     if (provider.empty()) {
-      config << R"({"model": {"type": "phi3"}})";
+      config << R"({"model": {"type": ")" << model_type << R"("}})";
     } else {
-      config << R"({"model":{"type":"phi3","decoder":{"session_options":{"provider_options":[{")"
+      config << R"({"model":{"type":")" << model_type << R"(","decoder":{"session_options":{"provider_options":[{")"
              << provider << R"(":{}}]}}}})";
     }
   }
@@ -130,7 +158,113 @@ TEST(ModelPathIdentityTest, MissingPathsNormalizeDotSegmentsAndTrailingSeparator
   EXPECT_FALSE(fl::ModelPathsEqual(model_path.string(), (root.path() / "other-model").string()));
 }
 
+class UnicodeCachedModelTest : public ::testing::TestWithParam<int> {};
+
+TEST_P(UnicodeCachedModelTest, DiscoversAndLoadsModel) {
+  constexpr const char8_t* kDirectoryNames[] = {u8"caf\u00e9", u8"\u6f22\U0001f600"};
+  auto root = fl::test::TempPath::CreateTempDir("fl_unicode_model_");
+  const auto cache = root.path() / kDirectoryNames[GetParam()] / "cache";
+  const auto model_path = cache / "Microsoft" / kDirectoryNames[GetParam()] / "v3";
+  std::filesystem::create_directories(model_path.parent_path());
+  std::filesystem::copy(fl::test::GetTestDataPath("tiny-random-gpt2-fp32-1"), model_path,
+                        std::filesystem::copy_options::recursive);
+  std::ofstream(model_path / "inference_model.json") << R"({"Name":"unicode-model:1"})";
+
+  fl::test::NullLogger logger;
+  const auto models = fl::ScanLocalModels(fl::PathToUtf8(cache), logger);
+  ASSERT_EQ(models.size(), 1u);
+  ASSERT_TRUE(models.contains("unicode-model:1"));
+
+  CpuOnlyDetector ep;
+  fl::ModelLoadManager manager(ep, logger);
+  const auto result = manager.LoadModel(models.at("unicode-model:1"), "unicode-model:1", fl::ExecutionProvider::kCPU);
+  ASSERT_EQ(result.status, fl::ModelLoadManager::LoadStatus::kSuccess);
+  EXPECT_NE(result.model, nullptr);
+
+  EXPECT_EQ(models.at("unicode-model:1"), fl::PathToUtf8(model_path));
+
+  bool removal_started = false;
+  EXPECT_THROW(manager.RunWithUnloadedModelsInDirectory(fl::PathToUtf8(cache), [&] { removal_started = true; }),
+               fl::Exception);
 #ifdef _WIN32
+  if (GetParam() == 0) {
+    const auto alternate_cache = root.path() / u8"CAF\u00c9" / "cache";
+    EXPECT_THROW(manager.RunWithUnloadedModelsInDirectory(fl::PathToUtf8(alternate_cache),
+                                                          [&] { removal_started = true; }),
+                 fl::Exception);
+  }
+#endif
+  EXPECT_FALSE(removal_started);
+  ASSERT_TRUE(manager.UnloadModel("unicode-model:1"));
+  EXPECT_NO_THROW(manager.RunWithUnloadedModelsInDirectory(fl::PathToUtf8(cache), [&] { removal_started = true; }));
+  EXPECT_TRUE(removal_started);
+}
+
+INSTANTIATE_TEST_SUITE_P(NonAsciiPaths, UnicodeCachedModelTest,
+                         ::testing::Values(0, 1));
+
+#ifdef _WIN32
+TEST(ModelPathIdentityTest, MissingWindowsPathsOnlyFoldAsciiCase) {
+  auto root = fl::test::TempPath::CreateTempDir("fl_unicode_identity_");
+  const auto lower = root.path() / u8"caf\u00e9";
+  const auto ascii_upper = root.path() / u8"CAF\u00e9";
+  const auto upper = root.path() / u8"CAF\u00c9";
+  EXPECT_TRUE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(ascii_upper)));
+  EXPECT_FALSE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
+  EXPECT_FALSE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(root.path() / "cafe")));
+}
+
+TEST(ModelPathIdentityTest, ExistingWindowsAsciiCaseVariantsMatchInCaseSensitiveDirectories) {
+  auto root = fl::test::TempPath::CreateTempDir("fl_case_sensitive_unicode_");
+  HANDLE directory = ::CreateFileW(root.path().c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  ASSERT_NE(directory, INVALID_HANDLE_VALUE);
+  fl::ScopeGuard close([&]() noexcept { ::CloseHandle(directory); });
+  FILE_CASE_SENSITIVE_INFO info{FILE_CS_FLAG_CASE_SENSITIVE_DIR};
+  const bool enabled = ::SetFileInformationByHandle(directory, FileCaseSensitiveInfo, &info, sizeof(info)) != FALSE;
+  const auto error = enabled ? ERROR_SUCCESS : ::GetLastError();
+  const bool unsupported = error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED;
+  if (!enabled && (unsupported || error == ERROR_INVALID_PARAMETER)) {
+    GTEST_SKIP() << "filesystem does not support case-sensitive directories";
+  }
+  ASSERT_TRUE(enabled) << "SetFileInformationByHandle failed: " << error;
+
+  const auto lower = root.path() / "model";
+  const auto upper = root.path() / "Model";
+  ASSERT_TRUE(std::filesystem::create_directory(lower));
+  ASSERT_TRUE(std::filesystem::create_directory(upper));
+  EXPECT_TRUE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
+  ASSERT_TRUE(std::filesystem::remove(upper));
+  EXPECT_TRUE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
+  ASSERT_TRUE(std::filesystem::remove(lower));
+  EXPECT_TRUE(fl::ModelPathsEqual(fl::PathToUtf8(lower), fl::PathToUtf8(upper)));
+}
+
+TEST(ModelPathIdentityTest, PreservedUnicodePathSurvivesLegacyWindowsLocale) {
+  const std::string original_locale = std::setlocale(LC_CTYPE, nullptr);
+  struct RestoreLocale {
+    std::string value;
+    ~RestoreLocale() { std::setlocale(LC_CTYPE, value.c_str()); }
+  } restore_locale{original_locale};
+  ASSERT_NE(std::setlocale(LC_CTYPE, ".1252"), nullptr);
+
+  auto root = fl::test::TempPath::CreateTempDir("fl_unicode_selection_");
+  const auto model_path = fl::PathToUtf8(root.path() / u8"caf\u00e9");
+  CpuOnlyDetector ep;
+  fl::test::NullLogger logger;
+  fl::ModelLoadManager manager(ep, logger);
+  manager.PreserveLoadedSelection("model:1", model_path, true);
+
+  std::string observed_path;
+  manager.ReconcileLoadedSelections([&](const std::string&, const std::string& path) {
+    observed_path = path;
+    return true;
+  });
+  EXPECT_NE(observed_path.find("\xc3\xa9"), std::string::npos);
+  EXPECT_TRUE(manager.HasPreservedLoadedSelection("model:1", model_path));
+}
+
 TEST(ModelPathIdentityTest, MissingWindowsExtendedDrivePathMatchesPlainPath) {
   auto root = fl::test::TempPath::CreateTempDir("fl_extended_model_path_");
   const auto model_path = root.path() / "removed-artifact";
@@ -326,19 +460,47 @@ TEST(ModelLoadManagerTest, GenericGpuAutoSelectionDoesNotSelectAmdGpu) {
   EXPECT_TRUE(ep.prepared_ep.empty());
 }
 
-TEST(ModelLoadManagerTest, GenericGpuAutoSelectionStillPrefersCudaThenWebGpuWithAmdGpuAvailable) {
-  for (const auto preferred : {"CUDAExecutionProvider", "WebGpuExecutionProvider"}) {
+TEST(ModelLoadManagerTest, GenericGpuTextModelAutoSelectionPrefersCudaThenWebGpu) {
+  for (const bool cuda_available : {false, true}) {
+    SCOPED_TRACE(cuda_available);
     AmdGpuEpDetector ep;
-    ep.providers.push_back("WebGpuExecutionProvider");
-    if (std::string_view(preferred) == "CUDAExecutionProvider") {
+    if (cuda_available) {
       ep.providers.push_back("CUDAExecutionProvider");
     }
+    ep.providers.push_back("WebGpuExecutionProvider");
     fl::StderrLogger logger;
     TempModelDir dir("generic-gpu-priority");
     fl::ModelLoadManager mgr(ep, logger);
     EXPECT_THROW(mgr.LoadModel(dir.path(), "model-generic-gpu:1"), fl::Exception);
-    EXPECT_EQ(ep.prepared_ep, preferred);
+    EXPECT_EQ(ep.prepared_ep, cuda_available ? "CUDAExecutionProvider" : "WebGpuExecutionProvider");
   }
+}
+
+TEST(ModelLoadManagerTest, GenericGpuMultimodalModelPrefersWebGpuEvenWithCudaAvailable) {
+  for (const bool cuda_available : {false, true}) {
+    SCOPED_TRACE(cuda_available);
+    AmdGpuEpDetector ep;
+    ep.providers.push_back("WebGpuExecutionProvider");
+    if (cuda_available) {
+      ep.providers.push_back("CUDAExecutionProvider");
+    }
+    fl::StderrLogger logger;
+    TempModelDir dir("generic-gpu-priority", "webgpu", "phi3v");
+    fl::ModelLoadManager mgr(ep, logger);
+    EXPECT_THROW(mgr.LoadModel(dir.path(), "model-generic-gpu:1"), fl::Exception);
+    EXPECT_EQ(ep.prepared_ep, "WebGpuExecutionProvider");
+  }
+}
+
+TEST(ModelLoadManagerTest, LoadGenericGpuModel_ExplicitCudaOverride_StillSelectsCuda) {
+  AmdGpuEpDetector ep;
+  ep.providers = {"CUDAExecutionProvider", "WebGpuExecutionProvider"};
+  fl::StderrLogger logger;
+  TempModelDir dir("generic-gpu-explicit-cuda", "webgpu");
+  fl::ModelLoadManager mgr(ep, logger);
+
+  EXPECT_THROW(mgr.LoadModel(dir.path(), "model-generic-gpu:1", fl::ExecutionProvider::kCUDA), fl::Exception);
+  EXPECT_EQ(ep.prepared_ep, "CUDAExecutionProvider");
 }
 
 TEST(ModelLoadManagerTest, LoadRuntimeIdWithFullDmlProviderName_DoesNotRequireDownloadableEp) {
@@ -411,22 +573,28 @@ TEST(ModelLoadManagerTest, LoadCpuModel_AlwaysSucceeds_NoEpGuard) {
   }
 }
 
-TEST(ModelLoadManagerTest, LoadGenericGpuModel_CudaAvailable_AutoSelectsCuda) {
-  GpuEpDetector ep;
-  fl::StderrLogger logger;
-  TempModelDir dir("phi-4-mini-generic-gpu");
-  fl::ModelLoadManager mgr(ep, logger);
+TEST(ModelLoadManagerTest, LoadGenericGpuModel_OnlyCudaAvailable_DoesNotOverrideConfiguredProvider) {
+  for (const auto provider : {"dml", "webgpu"}) {
+    SCOPED_TRACE(provider);
+    GpuEpDetector ep;
+    fl::StderrLogger logger;
+    TempModelDir dir("phi-4-mini-generic-gpu", provider, "phi3v");
+    fl::ModelLoadManager mgr(ep, logger);
 
-  // Will fail at GenAIModelInstance construction, but should NOT fail at EP guard.
-  // The auto-select logic should pick CUDA, and CUDA IS available.
-  try {
-    mgr.LoadModel(dir.path(), "phi-4-mini-generic-gpu");
-  } catch (const fl::Exception& e) {
-    // Should NOT be an EP guard error
-    EXPECT_NE(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
+    try {
+      mgr.LoadModel(dir.path(), "phi-4-mini-generic-gpu");
+      FAIL() << "Expected exception";
+    } catch (const fl::Exception& e) {
+      if (std::string_view(provider) == "webgpu") {
+        EXPECT_EQ(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
+        EXPECT_NE(std::string(e.what()).find("WebGpuExecutionProvider"), std::string::npos);
+      } else {
+        EXPECT_NE(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
+      }
+    }
+
+    EXPECT_TRUE(ep.prepared_ep.empty());
   }
-
-  EXPECT_EQ(ep.prepared_ep, "CUDAExecutionProvider");
 }
 
 TEST(ModelLoadManagerTest, LoadGenericGpuModel_WebGpuAvailable_AutoSelectsWebGpu) {
@@ -498,27 +666,34 @@ TEST_F(ModelLoadManagerUnloadTest, UnloadFailsWhenInUseAndSucceedsAfterSessionsR
   EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias), nullptr);
 }
 
-TEST_F(ModelLoadManagerUnloadTest, SameIdRequiresSameCanonicalPathForLoadLookupAndUnload) {
+TEST_F(ModelLoadManagerUnloadTest, SameIdUsesCanonicalPathForIndependentLoadLookupAndUnload) {
   const auto equivalent_path = std::filesystem::path(model_path_) / ".";
-  const auto different_path = std::filesystem::path(model_path_).parent_path();
+  const auto copy = fl::test::TempPath::CreateTempDir();
+  const auto different_path = copy.path() / "model";
+  std::filesystem::copy(fl::test::GetTestDataPath("tiny-paged-attention"), different_path,
+                        std::filesystem::copy_options::recursive);
 
   const auto idempotent = mgr_->LoadModel(equivalent_path.string(), fl::test::kTestChatModelAlias);
   EXPECT_EQ(idempotent.status, fl::ModelLoadManager::LoadStatus::kModelAlreadyLoaded);
   EXPECT_EQ(idempotent.model, instance_);
 
-  try {
-    mgr_->LoadModel(different_path.string(), fl::test::kTestChatModelAlias);
-    FAIL() << "Expected a same-ID path collision";
-  } catch (const fl::Exception& e) {
-    EXPECT_EQ(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
-    EXPECT_NE(std::string(e.what()).find("different path"), std::string::npos);
+  const auto other = mgr_->LoadModel(different_path.string(), fl::test::kTestChatModelAlias);
+  ASSERT_EQ(other.status, fl::ModelLoadManager::LoadStatus::kSuccess);
+  EXPECT_NE(other.model, instance_);
+  EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias, different_path.string()), other.model);
+  EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias, equivalent_path.string()), instance_);
+  EXPECT_THROW(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias), fl::Exception);
+  EXPECT_THROW(mgr_->UnloadModel(fl::test::kTestChatModelAlias), fl::Exception);
+
+  {
+    auto session = mgr_->AcquireSessionModel(fl::test::kTestChatModelAlias, different_path.string());
+    EXPECT_EQ(other.model->SessionRefCount(), 1);
+    EXPECT_EQ(instance_->SessionRefCount(), 0);
+    EXPECT_TRUE(mgr_->UnloadModel(fl::test::kTestChatModelAlias, equivalent_path.string()));
+    EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias), other.model);
+    EXPECT_THROW(mgr_->UnloadModel(fl::test::kTestChatModelAlias, different_path.string()), fl::Exception);
   }
-
-  EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias, different_path.string()), nullptr);
-  EXPECT_FALSE(mgr_->UnloadModel(fl::test::kTestChatModelAlias, different_path.string()));
-  EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias), instance_);
-
-  EXPECT_TRUE(mgr_->UnloadModel(fl::test::kTestChatModelAlias, equivalent_path.string()));
+  EXPECT_TRUE(mgr_->UnloadModel(fl::test::kTestChatModelAlias, different_path.string()));
   EXPECT_EQ(mgr_->GetLoadedModel(fl::test::kTestChatModelAlias), nullptr);
 }
 

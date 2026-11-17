@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 #include "catalog/catalog_cache.h"
+#include "util/utf8_path.h"
 
 #include <fmt/format.h>
 
@@ -73,8 +74,8 @@ CatalogCache::CatalogCache(std::string cache_directory, ILogger& logger)
                 "snapshot parser version must match cache writer version");
 }
 
-std::string CatalogCache::CacheFilePath() const {
-  return (fs::path(cache_directory_) / kCacheFileName).string();
+fs::path CatalogCache::CacheFilePath() const {
+  return PathFromUtf8(cache_directory_) / kCacheFileName;
 }
 
 void CatalogCache::Load() {
@@ -85,7 +86,7 @@ void CatalogCache::Load() {
 
   std::ifstream file(path);
   if (!file.is_open()) {
-    logger_.Log(LogLevel::Warning, fmt::format("catalog cache: could not open {}", path));
+    logger_.Log(LogLevel::Warning, fmt::format("catalog cache: could not open {}", PathToUtf8(path)));
     return;
   }
 
@@ -94,15 +95,15 @@ void CatalogCache::Load() {
   std::string contents((std::istreambuf_iterator<char>(file)),
                        std::istreambuf_iterator<char>());
 
-  cached_models_ = ParseCatalogSnapshot(contents, path, logger_);
+  cached_models_ = ParseCatalogSnapshot(contents, PathToUtf8(path), logger_);
 }
 
-void CatalogCache::Save(const std::vector<ModelInfo>& models) {
+void CatalogCache::Save(const std::vector<ModelInfo>& models, bool force) {
   try {
     auto path = CacheFilePath();
 
     // Freshness check: skip save if existing cache file is less than 6 hours old.
-    if (fs::exists(path)) {
+    if (!force && fs::exists(path)) {
       try {
         std::ifstream existing_file(path);
         if (existing_file.is_open()) {
@@ -121,7 +122,8 @@ void CatalogCache::Save(const std::vector<ModelInfo>& models) {
       } catch (...) {
         // If we can't read the existing file's timestamp, proceed with save.
         logger_.Log(LogLevel::Information,
-                    fmt::format("catalog cache: could not read existing cache timestamp in {}, proceeding with save", path));
+                    fmt::format("catalog cache: could not read existing cache timestamp in {}, proceeding with save",
+                                PathToUtf8(path)));
       }
     }
 
@@ -144,12 +146,13 @@ void CatalogCache::Save(const std::vector<ModelInfo>& models) {
     // Atomic write: stream to a sibling temp file, then rename over the destination.
     // This prevents a crash mid-write from leaving a truncated/corrupt cache that
     // would fail to parse on next startup.
-    auto temp_path = path + ".tmp." + std::to_string(FL_GETPID());
+    auto temp_path = path;
+    temp_path += ".tmp." + std::to_string(FL_GETPID());
 
     {
       std::ofstream file(temp_path, std::ios::trunc | std::ios::binary);
       if (!file.is_open()) {
-        logger_.Log(LogLevel::Warning, fmt::format("catalog cache: could not write {}", temp_path));
+        logger_.Log(LogLevel::Warning, fmt::format("catalog cache: could not write {}", PathToUtf8(temp_path)));
         return;
       }
 
@@ -160,7 +163,7 @@ void CatalogCache::Save(const std::vector<ModelInfo>& models) {
         std::error_code rm_ec;
         fs::remove(temp_path, rm_ec);
         logger_.Log(LogLevel::Warning,
-                    fmt::format("catalog cache: failed to write {} fully", temp_path));
+                    fmt::format("catalog cache: failed to write {} fully", PathToUtf8(temp_path)));
         return;
       }
     }
@@ -172,7 +175,7 @@ void CatalogCache::Save(const std::vector<ModelInfo>& models) {
       fs::remove(temp_path, rm_ec);
       logger_.Log(LogLevel::Warning,
                   fmt::format("catalog cache: failed to rename {} -> {}: {}",
-                              temp_path, path, rename_ec.message()));
+                              PathToUtf8(temp_path), PathToUtf8(path), rename_ec.message()));
       return;
     }
 

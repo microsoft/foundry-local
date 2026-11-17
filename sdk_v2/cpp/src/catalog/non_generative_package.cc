@@ -4,6 +4,7 @@
 #include "inferencing/generative/genai_config.h"
 #include "inferencing/execution_provider.h"
 #include "util/path_safety.h"
+#include "util/utf8_path.h"
 
 #include <nlohmann/json.hpp>
 
@@ -33,7 +34,7 @@ std::string NormalizeProvider(std::string_view provider) {
 
 fs::path ContainedRegularFile(const fs::path& canonical_root,
                               const std::string& relative, const char* field) {
-  const fs::path relative_path(relative);
+  const auto relative_path = PathFromUtf8(relative);
   if (relative_path.empty() || relative_path.is_absolute())
     throw std::invalid_argument(std::string(field) +
                                 " must be package-relative");
@@ -93,19 +94,19 @@ bool DeclaresNonGenerativePackage(const fs::path& package_root) {
     const auto inference = nlohmann::json::parse(stream);
     const auto task = inference.value("Task", std::string{});
     return inference.contains("ComponentManifest") ||
-           task == "text-ranking" || task == "typed-decision";
+           task == "ranking" || task == "decision";
   } catch (const nlohmann::json::exception&) {
     return false;
   }
 }
 
 std::optional<NonGenerativePackageMetadata> ReadNonGenerativePackage(
-    const fs::path& package_root) {
+    const fs::path& package_root, bool allow_in_progress) {
   std::error_code ec;
   const auto canonical_root = fs::canonical(package_root, ec);
   if (ec || !fs::is_directory(canonical_root, ec)) return std::nullopt;
   if (!DeclaresNonGenerativePackage(canonical_root)) return std::nullopt;
-  if (fs::exists(canonical_root / "download.tmp")) {
+  if (!allow_in_progress && fs::exists(canonical_root / "download.tmp")) {
     throw std::invalid_argument("package contains download.tmp");
   }
 
@@ -130,7 +131,7 @@ std::optional<NonGenerativePackageMetadata> ReadNonGenerativePackage(
                            "genai_config.json");
   ContainedRegularFile(canonical_root, "tokenizer.json", "tokenizer.json");
   ContainedRegularFile(canonical_root, "tokenizer_config.json", "tokenizer_config.json");
-  result.config = GenAIConfig::LoadFromFile(config_path.string());
+  result.config = GenAIConfig::LoadFromFile(config_path);
   result.execution_provider =
       NormalizeProvider(result.config.DefaultProvider());
 

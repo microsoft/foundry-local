@@ -16,6 +16,7 @@
 #include "inferencing/session/response.h"
 #include "items/message_item.h"
 #include "util/sha256.h"
+#include "util/utf8_path.h"
 #include "utils/temp_path.h"
 
 #include <gtest/gtest.h>
@@ -41,6 +42,10 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/proc_info.h>
+#endif
 extern char** environ;
 #endif
 
@@ -508,6 +513,18 @@ TEST_F(BootstrapDescriptorTest, ExecutableBootstrapsIndependentlyAndActuallyExit
                                            second_reply.value.at("connection").get<uint64_t>());
   auto first_manager = api::CreateHostedBackend(metadata, [first_context](bool) { return first_context; });
   auto second_manager = api::CreateHostedBackend(metadata, [second_context](bool) { return second_context; });
+  const auto unicode_path = root_ / u8"host-model-\u6f22\U0001f600";
+  std::filesystem::copy(std::filesystem::path(FOUNDRY_LOCAL_TEST_DATA_DIR) / "tiny-paged-attention", unicode_path,
+                        std::filesystem::copy_options::recursive);
+  auto& unicode_catalog = first_manager->GetCatalog(CatalogType::kLocal);
+  auto* unicode_model = unicode_catalog.RegisterModel(PathToUtf8(unicode_path), "unicode-host-model:1", info);
+  ASSERT_NE(unicode_model, nullptr);
+  EXPECT_EQ(unicode_model->GetPath(), PathToUtf8(std::filesystem::canonical(unicode_path)));
+  unicode_model->Load();
+  EXPECT_TRUE(unicode_model->IsLoaded());
+  unicode_model->Unload();
+  unicode_catalog.UnregisterModel("unicode-host-model:1");
+
   auto* first_model = first_manager->GetCatalog(CatalogType::kLocal).GetModelVariant("bootstrap-model:1");
   auto* second_model = second_manager->GetCatalog(CatalogType::kLocal).GetModelVariant("bootstrap-model:1");
   first_model->Load();
@@ -618,6 +635,18 @@ TEST_F(BootstrapDescriptorTest, CoordinatorStartsOnceSharesOwnersReconnectsAndRe
 #endif
   const auto record = first.Store().Read();
   ASSERT_TRUE(record && record->process);
+#ifdef __APPLE__
+  proc_bsdinfo process_info{};
+  constexpr auto process_info_size = static_cast<int>(sizeof(process_info));
+  const auto bytes = proc_pidinfo(static_cast<int>(record->process->pid), PROC_PIDTBSDINFO, 0, &process_info,
+                                  process_info_size);
+  ASSERT_EQ(bytes, process_info_size);
+  EXPECT_NE(process_info.pbi_flags & PROC_FLAG_EXEC, 0u) << "The detached host must exec before loading runtime libraries";
+  {
+    const auto startup_lock = first.Store().Lock(Clock::now() + 1s);
+    ASSERT_TRUE(startup_lock) << "The resumed host must release its startup lease after publishing its identity";
+  }
+#endif
   ProcessWatch predecessor(*record->process);
   EXPECT_EQ(owner_a->Call(Operation::Observe, Json::object()).at("owners"), 2);
   owner_a->Close();
@@ -776,21 +805,27 @@ TEST_F(BootstrapDescriptorTest, PublicConfigurationLazilyRoutesExistingApisThrou
     flCatalog* public_catalog = nullptr;
     flModel* cached_model = nullptr;
     ASSERT_FL_OK(native, native->Manager_GetCatalogByType(manager, FOUNDRY_LOCAL_CATALOG_PUBLIC, &public_catalog));
+    EXPECT_FALSE(coordinator.Store().Read());
     ASSERT_FL_OK(native, native->GetCatalogApi()->GetModelVariant(public_catalog, "tiny-cache:1", &cached_model));
     ASSERT_NE(cached_model, nullptr);
+    EXPECT_FALSE(coordinator.Store().Read());
     int cached = 0;
     ASSERT_FL_OK(native, model_api->IsCached(cached_model, &cached));
     ASSERT_EQ(cached, 1);
     EXPECT_FALSE(coordinator.Store().Read());
     ASSERT_FL_OK(native, model_api->Load(cached_model));
+    const auto record = coordinator.Store().Read();
+    ASSERT_TRUE(record && record->process);
+    ProcessWatch process(*record->process);
     ASSERT_FL_OK(native, inference->Session_Create(cached_model, &first));
     inference->Session_Release(first);
     first = nullptr;
     ASSERT_FL_OK(native, model_api->Unload(cached_model));
     ASSERT_FL_OK(native, model_api->Load(model));
-    const auto record = coordinator.Store().Read();
-    ASSERT_TRUE(record && record->process);
-    ProcessWatch process(*record->process);
+    const auto loaded_record = coordinator.Store().Read();
+    ASSERT_TRUE(loaded_record && loaded_record->process);
+    EXPECT_EQ(loaded_record->process, record->process);
+    EXPECT_EQ(loaded_record->child.incarnation, record->child.incarnation);
     ASSERT_FL_OK(native, model_api->IsLoaded(model, &loaded));
     EXPECT_EQ(loaded, 1);
 #ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE

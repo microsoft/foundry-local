@@ -56,6 +56,22 @@ void ExpectConfigError(const std::string& path, const std::string& message_fragm
 // IsMultiModal
 // ========================================================================
 
+TEST_F(GenAIConfigTest, DeviceSelectionPreservesConfiguredOrdinalAndHardwareFilter) {
+  const auto config = GenAIConfig::LoadFromFile(WriteFile("selection.json", R"({
+    "model":{"decoder":{"session_options":{"provider_options":[
+      {"cuda":{"device_id":"1"}},
+      {"webgpu":{"device_filtering_options":{"hardware_vendor_id":4318}}},
+      {"dml":{"enable_metacommands":"1"}}
+    ]}}}
+  })"));
+  EXPECT_EQ(config.ProviderDeviceSelection("CUDAExecutionProvider").device_id, "1");
+  EXPECT_FALSE(config.ProviderDeviceSelection("cuda").has_hardware_filter);
+  EXPECT_TRUE(config.ProviderDeviceSelection("WebGpuExecutionProvider").has_hardware_filter);
+  EXPECT_FALSE(config.ProviderDeviceSelection("dml").IsConstrained());
+  EXPECT_FALSE(config.ProviderDeviceSelection("cpu").IsConstrained());
+  EXPECT_FALSE(GenAIConfig{}.ProviderDeviceSelection("cuda").IsConstrained());
+}
+
 TEST(GenAIConfigModelTest, IsMultiModalTrueForKnownTypes) {
   GenAIConfig::OnnxModel model;
 
@@ -206,6 +222,25 @@ TEST_F(GenAIConfigTest, LoadFullConfig) {
 
   ASSERT_TRUE(config.search.has_value());
   EXPECT_EQ(config.search->max_length, 2048);
+  EXPECT_FALSE(config.search->do_sample.has_value());
+}
+
+TEST_F(GenAIConfigTest, LoadExplicitSamplingDefaults) {
+  for (const bool do_sample : {false, true}) {
+    auto path = WriteFile("genai_config.json",
+                          std::string(R"({"search":{"do_sample":)") + (do_sample ? "true" : "false") + "}}");
+    const auto config = GenAIConfig::LoadFromFile(path);
+    ASSERT_TRUE(config.search.has_value());
+    ASSERT_TRUE(config.search->do_sample.has_value());
+    EXPECT_EQ(*config.search->do_sample, do_sample);
+  }
+}
+
+TEST_F(GenAIConfigTest, RejectsNonBooleanSamplingDefault) {
+  for (const auto* value : {"null", "0", R"("false")"}) {
+    auto path = WriteFile("genai_config.json", std::string(R"({"search":{"do_sample":)") + value + "}}");
+    ExpectConfigError(path, "search.do_sample must be a boolean");
+  }
 }
 
 TEST_F(GenAIConfigTest, LoadMinimalConfig) {

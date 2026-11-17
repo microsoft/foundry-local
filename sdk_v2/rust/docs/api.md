@@ -84,6 +84,8 @@ pub struct FoundryLocalManager { /* private fields */ }
 |--------|-----------|-------------|
 | `create` | `fn create(config: FoundryLocalConfig) -> Result<Arc<Self>, FoundryLocalError>` | Initialise the SDK. Live handles reuse the same instance; conflicting hosted/in-process modes are rejected, including when derived handles retain it. Other settings remain those of the first configuration. Once the final native handle is dropped, a later call builds a fresh instance. |
 | `catalog` | `fn catalog(&self) -> &Catalog` | Access the model catalog. |
+| `get_catalog` | `fn get_catalog(&self, catalog_type: CatalogType) -> Result<Catalog, FoundryLocalError>` | Select the public or local catalog without options (legacy API route). |
+| `get_catalog_with_options` | `fn get_catalog_with_options(&self, catalog_type: CatalogType, options: &CatalogOptions) -> Result<Catalog, FoundryLocalError>` | Select a catalog with string settings. `CatalogType::AzureRegistry` requires `name`; optional `credential` is `azure_cli` (default) or `workload_identity`. Requires native API v4 except for empty-options public/local calls. Native code owns catalog identity and caching. |
 | `urls` | `fn urls(&self) -> Result<Vec<String>, FoundryLocalError>` | Observe current listening URLs without starting the service or acquiring shared-host ownership. Empty when no listener is running. |
 | `start_web_service` | `async fn start_web_service(&self) -> Result<(), FoundryLocalError>` | Start the local web service. Retrieve listening URLs via `urls()`. |
 | `stop_web_service` | `async fn stop_web_service(&self) -> Result<(), FoundryLocalError>` | Stop the local web service. |
@@ -488,7 +490,7 @@ once on the SDK's blocking worker.
 
 ### RankingSession
 
-A typed session for loaded models whose task is `text-ranking`. Requests and
+A typed session for loaded models whose task is `ranking`. Requests and
 results use the same JSON contract as `POST /v1/rank`. Dereferences to
 [`Session`](#session).
 
@@ -506,7 +508,7 @@ impl Deref for RankingSession { type Target = Session; }
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `new` | `async fn new(model: &Model) -> Result<RankingSession, FoundryLocalError>` | Open a ranking session on a loaded `text-ranking` model. Returns `Validation` for any other task. |
+| `new` | `async fn new(model: &Model) -> Result<RankingSession, FoundryLocalError>` | Open a ranking session on a loaded `ranking` model. Returns `Validation` for any other task. |
 | `rank` | `async fn rank(&self, request: &RankingRequest) -> Result<RankingResult, FoundryLocalError>` | Validate and rank the request's candidate answers; validates the native response before returning it. |
 | `into_session` | `fn into_session(self) -> Session` | Consume this handle, yielding the base session. |
 
@@ -559,7 +561,7 @@ pub struct RankingResult {
 
 ### DecisionSession
 
-A typed session for loaded models whose task is `typed-decision`. Requests and
+A typed session for loaded models whose task is `decision`. Requests and
 results use the same JSON contract as `POST /v1/systemone`. Dereferences to
 [`Session`](#session).
 
@@ -577,7 +579,7 @@ impl Deref for DecisionSession { type Target = Session; }
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `new` | `async fn new(model: &Model) -> Result<DecisionSession, FoundryLocalError>` | Open a decision session on a loaded `typed-decision` model. Returns `Validation` for any other task. |
+| `new` | `async fn new(model: &Model) -> Result<DecisionSession, FoundryLocalError>` | Open a decision session on a loaded `decision` model. Returns `Validation` for any other task. |
 | `decide` | `async fn decide(&self, request: &DecisionRequest) -> Result<DecisionResult, FoundryLocalError>` | Validate and evaluate all keyed typed questions; validates the native response before returning it. |
 | `into_session` | `fn into_session(self) -> Session` | Consume this handle, yielding the base session. |
 

@@ -31,6 +31,8 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -65,7 +67,12 @@ inline const char* Version() noexcept;
 namespace detail {
 
 inline uint32_t api_version() {
-  static const uint32_t version = FoundryLocalGetApi(FOUNDRY_LOCAL_API_VERSION) ? FOUNDRY_LOCAL_API_VERSION : 2;
+  static const uint32_t version = [] {
+    for (uint32_t candidate = FOUNDRY_LOCAL_API_VERSION; candidate >= 2; --candidate) {
+      if (FoundryLocalGetApi(candidate)) return candidate;
+    }
+    throw std::runtime_error("Foundry Local runtime does not support API versions 4, 3 or 2");
+  }();
   return version;
 }
 
@@ -245,6 +252,7 @@ class Configuration {
   Configuration(Configuration&&) noexcept = default;
   Configuration& operator=(Configuration&&) noexcept = default;
 
+  /// Directory paths passed to Configuration are UTF-8, including on Windows.
   /// Optional. Directory for Foundry Local SDK app data. Defaults to ~/.<app_name>.
   /// Use `{home}` as a placeholder for the user's home directory.
   Configuration& SetAppDataDir(const std::string& value);
@@ -709,6 +717,7 @@ class IModel {
   virtual ModelInfo GetInfo() const = 0;
   virtual bool IsCached() const = 0;
   virtual bool IsLoaded() const = 0;
+  /// Returns the inference directory as UTF-8.
   virtual std::string_view GetPath() const = 0;
   virtual InputOutputInfo GetInputOutputInfo() const = 0;
   virtual ModelList GetVariants() const = 0;
@@ -831,7 +840,7 @@ class ICatalog {
   /// Metadata is copied. Missing display name and modalities receive defaults, while context length comes from
   /// model.context_length, then search.max_length, when positive. A caller-supplied provider remains the default
   /// IModel::Load override; when omitted, runtime metadata remains unset and genai_config.json selects the provider.
-  /// The catalog does not take ownership of `model_path` and never deletes its contents.
+  /// `model_path` is UTF-8. The catalog does not take ownership of it and never deletes its contents.
   virtual std::unique_ptr<IModel> RegisterModel(const std::string& model_path, const std::string& model_id,
                                                 const ModelInfo& metadata) = 0;
   /// Unregister without deleting model assets. A model ID removes only that version/variant; an alias removes all of
@@ -895,6 +904,8 @@ class Manager {
 
   /// Get a manager-owned catalog for querying models.
   ICatalog& GetCatalog(flCatalogType type = FOUNDRY_LOCAL_CATALOG_PUBLIC) const;
+  /// Azure Registry accepts "name" (required) and "credential" (azure_cli or workload_identity).
+  ICatalog& GetCatalog(flCatalogType type, const KeyValuePairs& options) const;
 
   /// Start the embedded web service.
   void StartWebService();
@@ -932,6 +943,11 @@ class Manager {
 
     mutable Catalog public_;
     mutable Catalog local_;
+    struct Configured {
+      std::mutex mutex;
+      std::map<flCatalog*, std::unique_ptr<Catalog>> catalogs;
+    };
+    std::shared_ptr<Configured> configured_ = std::make_shared<Configured>();
   };
 
   detail::Base<flManager> handle_;

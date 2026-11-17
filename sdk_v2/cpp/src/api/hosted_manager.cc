@@ -11,6 +11,7 @@
 #include "items/text_item.h"
 #include "util/path_safety.h"
 #include "util/scope_guard.h"
+#include "util/utf8_path.h"
 
 #include <filesystem>
 #include <exception>
@@ -32,6 +33,8 @@ const char* CatalogName(CatalogType catalog) {
       return "public";
     case CatalogType::kLocal:
       return "local";
+    case CatalogType::kAzureRegistry:
+      return "azure_registry";
   }
 
   FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "unknown catalog type");
@@ -81,7 +84,7 @@ class HostedState {
 
   bool IsClosed() const noexcept { return closed_.load(std::memory_order_acquire); }
 
-  void RefreshCatalog(CatalogType catalog) const {
+  void RefreshCatalog(CatalogType catalog, std::shared_ptr<HostedContext> host_context = {}) const {
     RequireOpen();
     metadata->ReconcileLoadedSelections([this](const std::string& id, const std::string& path) {
       const auto context = Connect(false);
@@ -92,10 +95,15 @@ class HostedState {
                  .get<bool>();
     });
     if (catalog == CatalogType::kPublic) {
-      const auto context = Connect(false);
-      metadata->SetCatalogRuntimeDevices(
-          context ? context->Call(Operation::RuntimeDevices, Json::object()).get<DeviceProviders>()
-                  : metadata->GetRuntimeDevices());
+      if (!host_context) {
+        host_context = Connect(false);
+      }
+
+      auto snapshot = host_context
+              ? DecodeRuntimeDeviceSnapshot(
+                host_context->Call(Operation::RuntimeDevices, {{"include_execution_targets", true}}))
+              : RuntimeDeviceSnapshot{};
+      metadata->SetCatalogRuntimeDevices(std::move(snapshot.devices), std::move(snapshot.execution_targets));
     }
   }
 
@@ -201,7 +209,8 @@ class HostedModel final : public ModelBackend {
   void Download(std::function<int(float)> progress) override {
     state_.RequireOpen();
     const auto owner = state_.metadata;
-    state_.RefreshCatalog(catalog_);
+    const auto context = catalog_ == CatalogType::kPublic ? state_.Connect(true) : std::shared_ptr<HostedContext>{};
+    state_.RefreshCatalog(catalog_, context);
     source_.Download(std::move(progress));
   }
 
@@ -213,13 +222,18 @@ class HostedModel final : public ModelBackend {
   bool PreserveLoadedSelection(bool preserve) override { return source_.PreserveLoadedSelection(preserve); }
 
   void Load(std::optional<std::string_view> expected_path) override {
-    state_.RefreshCatalog(catalog_);
+    auto context = catalog_ == CatalogType::kPublic ? state_.Connect(true) : std::shared_ptr<HostedContext>{};
+    state_.RefreshCatalog(catalog_, context);
     std::lock_guard lock(state_.selection_mutex);
     std::unique_ptr<LoadedSelectionReservation> reservation;
     const auto selected = state_.metadata->CaptureModel(source_, &reservation);
     RequirePath(selected->GetPath(), expected_path);
     const auto payload = Json{{"model", EncodeModelSelection(catalog_, *selected)}};
-    state_.Connect(true)->Call(Operation::Load, payload);
+    if (!context) {
+      context = state_.Connect(true);
+    }
+
+    context->Call(Operation::Load, payload);
     reservation->Commit();
   }
 
@@ -247,7 +261,7 @@ class HostedModel final : public ModelBackend {
     {
       std::lock_guard lock(state_.selection_mutex);
       const auto& id = source_.Info().model_id;
-      for (auto* variant : source_.Variants()) {
+      for (auto* variant : source_.Variants(/*include_hidden=*/true)) {
         if (variant->Info().model_id == id) {
           selected = variant;
           break;
@@ -285,12 +299,12 @@ class HostedModel final : public ModelBackend {
     return descriptors->View();
   }
 
-  std::vector<ModelBackend*> Variants() const override {
+  std::vector<ModelBackend*> Variants(bool include_hidden) const override {
     if (owned_) {
       return {const_cast<HostedModel*>(this)};
     }
 
-    return handles_.Get(catalog_, source_.Variants());
+    return handles_.Get(catalog_, source_.Variants(include_hidden));
   }
 
   void SelectVariant(const ModelBackend& variant) override {
@@ -301,7 +315,8 @@ class HostedModel final : public ModelBackend {
   }
 
   std::unique_ptr<SessionBackend> CreateSession() const override {
-    state_.RefreshCatalog(catalog_);
+    auto context = catalog_ == CatalogType::kPublic ? state_.Connect(true) : std::shared_ptr<HostedContext>{};
+    state_.RefreshCatalog(catalog_, context);
     std::unique_ptr<LoadedSelectionReservation> reservation;
     Json payload;
     {
@@ -310,7 +325,10 @@ class HostedModel final : public ModelBackend {
           state_.metadata->CaptureModel(source_, &reservation);
       payload = {{"model", EncodeModelSelection(catalog_, *selected)}};
     }
-    const auto context = state_.Connect(true);
+    if (!context) {
+      context = state_.Connect(true);
+    }
+
     const auto identity = DecodeObjectIdentity(
         context->Call(Operation::CreateSession, payload));
     reservation->Commit();
@@ -459,7 +477,7 @@ class HostedCatalog final : public CatalogBackend {
     }
 
     const auto context = state_.Connect(true);
-    const auto absolute = path.empty() ? path : std::filesystem::absolute(path).string();
+    const auto absolute = path.empty() ? path : PathToUtf8(std::filesystem::absolute(PathFromUtf8(path)));
     const auto result = context->Call(
         Operation::RegisterModel,
         {{"catalog", CatalogName(type_)}, {"path", absolute}, {"id", id}, {"metadata", EncodeModelInfo(metadata)}});
@@ -507,6 +525,9 @@ class HostedManager final : public ManagerBackend {
         return public_catalog_;
       case CatalogType::kLocal:
         return local_catalog_;
+      case CatalogType::kAzureRegistry:
+        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
+                 "Azure Registry catalog requires option 'name'");
     }
 
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "unknown catalog type");
@@ -578,7 +599,8 @@ class HostedManager final : public ManagerBackend {
       }
     } else {
       for (const auto& ep : state_->metadata->GetDiscoverableEps()) {
-        values.push_back({ep.name, false});
+        // Built-in WebGPU is ready even before a host starts; plugin EPs are not.
+        values.push_back({ep.name, std::string_view(ep.name) == "WebGpuExecutionProvider" && ep.is_registered});
       }
     }
 
@@ -605,14 +627,19 @@ class HostedManager final : public ManagerBackend {
   }
 
   DeviceProviders GetRuntimeDevices() const override {
-    const auto context = state_->Connect(false);
-    return context ? context->Call(Operation::RuntimeDevices, Json::object()).get<DeviceProviders>()
-                   : state_->metadata->GetRuntimeDevices();
+    return GetRuntimeDeviceSnapshot().devices;
   }
 
-  void SetCatalogRuntimeDevices(DeviceProviders devices) override {
+  RuntimeDeviceSnapshot GetRuntimeDeviceSnapshot() const override {
+    const auto context = state_->Connect(false);
+    return context ? DecodeRuntimeDeviceSnapshot(
+                         context->Call(Operation::RuntimeDevices, {{"include_execution_targets", true}}))
+                   : RuntimeDeviceSnapshot{};
+  }
+
+  void SetCatalogRuntimeDevices(DeviceProviders devices, std::vector<ExecutionTarget> execution_targets) override {
     state_->RequireOpen();
-    state_->metadata->SetCatalogRuntimeDevices(std::move(devices));
+    state_->metadata->SetCatalogRuntimeDevices(std::move(devices), std::move(execution_targets));
   }
 
   EpDownloadResult DownloadAndRegisterEps(const std::vector<std::string>* names,

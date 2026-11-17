@@ -8,6 +8,10 @@ if(NOT CMAKE_CROSSCOMPILING AND NOT ANDROID AND NOT IOS)
     target_include_directories(sdk-dependency-probe PRIVATE ../include)
     target_compile_options(sdk-dependency-probe PRIVATE ${FOUNDRY_LOCAL_COMPILE_OPTIONS})
     target_link_libraries(sdk-dependency-probe PRIVATE ${CMAKE_DL_LIBS})
+    if(WIN32)
+        add_test(NAME sdk-dependency-probe-unicode-home
+            COMMAND sdk-dependency-probe "$<TARGET_FILE:foundry_local>" "${CMAKE_CURRENT_BINARY_DIR}/probe-é")
+    endif()
 
     add_executable(cpp-api-v2-compatibility cpp-api-v2-compatibility.cc)
     target_include_directories(cpp-api-v2-compatibility PRIVATE ../include)
@@ -15,6 +19,9 @@ if(NOT CMAKE_CROSSCOMPILING AND NOT ANDROID AND NOT IOS)
     target_compile_options(cpp-api-v2-compatibility PRIVATE ${FOUNDRY_LOCAL_COMPILE_OPTIONS})
     set_target_properties(cpp-api-v2-compatibility PROPERTIES CXX_STANDARD 17)
     add_test(NAME cpp-api-v2-compatibility COMMAND cpp-api-v2-compatibility)
+    add_test(NAME cpp-api-v3-compatibility COMMAND cpp-api-v2-compatibility 3)
+    add_test(NAME cpp-api-v4-compatibility COMMAND cpp-api-v2-compatibility 4)
+    add_test(NAME cpp-api-unsupported-compatibility COMMAND cpp-api-v2-compatibility 0)
 endif()
 
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
@@ -96,7 +103,10 @@ add_executable(foundry_local_tests
     internal_api/c_api_test.cc
     internal_api/callback_handler_test.cc
     internal_api/catalog_cache_test.cc
+    internal_api/capacity_compatibility_test.cc
+    internal_api/azure_registry_catalog_test.cc
     internal_api/chat/chat_generator_test.cc
+    internal_api/chat/harmony_decoder_test.cc
     internal_api/chat/reasoning_stream_splitter_test.cc
     internal_api/chat/chat_session_test.cc
     internal_api/chat/chat_template_test.cc
@@ -228,6 +238,7 @@ target_sources(foundry_local_tests PRIVATE
 
 target_compile_options(foundry_local_tests PRIVATE ${FOUNDRY_LOCAL_COMPILE_OPTIONS})
 target_compile_definitions(foundry_local_tests PRIVATE
+    FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN=${FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN_VALUE}
     FOUNDRY_LOCAL_TEST_SCRATCH_DIR="${PROJECT_SOURCE_DIR}/build/TestResults"
 )
 if(MSVC)

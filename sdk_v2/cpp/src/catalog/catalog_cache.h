@@ -6,6 +6,7 @@
 #include "model_info.h"
 
 #include <chrono>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -37,13 +38,13 @@ class CatalogCache {
   void Load();
 
   /// Save models to disk. Skips if the existing cache was saved less than 4 hours ago.
-  void Save(const std::vector<ModelInfo>& models);
+  void Save(const std::vector<ModelInfo>& models, bool force = false);
 
   /// Return cached models, or nullopt if no cache is available.
   std::optional<std::vector<ModelInfo>> GetCachedModels() const;
 
  private:
-  std::string CacheFilePath() const;
+  std::filesystem::path CacheFilePath() const;
 
   std::string cache_directory_;
   std::optional<std::vector<ModelInfo>> cached_models_;

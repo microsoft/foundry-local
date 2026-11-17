@@ -98,12 +98,13 @@ steps:
       --config ${{ parameters.buildConfig }}
       --cmake_generator "Visual Studio 17 2022"
       --winml_sdk_version ${{ parameters.winmlVersion }}
-      --cmake_extra_defines $(cmakeFetchDefines)
+      --cmake_extra_defines $(cmakeFetchDefines) FOUNDRY_LOCAL_REQUIRE_DEVICE_MEMORY_CAPACITY=ON
     displayName: 'Configure and build (x64)'
     workingDirectory: $(Build.SourcesDirectory)/sdk_v2/cpp
     env:
       VCPKG_ROOT: $(Build.BinariesDirectory)\vcpkg
       VCPKG_DOWNLOADS: $(Build.BinariesDirectory)\vcpkg-downloads
+      VCPKG_MAX_CONCURRENCY: '1'
       PKG_CONFIG: $(Build.BinariesDirectory)\tools\pkg-config.bat
 
 - ${{ if eq(parameters.arch, 'arm64') }}:
@@ -113,12 +114,13 @@ steps:
       --config ${{ parameters.buildConfig }}
       --cmake_generator "Visual Studio 17 2022"
       --winml_sdk_version ${{ parameters.winmlVersion }}
-      --cmake_extra_defines $(cmakeFetchDefines)
+      --cmake_extra_defines $(cmakeFetchDefines) FOUNDRY_LOCAL_REQUIRE_DEVICE_MEMORY_CAPACITY=ON
     displayName: 'Configure and build (arm64)'
     workingDirectory: $(Build.SourcesDirectory)/sdk_v2/cpp
     env:
       VCPKG_ROOT: $(Build.BinariesDirectory)\vcpkg
       VCPKG_DOWNLOADS: $(Build.BinariesDirectory)\vcpkg-downloads
+      VCPKG_MAX_CONCURRENCY: '1'
       PKG_CONFIG: $(Build.BinariesDirectory)\tools\pkg-config.bat
 
 - ${{ if eq(parameters.arch, 'x64') }}:

@@ -129,6 +129,65 @@ std::map<std::string, std::vector<std::string>> EpDetector::GetAvailableDevicesT
   return devices;
 }
 
+std::vector<ExecutionTarget> EpDetector::GetExecutionTargets() const {
+  std::vector<ExecutionTarget> targets;
+  const OrtEpDevice* const* devices = nullptr;
+  size_t count = 0;
+  if (auto* status = ort_api_.GetEpDevices(&ort_env_, &devices, &count)) {
+    logger_.Log(LogLevel::Warning, "Cannot enumerate execution targets");
+    ort_api_.ReleaseStatus(status);
+    return targets;
+  }
+
+  targets.reserve(count);
+  for (size_t index = 0; index < count; ++index) {
+    const auto* device = devices[index];
+    const auto* provider = ort_api_.EpDevice_EpName(device);
+    if (!provider) {
+      continue;
+    }
+
+    const auto* hardware = ort_api_.EpDevice_Device(device);
+    ExecutionTarget target{provider, ort_api_.HardwareDevice_DeviceId(hardware), {}, {}};
+    if (const auto* options = ort_api_.EpDevice_EpOptions(device)) {
+      const char* const* keys = nullptr;
+      const char* const* values = nullptr;
+      size_t option_count = 0;
+      ort_api_.GetKeyValuePairs(options, &keys, &values, &option_count);
+      for (size_t option_index = 0; option_index < option_count; ++option_index) {
+        target.options.emplace(keys[option_index], values[option_index]);
+      }
+    }
+    const auto type = ort_api_.HardwareDevice_Type(hardware);
+    switch (type) {
+      case OrtHardwareDeviceType_CPU:
+        target.device_type = "CPU";
+        break;
+      case OrtHardwareDeviceType_GPU:
+        target.device_type = "GPU";
+        break;
+      case OrtHardwareDeviceType_NPU:
+        target.device_type = "NPU";
+        break;
+      default:
+        break;
+    }
+
+#if defined(FOUNDRY_LOCAL_HAS_EP_DEVICE_MEMORY_CAPACITY)
+    uint64_t total = 0;
+    if (auto* status = ort_api_.EpDevice_GetMemoryCapacity(device, OrtDeviceMemoryType_DEFAULT, &total, nullptr)) {
+      logger_.Log(LogLevel::Debug, std::string("Total memory capacity unavailable for ") + provider);
+      ort_api_.ReleaseStatus(status);
+    } else if (type == OrtHardwareDeviceType_GPU) {
+      target.capacity.total_vram_bytes = total;
+    }
+#endif
+    targets.push_back(std::move(target));
+  }
+
+  return targets;
+}
+
 const std::vector<EpInfo>& EpDetector::GetDiscoverableEps() const {
   // Take the cache lock for strict correctness of the is_registered field reads.
   // Vector size and element addresses are immutable after construction; only
