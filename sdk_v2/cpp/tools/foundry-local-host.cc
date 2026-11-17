@@ -205,11 +205,7 @@ int Run(const std::filesystem::path& descriptor_path, int launch_lease = -1) {
       return 0;
     }
 
-    const auto& telemetry = descriptor.compatibility.at("profile").at("runtime_telemetry_environment");
-    hosting::ApplyRuntimeTelemetryEnvironment(telemetry);
-    if (hosting::CaptureRuntimeTelemetryEnvironment() != telemetry) {
-      throw std::runtime_error("native host runtime telemetry environment did not match its profile");
-    }
+    hosting::ApplyRuntimeTelemetryEnvironment(descriptor.compatibility.at("profile").at("runtime_telemetry_environment"));
 
     // Parent preloads are not inherited. Keep all three modules until the manager and its workers are gone.
     Library ort(descriptor.ort.path, true);
