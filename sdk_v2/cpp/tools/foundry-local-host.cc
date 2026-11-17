@@ -5,6 +5,7 @@
 #include "hosting/bootstrap_descriptor.h"
 #include "hosting/host_state.h"
 #include "hosting/process_watch.h"
+#include "hosting/runtime_telemetry_environment.h"
 #include "util/scope_guard.h"
 #include "version.h"
 
@@ -202,6 +203,12 @@ int Run(const std::filesystem::path& descriptor_path, int launch_lease = -1) {
                                       FOUNDRY_LOCAL_RUNTIME_IDENTIFIER);
     if (starter.IsExited()) {
       return 0;
+    }
+
+    const auto& telemetry = descriptor.compatibility.at("profile").at("runtime_telemetry_environment");
+    hosting::ApplyRuntimeTelemetryEnvironment(telemetry);
+    if (hosting::CaptureRuntimeTelemetryEnvironment() != telemetry) {
+      throw std::runtime_error("native host runtime telemetry environment did not match its profile");
     }
 
     // Parent preloads are not inherited. Keep all three modules until the manager and its workers are gone.
