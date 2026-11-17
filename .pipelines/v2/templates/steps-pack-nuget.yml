@@ -1,0 +1,116 @@
+# Pack the Microsoft.AI.Foundry.Local.Runtime NuGet package from
+# downloaded native artifacts.
+#
+# Inputs are downloaded by the parent job's templateContext.inputs into
+# $(Pipeline.Workspace)/<artifactName>/.
+#
+# Variants:
+#   base  -> Microsoft.AI.Foundry.Local.Runtime
+#            (win-x64, win-arm64, linux-x64, osx-arm64)
+#   winml -> Microsoft.AI.Foundry.Local.Runtime.WinML
+#            (win-x64, win-arm64 only — both built with --use_winml)
+
+parameters:
+- name: ortVersion
+  type: string
+- name: genaiVersion
+  type: string
+- name: variant
+  type: string
+  default: 'base'
+  values: ['base', 'winml']
+
+steps:
+
+- task: NuGetToolInstaller@1
+  displayName: 'Install NuGet'
+
+- task: UsePythonVersion@0
+  displayName: 'Use Python 3.x'
+  inputs:
+    versionSpec: '3.x'
+
+# List downloaded pipeline artifacts so we can diagnose missing/misplaced files.
+- task: PowerShell@2
+  displayName: 'List downloaded artifacts'
+  inputs:
+    targetType: inline
+    pwsh: true
+    script: |
+      Write-Host "Pipeline.Workspace: $(Pipeline.Workspace)"
+      Get-ChildItem "$(Pipeline.Workspace)" -Directory | ForEach-Object {
+        Write-Host "`n=== $($_.Name) ==="
+        Get-ChildItem $_.FullName -Recurse -File | ForEach-Object {
+          Write-Host "  $($_.FullName.Substring("$(Pipeline.Workspace)".Length + 1))  ($([math]::Round($_.Length / 1KB, 1)) KB)"
+        }
+      }
+
+- ${{ if eq(parameters.variant, 'base') }}:
+  - task: PowerShell@2
+    displayName: 'Pack NuGet package (base)'
+    inputs:
+      targetType: inline
+      pwsh: true
+      script: |
+        $ErrorActionPreference = 'Stop'
+
+        $version = (Get-Content "$(Pipeline.Workspace)/version-info/sdkVersion.txt" -Raw).Trim()
+        Write-Host "Packing version: $version"
+
+        $packScript = "$(Build.SourcesDirectory)/sdk_v2/cpp/nuget/pack.py"
+        if (-not (Test-Path $packScript)) {
+          throw "pack.py not found at expected path: $packScript"
+        }
+        Write-Host "Using pack script: $packScript"
+
+        $outDir = "$(Build.ArtifactStagingDirectory)/nuget"
+        New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+        python "$packScript" `
+          --version       "$version" `
+          --package_id    "Microsoft.AI.Foundry.Local.Runtime" `
+          --ort_version   "${{ parameters.ortVersion }}" `
+          --genai_version "${{ parameters.genaiVersion }}" `
+          --win_x64       "$(Pipeline.Workspace)/cpp-native-win-x64" `
+          --win_arm64     "$(Pipeline.Workspace)/cpp-native-win-arm64" `
+          --linux_x64     "$(Pipeline.Workspace)/cpp-native-linux-x64" `
+          --osx_arm64     "$(Pipeline.Workspace)/cpp-native-osx-arm64" `
+          --output_dir    "$outDir"
+
+        Write-Host "Generated packages:"
+        Get-ChildItem $outDir -Filter '*.nupkg' | ForEach-Object { Write-Host "  $($_.Name)" }
+
+- ${{ if eq(parameters.variant, 'winml') }}:
+  - task: PowerShell@2
+    displayName: 'Pack NuGet package (WinML)'
+    inputs:
+      targetType: inline
+      pwsh: true
+      script: |
+        $ErrorActionPreference = 'Stop'
+
+        $version = (Get-Content "$(Pipeline.Workspace)/version-info/sdkVersion.txt" -Raw).Trim()
+        Write-Host "Packing version: $version"
+
+        $packScript = "$(Build.SourcesDirectory)/sdk_v2/cpp/nuget/pack.py"
+        if (-not (Test-Path $packScript)) {
+          throw "pack.py not found at expected path: $packScript"
+        }
+        Write-Host "Using pack script: $packScript"
+
+        $outDir = "$(Build.ArtifactStagingDirectory)/nuget"
+        New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+        python "$packScript" `
+          --version       "$version" `
+          --package_id    "Microsoft.AI.Foundry.Local.Runtime.WinML" `
+          --ort_version   "${{ parameters.ortVersion }}" `
+          --genai_version "${{ parameters.genaiVersion }}" `
+          --win_x64       "$(Pipeline.Workspace)/cpp-native-win-x64-winml" `
+          --win_arm64     "$(Pipeline.Workspace)/cpp-native-win-arm64-winml" `
+          --output_dir    "$outDir"
+
+        Write-Host "Generated packages:"
+        Get-ChildItem $outDir -Filter '*.nupkg' | ForEach-Object { Write-Host "  $($_.Name)" }
+
+
