@@ -437,6 +437,10 @@ TEST(TelemetryLoggerTest, RecordExceptionAndModelEventsIncludeSpecificValues) {
   EXPECT_NE(logger.entries[1].message.find("InputTokenCount=17"), std::string::npos);
   EXPECT_NE(logger.entries[1].message.find("TotalTokens=31"), std::string::npos);
   EXPECT_NE(logger.entries[1].message.find("TotalTimeMs=250"), std::string::npos);
+  EXPECT_NE(logger.entries[1].message.find("TelemetryLayer=foundry_local TimingScope=foundry_request"),
+            std::string::npos);
+  EXPECT_EQ(logger.entries[1].message.find("MemoryUsedMB"), std::string::npos);
+  EXPECT_EQ(logger.entries[1].message.find("CpuTimeMs"), std::string::npos);
 
   EXPECT_NE(logger.entries[2].message.find("Action=ModelLoad"), std::string::npos);
   EXPECT_NE(logger.entries[2].message.find("ModelId=phi-3-mini"), std::string::npos);
