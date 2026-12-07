@@ -13,6 +13,12 @@ If that passes, your machine is correctly configured.
 The Rust SDK uses its own Cargo workflow and is not included in this
 convenience script.
 
+## GitHub CI
+
+[CI](../.github/workflows/ci.yml) runs focused source tests on Linux and Windows (x64 and ARM64) and macOS (ARM64). Each platform runs C/C++ first and uploads its native runtime for the C#, Python, JavaScript, and Rust jobs in the same run. Use **Actions → CI → Run workflow** for a manual run once the workflow is on the default branch.
+
+Azure DevOps still handles release packaging and downloaded-model integration tests.
+
 ## Prerequisites
 
 The five SDKs covered by this script (C++, C#, Python, JS/TS, Java) build on

@@ -1,0 +1,55 @@
+name: Test Python
+
+on:
+  workflow_call:
+    inputs:
+      rid:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+
+jobs:
+  test:
+    name: Python
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: sdk_v2/python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/native
+        id: native
+        with:
+          rid: ${{ inputs.rid }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: ${{ endsWith(inputs.rid, '-arm64') && 'arm64' || 'x64' }}
+
+      - name: Run Python tests
+        env:
+          FOUNDRY_LOCAL_LIB_DIR: ${{ steps.native.outputs.path }}
+          RID: ${{ inputs.rid }}
+        run: |
+          $linkLibrary = if ($IsWindows) { 'foundry_local.lib' } elseif ($IsMacOS) {
+            'libfoundry_local.dylib'
+          } else { 'libfoundry_local.so' }
+          $stage = New-Item -ItemType Directory -Force "src/foundry_local_sdk/_native/$env:RID"
+          Copy-Item -LiteralPath "$env:FOUNDRY_LOCAL_LIB_DIR/$linkLibrary" -Destination $stage.FullName
+          python -m pip install pytest setuptools cffi typing_extensions pydantic requests openai
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --no-deps --editable .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$env:FOUNDRY_LOCAL_LIB_DIR$([IO.Path]::PathSeparator)$env:PATH"
+          $env:LD_LIBRARY_PATH = $env:FOUNDRY_LOCAL_LIB_DIR
+          $env:DYLD_LIBRARY_PATH = $env:FOUNDRY_LOCAL_LIB_DIR
+          if ($IsMacOS) { $env:ORT_LIB_PATH = "$env:FOUNDRY_LOCAL_LIB_DIR/libonnxruntime.1.dylib" }
+          python -m pytest test/unit

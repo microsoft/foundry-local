@@ -1,0 +1,59 @@
+name: Test JavaScript
+
+on:
+  workflow_call:
+    inputs:
+      rid:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+
+jobs:
+  test:
+    name: JavaScript
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: sdk_v2/js
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/native
+        id: native
+        with:
+          rid: ${{ inputs.rid }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          architecture: ${{ endsWith(inputs.rid, '-arm64') && 'arm64' || 'x64' }}
+          package-manager-cache: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: ${{ endsWith(inputs.rid, '-arm64') && 'arm64' || 'x64' }}
+
+      - name: Build and test the JavaScript binding
+        env:
+          NATIVE_DIR: ${{ steps.native.outputs.path }}
+        run: |
+          $rid = node -p 'process.platform + "-" + process.arch'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -e 'require("node:fs").cpSync(process.env.NATIVE_DIR, process.argv[1], { recursive: true, verbatimSymlinks: true })' "prebuilds/$rid"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:FOUNDRY_LOCAL_LIB_DIR = (Resolve-Path "prebuilds/$rid").Path
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build:native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path "prebuilds/$rid/foundry_local_node.node")) { throw 'Native addon was not produced' }
+          npm run test:types
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx --no-install vitest run test/item-queue.test.ts test/items.test.ts test/catalog.test.ts test/tool-definition.validation.test.ts

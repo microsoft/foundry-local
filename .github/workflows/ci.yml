@@ -1,12 +1,49 @@
 name: CI
 
 on:
+  pull_request:
+    branches: [main, 'releases/**']
+  push:
+    branches: [main]
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
 
 jobs:
-  bootstrap:
-    runs-on: macos-15
-    steps:
-      - run: echo "CI workflow is available."
+  test:
+    name: ${{ matrix.rid }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            platform: Linux
+            runner: foundry-local-github-linux-32-amd-scus-ss
+            generator: Unix Makefiles
+          - rid: linux-arm64
+            platform: Linux
+            runner: foundry-local-github-linux-32-arm64-eus2-ss
+            generator: Unix Makefiles
+          - rid: win-x64
+            platform: Windows
+            runner: foundry-local-github-win-32-amd-eus2-ss
+            generator: Visual Studio 17 2022
+          - rid: win-arm64
+            platform: Windows
+            runner: foundry-local-github-win-16-arm64-scus-ss
+            generator: Visual Studio 18 2026
+          - rid: osx-arm64
+            platform: macOS
+            runner: macos-15
+            generator: Unix Makefiles
+    uses: ./.github/workflows/test-platform.yml
+    with:
+      rid: ${{ matrix.rid }}
+      platform: ${{ matrix.platform }}
+      runner: ${{ matrix.runner }}
+      generator: ${{ matrix.generator }}

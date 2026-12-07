@@ -1,0 +1,40 @@
+name: Test Rust
+
+on:
+  workflow_call:
+    inputs:
+      rid:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+
+jobs:
+  test:
+    name: Rust
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: sdk_v2/rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/native
+        id: native
+        with:
+          rid: ${{ inputs.rid }}
+
+      - name: Run Rust tests
+        env:
+          FOUNDRY_LOCAL_NATIVE_BIN_DIR: ${{ steps.native.outputs.path }}
+          FOUNDRY_LOCAL_LIB_DIR: ${{ steps.native.outputs.path }}
+        run: |
+          if ($IsWindows -and $env:RUNNER_ARCH -eq 'ARM64') {
+            $env:CC_aarch64_pc_windows_msvc = (Get-Command clang-cl).Source
+          }
+          cargo +stable test --lib --test native_manager_lifetime

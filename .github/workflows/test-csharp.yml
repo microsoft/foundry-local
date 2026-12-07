@@ -1,0 +1,48 @@
+name: Test C#
+
+on:
+  workflow_call:
+    inputs:
+      rid:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+
+jobs:
+  test:
+    name: C#
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: sdk_v2/cs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/native
+        id: native
+        with:
+          rid: ${{ inputs.rid }}
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          architecture: ${{ endsWith(inputs.rid, '-arm64') && 'arm64' || 'x64' }}
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Run C# tests
+        env:
+          NATIVE_DIR: ${{ steps.native.outputs.path }}
+          RID: ${{ inputs.rid }}
+        run: |
+          $tests = 'test/FoundryLocal.Tests'
+          dotnet build "$tests/Microsoft.AI.Foundry.Local.Tests.csproj" -c Release -f net8.0 -r $env:RID "-p:FoundryLocalNativeBinDir=$env:NATIVE_DIR"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $filter = '/*/*/(RequestPreflightAbiTests)|(ToolDefinitionAbiTests)|(NativeRuntimeCompatibilityTests)/*'
+          dotnet "$tests/bin/Release/net8.0/$env:RID/Microsoft.AI.Foundry.Local.Tests.dll" --treenode-filter $filter --minimum-expected-tests 3
