@@ -34,11 +34,27 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.13'
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+
+      - name: Bootstrap vcpkg
+        if: runner.os == 'Linux'
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP vcpkg
+          git clone https://github.com/microsoft/vcpkg.git $root
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$root/bootstrap-vcpkg.sh" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+
       - name: Build native SDK
         env:
           CMAKE_GENERATOR: ${{ inputs.generator }}
         run: |
-          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT ?? '/usr/local/share/vcpkg'
+          $env:VCPKG_ROOT ??= $env:VCPKG_INSTALLATION_ROOT ?? '/usr/local/share/vcpkg'
           $buildArgs = @('--configure', '--build', '--skip_examples', '--config', $env:BUILD_CONFIG,
             '--cmake_generator', $env:CMAKE_GENERATOR)
           if ($IsWindows -and $env:RUNNER_ARCH -eq 'ARM64') { $buildArgs += '--arm64' }
