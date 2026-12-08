@@ -1,0 +1,12 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  bootstrap:
+    runs-on: macos-15
+    steps:
+      - run: echo "CI workflow is available."
