@@ -7,11 +7,10 @@
 CI policy mirrors the C++ integration tests (see
 ``sdk_v2/cpp/test/sdk_api/shared_test_env.h``):
 
-- ``IS_CI`` is true when ``TF_BUILD=true`` (Azure DevOps) or
-  ``GITHUB_ACTIONS=true`` (GitHub Actions), case-insensitive.
+- ``IS_CI`` recognizes ``GITHUB_ACTIONS=true`` case-insensitively.
 - Tests that require a model **never download** in CI. They use a model
-  only when it is already present in the local model cache. When no
-  suitable model is cached, the test is skipped with a clear reason.
+  only when it is already present in the local model cache. Missing
+  fixtures fail when required and can be skipped otherwise.
 - Locally the same rule applies: pre-cache models with the Foundry
   Local CLI before running model-dependent tests.
 

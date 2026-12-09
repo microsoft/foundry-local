@@ -54,7 +54,7 @@ def get_test_data_shared_path() -> str:
 
 
 def is_running_in_ci() -> bool:
-    """Check TF_BUILD (Azure DevOps) and GITHUB_ACTIONS env vars."""
+    """Check whether the tests are running in CI."""
     azure_devops = os.environ.get("TF_BUILD", "false").lower() == "true"
     github_actions = os.environ.get("GITHUB_ACTIONS", "false").lower() == "true"
     return azure_devops or github_actions

@@ -68,8 +68,8 @@ test/
 
 ## CI environment detection
 
-Tests that require the web service are skipped when either `TF_BUILD=true` (Azure DevOps) or
-`GITHUB_ACTIONS=true` is set.
+Tests that require the web service are skipped when the test harness detects CI,
+including when `GITHUB_ACTIONS=true`.
 
 ## Test models
 

@@ -31,7 +31,7 @@ const REQUIRED_FILES = [
 ];
 
 // Feeds tried in order. Primary: nuget.org (stable releases). Fallback:
-// the public ORT-Nightly Azure DevOps NuGet feed (where dev / pre-release
+// the public ORT-Nightly NuGet feed (where dev / pre-release
 // builds of Foundry Local Core, ONNX Runtime and ONNX Runtime GenAI live
 // before they reach nuget.org). If a download from a feed fails for any
 // reason, the next feed is tried.

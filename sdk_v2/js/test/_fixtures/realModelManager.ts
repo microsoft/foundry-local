@@ -6,7 +6,7 @@
 // env var is not set, tests must skip via `describe.skipIf(!haveTestModelCache)`
 // rather than fail.
 //
-// CI policy: if running under CI (TF_BUILD or CI env var) AND the selected
+// CI policy: if running under CI and the selected
 // model is not already on-disk in the cache, tests skip instead of triggering
 // a multi-gigabyte download. Local devs implicitly opt into downloads simply
 // by setting FOUNDRY_TEST_DATA_DIR.

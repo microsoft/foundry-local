@@ -191,10 +191,6 @@ Native bindings
   - adds some complexity to packaging setup 
 - See src/foundry_local_sdk/_native
 
-## CI and Packaging infrastructure
+## CI
 
-Currently running in parallel to existing SDK
-Setup is under .pipelines/sdk_v2
-Produces packages for C++, C# and python
-- packages have 'sdk2' in the name to differentiate from existing ones for now
-  - that will go away when we're ready to switch over to the new setup
+See [SDK CI](DEVELOPMENT.md#github-ci) for the platform matrix and test reports.
