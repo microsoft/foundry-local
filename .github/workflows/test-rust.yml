@@ -29,6 +29,34 @@ jobs:
         with:
           rid: ${{ inputs.rid }}
 
+      - name: Set up Rust
+        env:
+          RID: ${{ inputs.rid }}
+        run: |
+          $hostTriple = switch ($env:RID) {
+            'linux-x64'   { 'x86_64-unknown-linux-gnu' }
+            'linux-arm64' { 'aarch64-unknown-linux-gnu' }
+            'win-x64'     { 'x86_64-pc-windows-msvc' }
+            'win-arm64'   { 'aarch64-pc-windows-msvc' }
+            'osx-arm64'   { 'aarch64-apple-darwin' }
+            default       { throw "Unsupported Rust RID: $env:RID" }
+          }
+          $name = if ($IsWindows) { 'rustup-init.exe' } else { 'rustup-init' }
+          $installer = Join-Path $env:RUNNER_TEMP $name
+          Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/$hostTriple/$name" -OutFile $installer
+          if (!$IsWindows) {
+            chmod +x $installer
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP cargo
+          $env:RUSTUP_HOME = Join-Path $env:RUNNER_TEMP rustup
+          & $installer -y --no-modify-path --profile minimal --default-host $hostTriple --default-toolchain stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CARGO_HOME=$env:CARGO_HOME" >> $env:GITHUB_ENV
+          "RUSTUP_HOME=$env:RUSTUP_HOME" >> $env:GITHUB_ENV
+          (Join-Path $env:CARGO_HOME bin) >> $env:GITHUB_PATH
+
       - name: Run Rust tests
         env:
           FOUNDRY_LOCAL_NATIVE_BIN_DIR: ${{ steps.native.outputs.path }}
