@@ -18,7 +18,7 @@ convenience script.
 [SDK CI](../.github/workflows/ci.yml) runs on Linux and Windows (x64 and ARM64)
 and macOS (ARM64). Each platform builds and tests the native SDK, then shares
 its runtime with C#, Python, JavaScript, and Rust. Windows x64 also tests .NET
-Framework. Java builds and runs its model-free tests on the same matrix.
+Framework. Java SDK CI will be enabled separately.
 
 Open **Actions → SDK CI → Summary** for the matrix result, per-SDK test
 reports, and links to the smoke-tested runtime archives. The **SDK CI result**
@@ -29,8 +29,8 @@ C/C++ and Python run live catalog metadata checks without downloading models.
 Checks that depend on catalog entries may report skips if those entries are
 unavailable. The Actions jobs do not use Azure DevOps feeds.
 
-**Pending coverage:** Tests that require provisioned models, including Java
-native ASR and the real-model JavaScript GC test, do not run here. Historical ADO
+**Pending coverage:** Tests that require provisioned models, including the
+real-model JavaScript GC test, do not run here. Historical ADO
 package versions and cache layout are documented below for the fixture migration.
 
 **Release cutover:** The runtime archives are CI artifacts, not signed release

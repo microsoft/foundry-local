@@ -68,7 +68,7 @@ jobs:
             echo 'Open the SDK job summaries for test reports and native runtime downloads.'
             echo
             echo 'C/C++ and Python include live catalog metadata checks without downloading models.'
-            echo '**Pending:** tests that require provisioned models, including the Java native ASR suite.'
+            echo '**Pending:** tests that require provisioned models. Java SDK CI will be enabled separately.'
             echo 'CI runtime downloads are for testing; they are not signed release packages.'
           } >> "$GITHUB_STEP_SUMMARY"
           test "$MATRIX_RESULT" = success

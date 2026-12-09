@@ -244,10 +244,3 @@ jobs:
     with:
       rid: ${{ inputs.rid }}
       runner: ${{ inputs.runner }}
-
-  java:
-    name: Java SDK
-    uses: ./.github/workflows/test-java.yml
-    with:
-      rid: ${{ inputs.rid }}
-      runner: ${{ inputs.runner }}
