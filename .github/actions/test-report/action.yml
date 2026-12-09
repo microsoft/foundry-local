@@ -1,0 +1,58 @@
+name: Publish test report
+description: Attach test reports and summarize them in the Actions run
+inputs:
+  sdk:
+    description: SDK identifier used in the artifact name
+    required: true
+  title:
+    description: SDK label shown in the run summary
+    required: true
+  rid:
+    description: Runtime identifier
+    required: true
+  path:
+    description: Report directory, relative to the workspace
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Upload test reports
+      id: reports
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: test-results-${{ inputs.sdk }}-${{ inputs.rid }}
+        path: ${{ inputs.path }}
+        if-no-files-found: ignore
+        overwrite: true
+        retention-days: 30
+
+    - name: Write test summary
+      if: ${{ !cancelled() }}
+      shell: pwsh
+      env:
+        TITLE: ${{ inputs.title }}
+        RID: ${{ inputs.rid }}
+        REPORT_DIR: ${{ inputs.path }}
+        REPORT_URL: ${{ steps.reports.outputs.artifact-url }}
+      run: |
+        $summary = @("### $env:TITLE tests | $env:RID", '')
+        if (!$env:REPORT_URL) {
+          $summary += 'No report was generated. See the job log for details.'
+        } else {
+          $summary += "[Download test reports]($env:REPORT_URL)", ''
+          $rows = foreach ($file in Get-ChildItem -LiteralPath $env:REPORT_DIR -Filter '*.xml' -File | Sort-Object Name) {
+            [xml]$xml = Get-Content -LiteralPath $file.FullName -Raw
+            $cases = $xml.SelectNodes('//testcase[not(@status="notrun")]')
+            $failed = $xml.SelectNodes('//testcase[failure or error]').Count
+            $skipped = $xml.SelectNodes('//testcase[skipped]').Count
+            $passed = $cases.Count - $failed - $skipped
+            $name = $file.BaseName -replace '^TEST-com\.microsoft\.foundry\.local\.', ''
+            "| $name | $passed | $failed | $skipped |"
+          }
+          if ($rows) {
+            $summary += '| Report | Passed | Failed | Skipped |', '| --- | ---: | ---: | ---: |'
+            $summary += $rows
+          }
+        }
+        $summary += ''
+        $summary >> $env:GITHUB_STEP_SUMMARY

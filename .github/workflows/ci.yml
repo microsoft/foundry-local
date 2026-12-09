@@ -1,4 +1,4 @@
-name: CI
+name: SDK CI
 
 on:
   pull_request:
@@ -47,3 +47,28 @@ jobs:
       platform: ${{ matrix.platform }}
       runner: ${{ matrix.runner }}
       generator: ${{ matrix.generator }}
+
+  result:
+    name: SDK CI result
+    if: ${{ always() }}
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      MATRIX_RESULT: ${{ needs.test.result }}
+    steps:
+      - name: Summarize SDK coverage
+        shell: bash
+        run: |
+          {
+            echo '## SDK CI'
+            echo
+            printf '**Platform matrix:** %s\n\n' "$MATRIX_RESULT"
+            echo 'Linux and Windows (x64 and ARM64), macOS (ARM64).'
+            echo 'Open the SDK job summaries for test reports and native runtime downloads.'
+            echo
+            echo 'C/C++ and Python include live catalog metadata checks without downloading models.'
+            echo '**Pending:** tests that require provisioned models, including the Java native ASR suite.'
+            echo 'CI runtime downloads are for testing; they are not signed release packages.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$MATRIX_RESULT" = success

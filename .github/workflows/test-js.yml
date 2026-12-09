@@ -12,7 +12,7 @@ on:
 
 jobs:
   test:
-    name: JavaScript
+    name: Tests
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     defaults:
@@ -41,7 +41,7 @@ jobs:
           python-version: '3.13'
           architecture: ${{ endsWith(inputs.rid, '-arm64') && 'arm64' || 'x64' }}
 
-      - name: Build and test the JavaScript binding
+      - name: Build the native addon
         env:
           NATIVE_DIR: ${{ steps.native.outputs.path }}
           RID: ${{ inputs.rid }}
@@ -57,7 +57,21 @@ jobs:
           npm run build:native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path "prebuilds/$rid/foundry_local_node.node")) { throw 'Native addon was not produced' }
+          "FOUNDRY_LOCAL_LIB_DIR=$env:FOUNDRY_LOCAL_LIB_DIR" >> $env:GITHUB_ENV
+
+      - name: Run type checks and Vitest
+        run: |
           Remove-Item Env:FOUNDRY_TEST_DATA_DIR -ErrorAction SilentlyContinue
           npm run test:types
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx --no-install vitest run
+          New-Item -ItemType Directory -Force TestResults | Out-Null
+          npx --no-install vitest run --reporter=default --reporter=junit --outputFile.junit=TestResults/vitest.xml
+
+      - name: Publish JavaScript test results
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/test-report
+        with:
+          sdk: javascript
+          title: JavaScript
+          rid: ${{ inputs.rid }}
+          path: sdk_v2/js/TestResults

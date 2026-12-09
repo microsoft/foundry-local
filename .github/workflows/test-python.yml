@@ -12,7 +12,7 @@ on:
 
 jobs:
   test:
-    name: Python
+    name: Tests
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     defaults:
@@ -74,10 +74,9 @@ jobs:
           if ($IsMacOS) { $env:ORT_LIB_PATH = "$env:FOUNDRY_LOCAL_LIB_DIR/libonnxruntime.1.dylib" }
           # The manager fixture needs a cache directory, but these tests require no staged models.
           $env:FOUNDRY_TEST_DATA_DIR = (New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/python-model-cache").FullName
-          python -m pytest test/unit `
+          python -m pytest --junitxml=TestResults/pytest.xml test/unit `
             test/integration/test_byom.py `
-            test/integration/test_catalog.py::TestCatalogShape::test_catalog_has_name `
-            test/integration/test_catalog.py::TestCatalogShape::test_get_latest_version_rejects_non_imodel `
+            test/integration/test_catalog.py `
             test/integration/test_configuration_native.py `
             test/integration/test_ep_lifecycle.py `
             test/integration/test_items.py `
@@ -87,3 +86,12 @@ jobs:
             test/integration/test_web_service_and_eps.py `
             test/integration/test_zz_manager_shutdown.py `
             test/integration/test_zz_singleton_recreate.py
+
+      - name: Publish Python test results
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/test-report
+        with:
+          sdk: python
+          title: Python
+          rid: ${{ inputs.rid }}
+          path: sdk_v2/python/TestResults

@@ -15,9 +15,27 @@ convenience script.
 
 ## GitHub CI
 
-[CI](../.github/workflows/ci.yml) runs source tests on Linux and Windows (x64 and ARM64) and macOS (ARM64) without downloading models. Each platform runs C/C++ unit, compatibility, and dependency checks first, then shares its native runtime with the C#, Python, JavaScript, and Rust jobs. Windows x64 also tests .NET Framework. Tests can use small fixtures checked into the repository. Use **Actions → CI → Run workflow** for a manual run once the workflow is on the default branch.
+[SDK CI](../.github/workflows/ci.yml) runs on Linux and Windows (x64 and ARM64)
+and macOS (ARM64). Each platform builds and tests the native SDK, then shares
+its runtime with C#, Python, JavaScript, and Rust. Windows x64 also tests .NET
+Framework. Java builds and runs its model-free tests on the same matrix.
 
-Azure DevOps still handles release packaging, Java, and integration tests that need live catalogs or provisioned models.
+Open **Actions → SDK CI → Summary** for the matrix result, per-SDK test
+reports, and links to the smoke-tested runtime archives. The **SDK CI result**
+job gives branch protection one check for the whole matrix. Use **Run workflow**
+for a manual run once the workflow is on the default branch.
+
+C/C++ and Python run live catalog metadata checks without downloading models.
+Checks that depend on catalog entries may report skips if those entries are
+unavailable. The Actions jobs do not use Azure DevOps feeds.
+
+**Pending coverage:** Tests that require provisioned models, including Java
+native ASR and the real-model JavaScript GC test, do not run here. Historical ADO
+package versions and cache layout are documented below for the fixture migration.
+
+**Release cutover:** The runtime archives are CI artifacts, not signed release
+packages. Before disabling ADO as the release pipeline, migrate package
+creation, install/consumer checks, signing, and publishing to GitHub Actions.
 
 ## Prerequisites
 
@@ -140,10 +158,9 @@ pwsh ./build_and_test_all.ps1
 The directory can have any name. What matters is that it already contains the
 model files expected by the tests you are running.
 
-### CI flow
+### Historical ADO fixture provisioning
 
-CI does not run `foundry model download ...`. Instead, pipelines fetch a fixed
-model set into `FOUNDRY_TEST_DATA_DIR` using:
+The ADO pipeline staged a fixed model set into `FOUNDRY_TEST_DATA_DIR` using:
 
 - `.pipelines/templates/fetch-models-from-artifacts-feed.yml`
 

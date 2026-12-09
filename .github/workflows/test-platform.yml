@@ -18,7 +18,7 @@ on:
 
 jobs:
   native:
-    name: C/C++
+    name: Native SDK
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 120
     defaults:
@@ -105,18 +105,13 @@ jobs:
           }
 
           $suites = @('RawEnvelopeDetectorTest', 'ToolCallStreamAccumulatorTest', 'ReasoningStreamSplitterTest')
-          # Keep external model caches, optional model packages, and live catalog tests in ADO.
+          # Tests that require provisioned models are pending the fixture migration.
           $exclude = @(
             'AudioSession*InferenceTest.*', 'ChatGeneratorTest.*', 'ChatSessionTest.*', 'ChatTemplateTest.*',
             'SearchOptionsTest.*', 'ModelLoadManagerUnloadTest.*', 'SessionManagerTest.*',
             '*WebServiceTelemetryInferenceTest.*', 'ModelCapabilitiesTest.QualifiedQwenPackageResolvesBothProductionCapabilities',
             'NonGenerativeRuntimeTest.ExportedPackagesRunWhenConfigured', 'WebServiceTest.NonGenerativeRoutesRunCatalogSelected*',
-            'WebGpuManagerLifecycleTest.ReleasesAndRecreatesAfterModelLoad',
-            'CApiTest.GetModelsFromCatalog', 'CApiTest.GetModelVersionsUnknownAliasReturnsEmptyList',
-            'CApiTest.GetModelVersionsEmptyAliasFails', 'CApiTest.GetModelVersionsForPhi3ReturnsAllVersions',
-            'CApiTest.GetModelVersionsMaxVersionsIsPerVariant',
-            'CApiTest.GetModelVersionsDoesNotPersistReturnedVariantsIntoCatalogModelView',
-            'CApiTest.RemoveFromCacheNotCachedModelFails'
+            'WebGpuManagerLifecycleTest.ReleasesAndRecreatesAfterModelLoad'
           )
           $report = Join-Path $results 'cpp-tests.xml'
           & $runner "--gtest_filter=-$($exclude -join ':')" "--gtest_output=xml:$report"
@@ -143,13 +138,14 @@ jobs:
             }
           }
 
-      - name: Upload test results
+      - name: Publish native test results
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: ./.github/actions/test-report
         with:
-          name: cpp-test-results-${{ inputs.rid }}
-          path: sdk_v2/cpp/${{ env.BUILD_ROOT }}/TestResults/*.xml
-          overwrite: true
+          sdk: cpp
+          title: C/C++
+          rid: ${{ inputs.rid }}
+          path: sdk_v2/cpp/${{ env.BUILD_ROOT }}/TestResults
 
       - name: Archive native runtime
         run: |
@@ -202,6 +198,7 @@ jobs:
           & $probe "$runtime/$library" "$env:RUNNER_TEMP/native-smoke-home"
 
       - name: Upload native runtime
+        id: runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ inputs.rid }}
@@ -210,7 +207,14 @@ jobs:
           overwrite: true
           retention-days: 30
 
+      - name: Link the native runtime
+        env:
+          RUNTIME_URL: ${{ steps.runtime.outputs.artifact-url }}
+        run: |
+          "### Native runtime", "", "[Download the smoke-tested CI runtime]($env:RUNTIME_URL)" >> $env:GITHUB_STEP_SUMMARY
+
   csharp:
+    name: C# SDK
     needs: native
     uses: ./.github/workflows/test-csharp.yml
     with:
@@ -218,6 +222,7 @@ jobs:
       runner: ${{ inputs.runner }}
 
   python:
+    name: Python SDK
     needs: native
     uses: ./.github/workflows/test-python.yml
     with:
@@ -225,6 +230,7 @@ jobs:
       runner: ${{ inputs.runner }}
 
   js:
+    name: JavaScript SDK
     needs: native
     uses: ./.github/workflows/test-js.yml
     with:
@@ -232,8 +238,16 @@ jobs:
       runner: ${{ inputs.runner }}
 
   rust:
+    name: Rust SDK
     needs: native
     uses: ./.github/workflows/test-rust.yml
+    with:
+      rid: ${{ inputs.rid }}
+      runner: ${{ inputs.runner }}
+
+  java:
+    name: Java SDK
+    uses: ./.github/workflows/test-java.yml
     with:
       rid: ${{ inputs.rid }}
       runner: ${{ inputs.runner }}

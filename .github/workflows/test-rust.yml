@@ -12,7 +12,7 @@ on:
 
 jobs:
   test:
-    name: Rust
+    name: Tests
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     defaults:
@@ -98,7 +98,19 @@ jobs:
             # AWS-LC's optimized ARM64 sources do not compile with clang-cl in this debug build.
             $env:AWS_LC_SYS_NO_ASM = '1'
           }
+          New-Item -ItemType Directory -Force TestResults | Out-Null
           cargo +stable test --lib --test build_support_test --test http_extract_test `
-            --test native_manager_lifetime --test native_shared_host --test public_api
+            --test native_manager_lifetime --test native_shared_host --test public_api 2>&1 |
+            Tee-Object TestResults/cargo-test.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable test --doc
+          cargo +stable test --doc 2>&1 | Tee-Object TestResults/cargo-doc-test.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish Rust test results
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/test-report
+        with:
+          sdk: rust
+          title: Rust
+          rid: ${{ inputs.rid }}
+          path: sdk_v2/rust/TestResults
