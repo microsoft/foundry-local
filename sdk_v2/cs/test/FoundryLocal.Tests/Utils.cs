@@ -174,6 +174,10 @@ internal static class Utils
         // this is to ensure the static ctor is called
         // there's also a path via SkipUnlessIntegrationAttribute that inits it for some tests not all
         Console.WriteLine("AssemblyInit: IntegrationTestsAvailable = " + IntegrationTestsAvailable);
+        if (!IntegrationTestsAvailable && Environment.GetEnvironmentVariable("FOUNDRY_REQUIRE_CATALOG_FIXTURES") == "true")
+        {
+            throw new InvalidOperationException("The provisioned SDK integration test manager failed to initialize.");
+        }
     }
 
     /// <summary>

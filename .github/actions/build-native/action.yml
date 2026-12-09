@@ -1,0 +1,71 @@
+name: Build native SDK
+description: Build the native runtime or the complete native test tree
+inputs:
+  platform:
+    description: Platform segment used by build.py
+    required: true
+  generator:
+    description: CMake generator
+    required: true
+  config:
+    description: CMake build configuration
+    required: true
+  mode:
+    description: Build runtime or tests
+    required: true
+outputs:
+  bin:
+    description: Absolute path to the native binaries
+    value: ${{ steps.build.outputs.bin }}
+  build-root:
+    description: Build directory relative to sdk_v2/cpp
+    value: ${{ steps.build.outputs.build-root }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      if: runner.os == 'Windows'
+      with:
+        python-version: '3.13'
+        architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+
+    - name: Bootstrap vcpkg
+      if: runner.os == 'Linux' || runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $root = Join-Path $env:RUNNER_TEMP vcpkg
+        git clone https://github.com/microsoft/vcpkg.git $root
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $bootstrap = if ($IsWindows) { 'bootstrap-vcpkg.bat' } else { 'bootstrap-vcpkg.sh' }
+        & (Join-Path $root $bootstrap) -disableMetrics
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+
+    - name: Configure and build
+      id: build
+      shell: pwsh
+      working-directory: sdk_v2/cpp
+      env:
+        CMAKE_GENERATOR: ${{ inputs.generator }}
+        BUILD_PLATFORM: ${{ inputs.platform }}
+        BUILD_CONFIG: ${{ inputs.config }}
+        BUILD_MODE: ${{ inputs.mode }}
+      run: |
+        $config = $env:BUILD_CONFIG
+        $root = "build/$env:BUILD_PLATFORM/$config"
+        $env:VCPKG_ROOT ??= $env:VCPKG_INSTALLATION_ROOT ?? '/usr/local/share/vcpkg'
+        $buildArgs = @('--configure', '--build', '--skip_examples', '--config', $config,
+          '--cmake_generator', $env:CMAKE_GENERATOR)
+        switch ($env:BUILD_MODE) {
+          'runtime' { $buildArgs += '--target', 'foundry-local-runtime-manifest', 'sdk-dependency-probe' }
+          'tests' {
+            $buildArgs += '--cmake_extra_defines', "TELEMETRY_SHUTDOWN_SDK_SOURCE_DIR=$env:RUNNER_TEMP/telemetry-source"
+          }
+          default { throw "Unknown native build mode: $env:BUILD_MODE" }
+        }
+        if ($IsWindows -and $env:RUNNER_ARCH -eq 'ARM64') { $buildArgs += '--arm64' }
+        $python = if ($IsWindows) { 'python' } else { 'python3' }
+        & $python build.py @buildArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $bin = if ($IsWindows) { "$root/bin/$config" } else { "$root/bin" }
+        "bin=$((Resolve-Path $bin).Path)", "build-root=$root" >> $env:GITHUB_OUTPUT

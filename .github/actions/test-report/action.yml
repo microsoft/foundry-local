@@ -13,6 +13,9 @@ inputs:
   path:
     description: Report directory, relative to the workspace
     required: true
+  format:
+    description: Report format (junit or logs)
+    default: junit
 runs:
   using: composite
   steps:
@@ -34,24 +37,31 @@ runs:
         RID: ${{ inputs.rid }}
         REPORT_DIR: ${{ inputs.path }}
         REPORT_URL: ${{ steps.reports.outputs.artifact-url }}
+        REPORT_FORMAT: ${{ inputs.format }}
       run: |
         $summary = @("### $env:TITLE tests | $env:RID", '')
-        if (!$env:REPORT_URL) {
-          $summary += 'No report was generated. See the job log for details.'
+        if ($env:REPORT_FORMAT -eq 'logs') {
+          if ($env:REPORT_URL) {
+            $summary += "[Download test logs]($env:REPORT_URL)"
+          } else {
+            $summary += 'No test log artifact was generated. See the job log for details.'
+          }
         } else {
-          $summary += "[Download test reports]($env:REPORT_URL)", ''
-          $rows = foreach ($file in Get-ChildItem -LiteralPath $env:REPORT_DIR -Filter '*.xml' -File | Sort-Object Name) {
+          if ($env:REPORT_URL) { $summary += "[Download test reports]($env:REPORT_URL)", '' }
+          $rows = foreach ($file in Get-ChildItem -LiteralPath $env:REPORT_DIR -Filter '*.xml' -File -ErrorAction SilentlyContinue |
+            Sort-Object Name) {
             [xml]$xml = Get-Content -LiteralPath $file.FullName -Raw
             $cases = $xml.SelectNodes('//testcase[not(@status="notrun")]')
             $failed = $xml.SelectNodes('//testcase[failure or error]').Count
             $skipped = $xml.SelectNodes('//testcase[skipped]').Count
             $passed = $cases.Count - $failed - $skipped
-            $name = $file.BaseName -replace '^TEST-com\.microsoft\.foundry\.local\.', ''
-            "| $name | $passed | $failed | $skipped |"
+            "| $($file.BaseName) | $passed | $failed | $skipped |"
           }
           if ($rows) {
             $summary += '| Report | Passed | Failed | Skipped |', '| --- | ---: | ---: | ---: |'
             $summary += $rows
+          } else {
+            $summary += 'No JUnit report was generated. See the job log for details.'
           }
         }
         $summary += ''

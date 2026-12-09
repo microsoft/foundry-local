@@ -14,7 +14,7 @@ jobs:
   test:
     name: Tests
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 90
     defaults:
       run:
         shell: pwsh
@@ -28,6 +28,14 @@ jobs:
         id: native
         with:
           rid: ${{ inputs.rid }}
+
+      - name: Provision C# test models
+        uses: ./.github/actions/model-fixtures
+        timeout-minutes: 35
+        with:
+          native-dir: ${{ steps.native.outputs.path }}
+          vision: 'true'
+          predictive: ${{ inputs.rid == 'linux-x64' }}
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -44,7 +52,6 @@ jobs:
           $tests = 'test/FoundryLocal.Tests'
           $frameworks = @('net8.0')
           if ($env:RID -eq 'win-x64') { $frameworks += 'net462' }
-          Remove-Item Env:FOUNDRY_TEST_DATA_DIR -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force TestResults | Out-Null
           foreach ($framework in $frameworks) {
             dotnet build "$tests/Microsoft.AI.Foundry.Local.Tests.csproj" -c Release -f $framework -r $env:RID `
@@ -67,3 +74,4 @@ jobs:
           title: C#
           rid: ${{ inputs.rid }}
           path: sdk_v2/cs/TestResults
+          format: logs

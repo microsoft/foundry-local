@@ -16,142 +16,39 @@ on:
         required: true
         type: string
 
+env:
+  BUILD_CONFIG: RelWithDebInfo
+
 jobs:
-  native:
-    name: Native SDK
+  runtime:
+    name: Build native runtime
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 90
     defaults:
       run:
         shell: pwsh
         working-directory: sdk_v2/cpp
-    env:
-      BUILD_CONFIG: RelWithDebInfo
-      BUILD_ROOT: build/${{ inputs.platform }}/RelWithDebInfo
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: runner.os == 'Windows'
+      - name: Build native runtime
+        id: build
+        uses: ./.github/actions/build-native
         with:
-          python-version: '3.13'
-          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
-
-      - name: Bootstrap vcpkg
-        if: runner.os == 'Linux' || runner.os == 'Windows'
-        run: |
-          $root = Join-Path $env:RUNNER_TEMP vcpkg
-          git clone https://github.com/microsoft/vcpkg.git $root
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $bootstrap = if ($IsWindows) { 'bootstrap-vcpkg.bat' } else { 'bootstrap-vcpkg.sh' }
-          & (Join-Path $root $bootstrap) -disableMetrics
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
-
-      - name: Prepare telemetry shutdown tests
-        run: |
-          $source = Join-Path $env:RUNNER_TEMP telemetry-source
-          git -c core.autocrlf=false clone --depth 1 --branch v3.10.309.1 https://github.com/microsoft/cpp_client_telemetry.git $source
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ((git -C $source rev-parse HEAD) -ne '114a2c5469f898f970e85eac6f5d82595a550588') {
-            throw 'Unexpected telemetry source revision'
-          }
-          foreach ($patch in @('apple-system-libraries.patch', 'sdk-version-lifetime.patch', 'apple-delegate-namespace.patch')) {
-            git -C $source apply --ignore-whitespace (Join-Path $PWD "ports/cpp-client-telemetry/$patch")
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-      - name: Build native SDK
-        env:
-          CMAKE_GENERATOR: ${{ inputs.generator }}
-        run: |
-          $env:VCPKG_ROOT ??= $env:VCPKG_INSTALLATION_ROOT ?? '/usr/local/share/vcpkg'
-          $buildArgs = @('--configure', '--build', '--skip_examples', '--config', $env:BUILD_CONFIG,
-            '--cmake_generator', $env:CMAKE_GENERATOR,
-            '--cmake_extra_defines', "TELEMETRY_SHUTDOWN_SDK_SOURCE_DIR=$env:RUNNER_TEMP/telemetry-source")
-          if ($IsWindows -and $env:RUNNER_ARCH -eq 'ARM64') { $buildArgs += '--arm64' }
-          $python = if ($IsWindows) { 'python' } else { 'python3' }
-          & $python build.py @buildArgs
-
-      - name: Run C/C++ tests
-        run: |
-          $python = if ($IsWindows) { 'python' } else { 'python3' }
-          if ($IsLinux) {
-            $bin = (Resolve-Path "$env:BUILD_ROOT/bin").Path
-            $env:LD_LIBRARY_PATH = "${bin}:$env:LD_LIBRARY_PATH"
-          }
-          & $python tools/run_dependency_tests.py --build $env:BUILD_ROOT --config $env:BUILD_CONFIG
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $checks = @('cpp-api-', 'FoundryLocalVersionConfigureTwice$', 'NativeBuildIdentityIncremental$',
-            'CTestSchedulingPolicy$', 'CacheOnlyTest\.', 'ManagerWebServiceTest\.', 'ByomE2eTest\.Coding')
-          if ($IsWindows) { $checks += 'sdk-dependency-probe-unicode-home$', 'WindowsDllLoaderTest\.' }
-          if ($IsLinux) { $checks += 'elf-' }
-          if ($IsMacOS) { $checks += 'native-exports$' }
-
-          $results = (New-Item -ItemType Directory -Force "$env:BUILD_ROOT/TestResults").FullName
-          ctest --test-dir $env:BUILD_ROOT -C $env:BUILD_CONFIG --output-on-failure --no-tests=error `
-            --output-junit "$results/cpp-checks.xml" -R "^($($checks -join '|'))"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          Set-Location "$env:BUILD_ROOT/bin"
-          $runner = './foundry_local_tests'
-          if ($IsWindows) {
-            Set-Location $env:BUILD_CONFIG
-            $runner += '.exe'
-          }
-
-          $suites = @('RawEnvelopeDetectorTest', 'ToolCallStreamAccumulatorTest', 'ReasoningStreamSplitterTest')
-          # Tests that require provisioned models are pending the fixture migration.
-          $exclude = @(
-            'AudioSession*InferenceTest.*', 'ChatGeneratorTest.*', 'ChatSessionTest.*', 'ChatTemplateTest.*',
-            'SearchOptionsTest.*', 'ModelLoadManagerUnloadTest.*', 'SessionManagerTest.*',
-            '*WebServiceTelemetryInferenceTest.*', 'ModelCapabilitiesTest.QualifiedQwenPackageResolvesBothProductionCapabilities',
-            'NonGenerativeRuntimeTest.ExportedPackagesRunWhenConfigured', 'WebServiceTest.NonGenerativeRoutesRunCatalogSelected*',
-            'WebGpuManagerLifecycleTest.ReleasesAndRecreatesAfterModelLoad'
-          )
-          $report = Join-Path $results 'cpp-tests.xml'
-          & $runner "--gtest_filter=-$($exclude -join ':')" "--gtest_output=xml:$report"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $runner = if ($IsWindows) { './non_generative_sdk_tests.exe' } else { './non_generative_sdk_tests' }
-          $sdkReport = Join-Path $results 'cpp-sdk-tests.xml'
-          & $runner '--gtest_filter=NonGenerativeSdkTest.RejectsEmbeddedNullBeforeNativeDispatch' "--gtest_output=xml:$sdkReport"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          [xml]$sdkXml = Get-Content -Raw $sdkReport
-          if (!$sdkXml.SelectSingleNode("/testsuites/testsuite/testcase[@status='run' and not(skipped)]")) {
-            throw 'Non-generative SDK test did not run'
-          }
-
-          [xml]$xml = Get-Content -Raw $report
-          $required = @($suites | ForEach-Object { "testsuite[@name='$_']/testcase" })
-          if ($IsLinux) {
-            $required += "testsuite[@name='DynamicEngineChatTest']/testcase[@name='UnloadsAfterSessionsClose']"
-          }
-          foreach ($selection in $required) {
-            $cases = $xml.SelectNodes("/testsuites/$selection[@status='run']")
-            if ($cases.Count -eq 0 -or $cases.SelectNodes('skipped').Count -gt 0) {
-              throw "Required tests are missing or skipped: $selection"
-            }
-          }
-
-      - name: Publish native test results
-        if: ${{ !cancelled() }}
-        uses: ./.github/actions/test-report
-        with:
-          sdk: cpp
-          title: C/C++
-          rid: ${{ inputs.rid }}
-          path: sdk_v2/cpp/${{ env.BUILD_ROOT }}/TestResults
+          platform: ${{ inputs.platform }}
+          generator: ${{ inputs.generator }}
+          config: ${{ env.BUILD_CONFIG }}
+          mode: runtime
 
       - name: Archive native runtime
+        env:
+          NATIVE_BIN: ${{ steps.build.outputs.bin }}
+          BUILD_ROOT: ${{ steps.build.outputs.build-root }}
         run: |
-          $bin = "$env:BUILD_ROOT/bin"
+          $bin = $env:NATIVE_BIN
           if ($IsWindows) {
-            $bin = "$bin/$env:BUILD_CONFIG"
             Copy-Item "$env:BUILD_ROOT/$env:BUILD_CONFIG/foundry_local.lib" $bin
           }
           Set-Location $bin
@@ -172,6 +69,7 @@ jobs:
             'libonnxruntime.so', 'libonnxruntime.so.1', 'libonnxruntime-genai.so'
           }
           $files += 'foundry-local-runtime.json'
+          $files += if ($IsWindows) { 'sdk-dependency-probe.exe' } else { 'sdk-dependency-probe' }
           $files += @(Get-ChildItem -Name 'onnxruntime*.dll','libonnxruntime*.so','libonnxruntime*.dylib' |
             Where-Object { $_ -notin $files })
           tar -cf "$env:RUNNER_TEMP/native.tar" @files
@@ -181,10 +79,9 @@ jobs:
           $runtime = (New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/native-smoke").FullName
           tar -xf "$env:RUNNER_TEMP/native.tar" -C $runtime
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $bin = Join-Path $PWD "$env:BUILD_ROOT/bin"
-          $probe = "$bin/sdk-dependency-probe"
+          $probe = "$runtime/sdk-dependency-probe"
           $library = if ($IsWindows) {
-            $probe = "$bin/$env:BUILD_CONFIG/sdk-dependency-probe.exe"
+            $probe += '.exe'
             'foundry_local.dll'
           } elseif ($IsMacOS) {
             $env:DYLD_LIBRARY_PATH = $runtime
@@ -213,33 +110,206 @@ jobs:
         run: |
           "### Native runtime", "", "[Download the smoke-tested CI runtime]($env:RUNTIME_URL)" >> $env:GITHUB_STEP_SUMMARY
 
+  cpp:
+    name: C/C++ tests
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: sdk_v2/cpp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare telemetry shutdown tests
+        run: |
+          $source = Join-Path $env:RUNNER_TEMP telemetry-source
+          git -c core.autocrlf=false clone --depth 1 --branch v3.10.309.1 https://github.com/microsoft/cpp_client_telemetry.git $source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((git -C $source rev-parse HEAD) -ne '114a2c5469f898f970e85eac6f5d82595a550588') {
+            throw 'Unexpected telemetry source revision'
+          }
+          foreach ($patch in @('apple-system-libraries.patch', 'sdk-version-lifetime.patch', 'apple-delegate-namespace.patch')) {
+            git -C $source apply --ignore-whitespace (Join-Path $PWD "ports/cpp-client-telemetry/$patch")
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build native test targets
+        id: build
+        uses: ./.github/actions/build-native
+        with:
+          platform: ${{ inputs.platform }}
+          generator: ${{ inputs.generator }}
+          config: ${{ env.BUILD_CONFIG }}
+          mode: tests
+
+      - name: Set up native test paths
+        env:
+          NATIVE_BIN: ${{ steps.build.outputs.bin }}
+          BUILD_ROOT: ${{ steps.build.outputs.build-root }}
+        run: |
+          $results = (New-Item -ItemType Directory -Force "$env:BUILD_ROOT/TestResults").FullName
+          "TEST_RESULTS=$results" >> $env:GITHUB_ENV
+          if ($IsLinux) { "LD_LIBRARY_PATH=${env:NATIVE_BIN}:$env:LD_LIBRARY_PATH" >> $env:GITHUB_ENV }
+
+      - name: Run dependency checks
+        env:
+          BUILD_ROOT: ${{ steps.build.outputs.build-root }}
+        run: |
+          $python = if ($IsWindows) { 'python' } else { 'python3' }
+          & $python tools/run_dependency_tests.py --build $env:BUILD_ROOT --config $env:BUILD_CONFIG
+
+      - name: Provision catalog fixtures
+        uses: ./.github/actions/model-fixtures
+        timeout-minutes: 35
+        with:
+          native-dir: ${{ steps.build.outputs.bin }}
+          native-tests: 'true'
+          predictive: ${{ inputs.rid == 'linux-x64' }}
+
+      - name: Run native CTest checks
+        env:
+          BUILD_ROOT: ${{ steps.build.outputs.build-root }}
+        run: |
+          $checks = @('cpp-api-', 'FoundryLocalVersionConfigureTwice$', 'NativeBuildIdentityIncremental$',
+            'CTestSchedulingPolicy$', 'CacheOnlyTest\.', 'ManagerWebServiceTest\.', 'ByomE2eTest\.')
+          if ($IsWindows) { $checks += 'sdk-dependency-probe-unicode-home$', 'WindowsDllLoaderTest\.' }
+          if ($IsLinux) { $checks += 'elf-' }
+          if ($IsMacOS) { $checks += 'native-exports$' }
+
+          ctest --test-dir $env:BUILD_ROOT -C $env:BUILD_CONFIG --output-on-failure --no-tests=error `
+            --output-junit "$env:TEST_RESULTS/cpp-checks.xml" -R "^($($checks -join '|'))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run native unit tests
+        env:
+          NATIVE_BIN: ${{ steps.build.outputs.bin }}
+        run: |
+          $results = $env:TEST_RESULTS
+          Set-Location $env:NATIVE_BIN
+          $runner = if ($IsWindows) { './foundry_local_tests.exe' } else { './foundry_local_tests' }
+          $suites = @('RawEnvelopeDetectorTest', 'ToolCallStreamAccumulatorTest', 'ReasoningStreamSplitterTest')
+          $report = Join-Path $results 'cpp-tests.xml'
+          & $runner "--gtest_output=xml:$report"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          [xml]$xml = Get-Content -Raw $report
+          $required = @($suites | ForEach-Object { "testsuite[@name='$_']/testcase" })
+          foreach ($selection in $required) {
+            $cases = $xml.SelectNodes("/testsuites/$selection[@status='run']")
+            if ($cases.Count -eq 0 -or $cases.SelectNodes('skipped').Count -gt 0) {
+              throw "Required tests are missing or skipped: $selection"
+            }
+          }
+          if ($IsLinux) {
+            $engineCases = $xml.SelectNodes("/testsuites/testsuite[@name='DynamicEngineChatTest']/testcase")
+            $requiredEngine = @(
+              'RetainedContinuationReportsFreshPromptUsageParity',
+              'RetainedSuffixReadsPriorPagedAttentionState',
+              'MismatchedResidentPromptIsReplacedAndMatchesFreshReplay',
+              'RunsTwoConcurrentSessions',
+              'CapacityWaitSurvivesProgressBeyondItsStallTimeout',
+              'CancelsCapacityWaitingConversationWithoutInterruptingResidents',
+              'EvictsOldestIdleConversation',
+              'EvictedSessionReplaysCommittedHistory',
+              'EvictsIdleConversationWhileAnotherTurnIsGenerating',
+              'LateCancelAfterCompletedConversationRemovalIsNoOp',
+              'CancellationRebuildsCommittedHistoryWithinBudget',
+              'UnloadsAfterSessionsClose'
+            )
+            foreach ($case in $requiredEngine) {
+              if ($case -notin $engineCases.name) { throw "Required Engine test is missing: $case" }
+            }
+            foreach ($case in $engineCases) {
+              if ($case.status -ne 'run' -or $case.result -ne 'completed' -or
+                  $case.SelectNodes('skipped|failure|error').Count -gt 0) {
+                throw "Engine test did not pass without skipping: $($case.name)"
+              }
+            }
+          }
+
+      - name: Run native model-backed integration tests
+        env:
+          NATIVE_BIN: ${{ steps.build.outputs.bin }}
+        run: |
+          $results = $env:TEST_RESULTS
+          Set-Location $env:NATIVE_BIN
+          $suffix = if ($IsWindows) { '.exe' } else { '' }
+          $integrationReport = Join-Path $results 'cpp-integration.xml'
+          & "./sdk_integration_tests$suffix" "--gtest_output=xml:$integrationReport"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$integrationXml = Get-Content -Raw $integrationReport
+          $requiredIntegration = @{
+            AudioSessionFixture = 'TranscribeFromUri'
+            EmbeddingsFixture = 'EmbedSingleProducesNormalizedVector'
+            ModelFixture = 'ChatMathPrompt'
+            ReasoningFixture = 'SingleTurnStripsThinkBlock'
+            StreamingAudioFixture = 'StreamRecordingInChunksAndValidateTranscription'
+            ToolCallFixture = 'ToolCallWithRequired'
+            VisionFixture = 'ChatSessionWithImageProducesDescriptiveOutput'
+            WebServiceIntegrationTest = 'ChatCompletionsBasic'
+          }
+          foreach ($suite in $requiredIntegration.Keys) {
+            $case = $requiredIntegration[$suite]
+            if (!$integrationXml.SelectSingleNode("/testsuites/testsuite[@name='$suite']/testcase[@name='$case' and @status='run' and not(skipped)]")) {
+              throw "Required native integration test did not run: $suite.$case"
+            }
+          }
+
+          $sdkCases = 'NonGenerativeSdkTest.RejectsEmbeddedNullBeforeNativeDispatch'
+          if ($env:FOUNDRY_REQUIRE_NON_GENERATIVE_MODELS -eq 'true') { $sdkCases += ':NonGenerativeSdkTest.Required*' }
+          $sdkReport = Join-Path $results 'cpp-sdk-tests.xml'
+          & "./non_generative_sdk_tests$suffix" "--gtest_filter=$sdkCases" "--gtest_output=xml:$sdkReport"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$sdkXml = Get-Content -Raw $sdkReport
+          $sdkRequired = @('RejectsEmbeddedNullBeforeNativeDispatch')
+          if ($env:FOUNDRY_REQUIRE_NON_GENERATIVE_MODELS -eq 'true') {
+            $sdkRequired += 'RequiredKevPackageRunsFromSharedCache', 'RequiredClmPackageRunsFromSharedCache'
+          }
+          foreach ($case in $sdkRequired) {
+            if (!$sdkXml.SelectSingleNode("//testcase[@name='$case' and @status='run' and not(skipped)]")) {
+              throw "Required non-generative SDK test did not run: $case"
+            }
+          }
+
+      - name: Publish native test results
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/test-report
+        with:
+          sdk: cpp
+          title: C/C++
+          rid: ${{ inputs.rid }}
+          path: sdk_v2/cpp/${{ steps.build.outputs.build-root }}/TestResults
+
   csharp:
-    name: C# SDK
-    needs: native
+    name: C#
+    needs: runtime
     uses: ./.github/workflows/test-csharp.yml
     with:
       rid: ${{ inputs.rid }}
       runner: ${{ inputs.runner }}
 
   python:
-    name: Python SDK
-    needs: native
+    name: Python
+    needs: runtime
     uses: ./.github/workflows/test-python.yml
     with:
       rid: ${{ inputs.rid }}
       runner: ${{ inputs.runner }}
 
   js:
-    name: JavaScript SDK
-    needs: native
+    name: JavaScript
+    needs: runtime
     uses: ./.github/workflows/test-js.yml
     with:
       rid: ${{ inputs.rid }}
       runner: ${{ inputs.runner }}
 
   rust:
-    name: Rust SDK
-    needs: native
+    name: Rust
+    needs: runtime
     uses: ./.github/workflows/test-rust.yml
     with:
       rid: ${{ inputs.rid }}

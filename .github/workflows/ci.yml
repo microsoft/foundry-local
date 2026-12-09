@@ -67,8 +67,9 @@ jobs:
             echo 'Linux and Windows (x64 and ARM64), macOS (ARM64).'
             echo 'Open the SDK job summaries for test reports and native runtime downloads.'
             echo
-            echo 'C/C++ and Python include live catalog metadata checks without downloading models.'
-            echo '**Pending:** tests that require provisioned models. Java SDK CI will be enabled separately.'
+            echo 'C/C++, C#, Python, JavaScript, and Rust run against pinned public catalog fixtures.'
+            echo 'Ranking and decision integration tests run on Linux x64 (C/C++, C#, JavaScript, Rust) and Windows x64 (Python).'
+            echo '**Separate work:** Java SDK CI and release package/consumer tests.'
             echo 'CI runtime downloads are for testing; they are not signed release packages.'
           } >> "$GITHUB_STEP_SUMMARY"
           test "$MATRIX_RESULT" = success

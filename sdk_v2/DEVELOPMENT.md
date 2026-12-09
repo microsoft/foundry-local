@@ -16,8 +16,9 @@ convenience script.
 ## GitHub CI
 
 [SDK CI](../.github/workflows/ci.yml) runs on Linux and Windows (x64 and ARM64)
-and macOS (ARM64). Each platform builds and tests the native SDK, then shares
-its runtime with C#, Python, JavaScript, and Rust. Windows x64 also tests .NET
+and macOS (ARM64). Each platform publishes a smoke-tested native runtime for
+C#, Python, JavaScript, and Rust. C/C++ tests run independently in their own
+build tree; their result is still required. Windows x64 also tests .NET
 Framework. Java SDK CI will be enabled separately.
 
 Open **Actions → SDK CI → Summary** for the matrix result, per-SDK test
@@ -25,13 +26,24 @@ reports, and links to the smoke-tested runtime archives. The **SDK CI result**
 job gives branch protection one check for the whole matrix. Use **Run workflow**
 for a manual run once the workflow is on the default branch.
 
-C/C++ and Python run live catalog metadata checks without downloading models.
-Checks that depend on catalog entries may report skips if those entries are
-unavailable. The Actions jobs do not use Azure DevOps feeds.
+Add platforms in the [CI matrix](../.github/workflows/ci.yml). Add SDKs as
+reusable test workflows called by [the platform workflow](../.github/workflows/test-platform.yml);
+bindings consume its native runtime artifact and publish their own test results.
 
-**Pending coverage:** Tests that require provisioned models, including the
-real-model JavaScript GC test, do not run here. Historical ADO
-package versions and cache layout are documented below for the fixture migration.
+C/C++, C#, Python, JavaScript, and Rust run against pinned public Foundry Local
+catalog variants. Each SDK job downloads its fixtures once, before any tests,
+and reuses the same `FOUNDRY_TEST_DATA_DIR` within the job. The Actions jobs
+use public catalog downloads (which can use Azure Blob endpoints), not Azure
+DevOps feeds, credentials, or uploaded model archives.
+
+The matrix includes the native integration suite, JavaScript's real-model GC
+test, and Rust's serial integration suites. Ranking and decision are required
+on Linux x64 for C/C++, C#, JavaScript, and Rust, and on Windows x64 for Python.
+They use the versioned public CLM and KEV CPU variants in place of the ADO
+`mixed` packages. Manually configured tests (such as exported FP32/CUDA
+packages, separately qualified Qwen packages, or external Rust services) stay
+opt-in. The legacy DeepSeek 14B package is not downloaded: the native
+reasoning suite uses the pinned Qwen3 0.6B model instead.
 
 **Release cutover:** The runtime archives are CI artifacts, not signed release
 packages. Before disabling ADO as the release pipeline, migrate package
@@ -123,9 +135,10 @@ See `pwsh ./build_and_test_all.ps1 -?` for the full parameter list.
 Model-dependent sdk_v2 tests require `FOUNDRY_TEST_DATA_DIR` to point to a
 local model cache directory.
 
-In CI, sdk_v2 pipelines pre-populate this directory from Azure Artifacts.
-For local runs, developers should populate a local cache first, then point
-`FOUNDRY_TEST_DATA_DIR` at it.
+GitHub Actions pre-populates this directory using the
+[model-fixtures action](../.github/actions/model-fixtures/action.yml), which
+lists the pinned catalog variants. For local runs, populate a local cache first,
+then point `FOUNDRY_TEST_DATA_DIR` at it.
 
 ### Local developer flow (recommended)
 

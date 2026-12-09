@@ -14,7 +14,7 @@ jobs:
   test:
     name: Tests
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 90
     defaults:
       run:
         shell: pwsh
@@ -28,6 +28,13 @@ jobs:
         id: native
         with:
           rid: ${{ inputs.rid }}
+
+      - name: Provision Python test models
+        uses: ./.github/actions/model-fixtures
+        timeout-minutes: 35
+        with:
+          native-dir: ${{ steps.native.outputs.path }}
+          predictive: ${{ inputs.rid == 'win-x64' }}
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: inputs.rid != 'linux-arm64'
@@ -72,20 +79,7 @@ jobs:
           $env:LD_LIBRARY_PATH = $env:FOUNDRY_LOCAL_LIB_DIR
           $env:DYLD_LIBRARY_PATH = $env:FOUNDRY_LOCAL_LIB_DIR
           if ($IsMacOS) { $env:ORT_LIB_PATH = "$env:FOUNDRY_LOCAL_LIB_DIR/libonnxruntime.1.dylib" }
-          # The manager fixture needs a cache directory, but these tests require no staged models.
-          $env:FOUNDRY_TEST_DATA_DIR = (New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/python-model-cache").FullName
-          python -m pytest --junitxml=TestResults/pytest.xml test/unit `
-            test/integration/test_byom.py `
-            test/integration/test_catalog.py `
-            test/integration/test_configuration_native.py `
-            test/integration/test_ep_lifecycle.py `
-            test/integration/test_items.py `
-            test/integration/test_native_layer.py `
-            test/integration/test_session_validation.py::TestSessionRequiresNativeModel `
-            test/integration/test_use_after_close.py::TestRequestUseAfterClose `
-            test/integration/test_web_service_and_eps.py `
-            test/integration/test_zz_manager_shutdown.py `
-            test/integration/test_zz_singleton_recreate.py
+          python -m pytest --junitxml=TestResults/pytest.xml test/
 
       - name: Publish Python test results
         if: ${{ !cancelled() }}
