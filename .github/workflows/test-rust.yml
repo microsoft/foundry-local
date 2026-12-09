@@ -63,6 +63,28 @@ jobs:
           FOUNDRY_LOCAL_LIB_DIR: ${{ steps.native.outputs.path }}
         run: |
           if ($IsWindows -and $env:RUNNER_ARCH -eq 'ARM64') {
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+            $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 `
+              -property installationPath
+            if (!$vs) { throw 'Visual Studio ARM64 tools not found' }
+            & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -SkipAutomaticLocation -Arch arm64 -HostArch arm64
+
+            $llvm = 'clang+llvm-22.1.0-aarch64-pc-windows-msvc'
+            $archive = Join-Path $env:RUNNER_TEMP "$llvm.tar.xz"
+            Invoke-WebRequest "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.0/$llvm.tar.xz" `
+              -OutFile $archive
+            if ((Get-FileHash $archive).Hash -ne '446081c8bed99c74eae17b2274f99a2edf37256efbbffe8b8078ac1212efc132') {
+              throw 'Unexpected LLVM archive checksum'
+            }
+            tar -xf $archive -C $env:RUNNER_TEMP
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:PATH = "$env:RUNNER_TEMP/$llvm/bin;$env:PATH"
             $env:CC_aarch64_pc_windows_msvc = (Get-Command clang-cl).Source
+            $env:CMAKE_GENERATOR = 'Ninja'
+            # AWS-LC's optimized ARM64 sources do not compile with clang-cl in this debug build.
+            $env:AWS_LC_SYS_NO_ASM = '1'
           }
-          cargo +stable test --lib --test native_manager_lifetime
+          cargo +stable test --lib --test build_support_test --test http_extract_test `
+            --test native_manager_lifetime --test native_shared_host --test public_api
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --doc

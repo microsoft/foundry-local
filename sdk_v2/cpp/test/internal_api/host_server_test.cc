@@ -725,14 +725,20 @@ TEST_F(HostServerTest, NativeHttpUsesTheOwnerControllerRejectsGlobalShutdownAndK
   EXPECT_EQ(first->Call(Operation::Observe, {}).at("owners"), 1);
   first->Call(Operation::WebServiceStart, {});
   const auto restarted = first->Call(Operation::WebServiceUrls, {});
-  httplib::Client unowned_http(restarted.at(0).get<std::string>());
-  unowned_http.set_read_timeout(5, 0);
   first->Close();
   ASSERT_TRUE(WaitFor(State::kGrace));
-  const auto unowned = unowned_http.Get("/status");
-  ASSERT_TRUE(unowned);
-  EXPECT_EQ(unowned->status, 503);
-  Advance(6s);
+  {
+    httplib::Client unowned_http(restarted.at(0).get<std::string>());
+    unowned_http.set_read_timeout(5, 0);
+    const auto unowned = unowned_http.Get("/status");
+    ASSERT_TRUE(unowned);
+    EXPECT_EQ(unowned->status, 503);
+  }
+
+  const auto grace = lifetime_->Poll(Now());
+  ASSERT_TRUE(grace.deadline);
+  Advance(*grace.deadline - Now());
+  ASSERT_TRUE(WaitFor(State::kShutdownCommitted));
   ExpectStopped();
 }
 #endif

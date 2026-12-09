@@ -57,6 +57,7 @@ jobs:
           npm run build:native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path "prebuilds/$rid/foundry_local_node.node")) { throw 'Native addon was not produced' }
+          Remove-Item Env:FOUNDRY_TEST_DATA_DIR -ErrorAction SilentlyContinue
           npm run test:types
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx --no-install vitest run test/item-queue.test.ts test/items.test.ts test/catalog.test.ts test/tool-definition.validation.test.ts
+          npx --no-install vitest run

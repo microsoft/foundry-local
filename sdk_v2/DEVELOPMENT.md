@@ -15,9 +15,9 @@ convenience script.
 
 ## GitHub CI
 
-[CI](../.github/workflows/ci.yml) runs focused source tests on Linux and Windows (x64 and ARM64) and macOS (ARM64). Each platform runs C/C++ first and uploads its native runtime for the C#, Python, JavaScript, and Rust jobs in the same run. Use **Actions → CI → Run workflow** for a manual run once the workflow is on the default branch.
+[CI](../.github/workflows/ci.yml) runs source tests on Linux and Windows (x64 and ARM64) and macOS (ARM64) without downloading models. Each platform runs C/C++ unit, compatibility, and dependency checks first, then shares its native runtime with the C#, Python, JavaScript, and Rust jobs. Windows x64 also tests .NET Framework. Tests can use small fixtures checked into the repository. Use **Actions → CI → Run workflow** for a manual run once the workflow is on the default branch.
 
-Azure DevOps still handles release packaging and downloaded-model integration tests.
+Azure DevOps still handles release packaging, Java, and integration tests that need live catalogs or provisioned models.
 
 ## Prerequisites
 

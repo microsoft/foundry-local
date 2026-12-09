@@ -72,4 +72,18 @@ jobs:
           $env:LD_LIBRARY_PATH = $env:FOUNDRY_LOCAL_LIB_DIR
           $env:DYLD_LIBRARY_PATH = $env:FOUNDRY_LOCAL_LIB_DIR
           if ($IsMacOS) { $env:ORT_LIB_PATH = "$env:FOUNDRY_LOCAL_LIB_DIR/libonnxruntime.1.dylib" }
-          python -m pytest test/unit
+          # The manager fixture needs a cache directory, but these tests require no staged models.
+          $env:FOUNDRY_TEST_DATA_DIR = (New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/python-model-cache").FullName
+          python -m pytest test/unit `
+            test/integration/test_byom.py `
+            test/integration/test_catalog.py::TestCatalogShape::test_catalog_has_name `
+            test/integration/test_catalog.py::TestCatalogShape::test_get_latest_version_rejects_non_imodel `
+            test/integration/test_configuration_native.py `
+            test/integration/test_ep_lifecycle.py `
+            test/integration/test_items.py `
+            test/integration/test_native_layer.py `
+            test/integration/test_session_validation.py::TestSessionRequiresNativeModel `
+            test/integration/test_use_after_close.py::TestRequestUseAfterClose `
+            test/integration/test_web_service_and_eps.py `
+            test/integration/test_zz_manager_shutdown.py `
+            test/integration/test_zz_singleton_recreate.py

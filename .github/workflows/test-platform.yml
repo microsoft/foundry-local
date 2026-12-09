@@ -51,23 +51,52 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
 
+      - name: Prepare telemetry shutdown tests
+        run: |
+          $source = Join-Path $env:RUNNER_TEMP telemetry-source
+          git -c core.autocrlf=false clone --depth 1 --branch v3.10.309.1 https://github.com/microsoft/cpp_client_telemetry.git $source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((git -C $source rev-parse HEAD) -ne '114a2c5469f898f970e85eac6f5d82595a550588') {
+            throw 'Unexpected telemetry source revision'
+          }
+          foreach ($patch in @('apple-system-libraries.patch', 'sdk-version-lifetime.patch', 'apple-delegate-namespace.patch')) {
+            git -C $source apply --ignore-whitespace (Join-Path $PWD "ports/cpp-client-telemetry/$patch")
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Build native SDK
         env:
           CMAKE_GENERATOR: ${{ inputs.generator }}
         run: |
           $env:VCPKG_ROOT ??= $env:VCPKG_INSTALLATION_ROOT ?? '/usr/local/share/vcpkg'
           $buildArgs = @('--configure', '--build', '--skip_examples', '--config', $env:BUILD_CONFIG,
-            '--cmake_generator', $env:CMAKE_GENERATOR)
+            '--cmake_generator', $env:CMAKE_GENERATOR,
+            '--cmake_extra_defines', "TELEMETRY_SHUTDOWN_SDK_SOURCE_DIR=$env:RUNNER_TEMP/telemetry-source")
           if ($IsWindows -and $env:RUNNER_ARCH -eq 'ARM64') { $buildArgs += '--arm64' }
           $python = if ($IsWindows) { 'python' } else { 'python3' }
           & $python build.py @buildArgs
 
       - name: Run C/C++ tests
         run: |
-          ctest --test-dir $env:BUILD_ROOT -C $env:BUILD_CONFIG --output-on-failure --no-tests=error -R '^cpp-api-'
+          $python = if ($IsWindows) { 'python' } else { 'python3' }
+          if ($IsLinux) {
+            $bin = (Resolve-Path "$env:BUILD_ROOT/bin").Path
+            $env:LD_LIBRARY_PATH = "${bin}:$env:LD_LIBRARY_PATH"
+          }
+          & $python tools/run_dependency_tests.py --build $env:BUILD_ROOT --config $env:BUILD_CONFIG
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          $checks = @('cpp-api-', 'FoundryLocalVersionConfigureTwice$', 'NativeBuildIdentityIncremental$',
+            'CTestSchedulingPolicy$', 'CacheOnlyTest\.', 'ManagerWebServiceTest\.', 'ByomE2eTest\.Coding')
+          if ($IsWindows) { $checks += 'sdk-dependency-probe-unicode-home$', 'WindowsDllLoaderTest\.' }
+          if ($IsLinux) { $checks += 'elf-' }
+          if ($IsMacOS) { $checks += 'native-exports$' }
+
           $results = (New-Item -ItemType Directory -Force "$env:BUILD_ROOT/TestResults").FullName
+          ctest --test-dir $env:BUILD_ROOT -C $env:BUILD_CONFIG --output-on-failure --no-tests=error `
+            --output-junit "$results/cpp-checks.xml" -R "^($($checks -join '|'))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           Set-Location "$env:BUILD_ROOT/bin"
           $runner = './foundry_local_tests'
           if ($IsWindows) {
@@ -76,22 +105,41 @@ jobs:
           }
 
           $suites = @('RawEnvelopeDetectorTest', 'ToolCallStreamAccumulatorTest', 'ReasoningStreamSplitterTest')
-          $filters = @($suites | ForEach-Object { "$_.*" })
-          if ($IsLinux) {
-            $env:LD_LIBRARY_PATH = "$($PWD.Path):$env:LD_LIBRARY_PATH"
-            $suites += 'DynamicEngineChatTest'
-            $filters += 'DynamicEngineChatTest.UnloadsAfterSessionsClose'
-          }
-
+          # Keep external model caches, optional model packages, and live catalog tests in ADO.
+          $exclude = @(
+            'AudioSession*InferenceTest.*', 'ChatGeneratorTest.*', 'ChatSessionTest.*', 'ChatTemplateTest.*',
+            'SearchOptionsTest.*', 'ModelLoadManagerUnloadTest.*', 'SessionManagerTest.*',
+            '*WebServiceTelemetryInferenceTest.*', 'ModelCapabilitiesTest.QualifiedQwenPackageResolvesBothProductionCapabilities',
+            'NonGenerativeRuntimeTest.ExportedPackagesRunWhenConfigured', 'WebServiceTest.NonGenerativeRoutesRunCatalogSelected*',
+            'WebGpuManagerLifecycleTest.ReleasesAndRecreatesAfterModelLoad',
+            'CApiTest.GetModelsFromCatalog', 'CApiTest.GetModelVersionsUnknownAliasReturnsEmptyList',
+            'CApiTest.GetModelVersionsEmptyAliasFails', 'CApiTest.GetModelVersionsForPhi3ReturnsAllVersions',
+            'CApiTest.GetModelVersionsMaxVersionsIsPerVariant',
+            'CApiTest.GetModelVersionsDoesNotPersistReturnedVariantsIntoCatalogModelView',
+            'CApiTest.RemoveFromCacheNotCachedModelFails'
+          )
           $report = Join-Path $results 'cpp-tests.xml'
-          & $runner "--gtest_filter=$($filters -join ':')" "--gtest_output=xml:$report"
+          & $runner "--gtest_filter=-$($exclude -join ':')" "--gtest_output=xml:$report"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          $runner = if ($IsWindows) { './non_generative_sdk_tests.exe' } else { './non_generative_sdk_tests' }
+          $sdkReport = Join-Path $results 'cpp-sdk-tests.xml'
+          & $runner '--gtest_filter=NonGenerativeSdkTest.RejectsEmbeddedNullBeforeNativeDispatch' "--gtest_output=xml:$sdkReport"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$sdkXml = Get-Content -Raw $sdkReport
+          if (!$sdkXml.SelectSingleNode("/testsuites/testsuite/testcase[@status='run' and not(skipped)]")) {
+            throw 'Non-generative SDK test did not run'
+          }
+
           [xml]$xml = Get-Content -Raw $report
-          foreach ($suite in $suites) {
-            $cases = $xml.SelectNodes("/testsuites/testsuite[@name='$suite']/testcase")
+          $required = @($suites | ForEach-Object { "testsuite[@name='$_']/testcase" })
+          if ($IsLinux) {
+            $required += "testsuite[@name='DynamicEngineChatTest']/testcase[@name='UnloadsAfterSessionsClose']"
+          }
+          foreach ($selection in $required) {
+            $cases = $xml.SelectNodes("/testsuites/$selection[@status='run']")
             if ($cases.Count -eq 0 -or $cases.SelectNodes('skipped').Count -gt 0) {
-              throw "Required suite has missing or skipped tests: $suite"
+              throw "Required tests are missing or skipped: $selection"
             }
           }
 
@@ -100,7 +148,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cpp-test-results-${{ inputs.rid }}
-          path: sdk_v2/cpp/${{ env.BUILD_ROOT }}/TestResults/cpp-tests.xml
+          path: sdk_v2/cpp/${{ env.BUILD_ROOT }}/TestResults/*.xml
           overwrite: true
 
       - name: Archive native runtime
