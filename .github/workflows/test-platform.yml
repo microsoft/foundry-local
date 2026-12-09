@@ -20,10 +20,12 @@ env:
   BUILD_CONFIG: RelWithDebInfo
 
 jobs:
-  runtime:
-    name: Build native runtime
+  native:
+    name: Native runtime and C/C++ tests
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
+    outputs:
+      runtime-artifact-id: ${{ steps.runtime.outputs.artifact-id }}
     defaults:
       run:
         shell: pwsh
@@ -33,14 +35,54 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build native runtime
-        id: build
-        uses: ./.github/actions/build-native
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.os == 'Windows'
         with:
-          platform: ${{ inputs.platform }}
-          generator: ${{ inputs.generator }}
-          config: ${{ env.BUILD_CONFIG }}
-          mode: runtime
+          python-version: '3.13'
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+
+      - name: Bootstrap vcpkg
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP vcpkg
+          git clone https://github.com/microsoft/vcpkg.git $root
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bootstrap = if ($IsWindows) { 'bootstrap-vcpkg.bat' } else { 'bootstrap-vcpkg.sh' }
+          & (Join-Path $root $bootstrap) -disableMetrics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+
+      - name: Prepare telemetry shutdown tests
+        run: |
+          $source = Join-Path $env:RUNNER_TEMP telemetry-source
+          git -c core.autocrlf=false clone --depth 1 --branch v3.10.309.1 https://github.com/microsoft/cpp_client_telemetry.git $source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((git -C $source rev-parse HEAD) -ne '114a2c5469f898f970e85eac6f5d82595a550588') {
+            throw 'Unexpected telemetry source revision'
+          }
+          foreach ($patch in @('apple-system-libraries.patch', 'sdk-version-lifetime.patch', 'apple-delegate-namespace.patch')) {
+            git -C $source apply --ignore-whitespace (Join-Path $PWD "ports/cpp-client-telemetry/$patch")
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build native runtime and test targets
+        id: build
+        env:
+          CMAKE_GENERATOR: ${{ inputs.generator }}
+          BUILD_PLATFORM: ${{ inputs.platform }}
+        run: |
+          $config = $env:BUILD_CONFIG
+          $root = "build/$env:BUILD_PLATFORM/$config"
+          $env:VCPKG_ROOT ??= $env:VCPKG_INSTALLATION_ROOT ?? '/usr/local/share/vcpkg'
+          $buildArgs = @('--configure', '--build', '--skip_examples', '--config', $config,
+            '--cmake_generator', $env:CMAKE_GENERATOR,
+            '--cmake_extra_defines', "TELEMETRY_SHUTDOWN_SDK_SOURCE_DIR=$env:RUNNER_TEMP/telemetry-source")
+          if ($IsWindows -and $env:RUNNER_ARCH -eq 'ARM64') { $buildArgs += '--arm64' }
+          $python = if ($IsWindows) { 'python' } else { 'python3' }
+          & $python build.py @buildArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = if ($IsWindows) { "$root/bin/$config" } else { "$root/bin" }
+          "bin=$((Resolve-Path $bin).Path)", "build-root=$root" >> $env:GITHUB_OUTPUT
 
       - name: Archive native runtime
         env:
@@ -109,41 +151,6 @@ jobs:
           RUNTIME_URL: ${{ steps.runtime.outputs.artifact-url }}
         run: |
           "### Native runtime", "", "[Download the smoke-tested CI runtime]($env:RUNTIME_URL)" >> $env:GITHUB_STEP_SUMMARY
-
-  cpp:
-    name: C/C++ tests
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: pwsh
-        working-directory: sdk_v2/cpp
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Prepare telemetry shutdown tests
-        run: |
-          $source = Join-Path $env:RUNNER_TEMP telemetry-source
-          git -c core.autocrlf=false clone --depth 1 --branch v3.10.309.1 https://github.com/microsoft/cpp_client_telemetry.git $source
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ((git -C $source rev-parse HEAD) -ne '114a2c5469f898f970e85eac6f5d82595a550588') {
-            throw 'Unexpected telemetry source revision'
-          }
-          foreach ($patch in @('apple-system-libraries.patch', 'sdk-version-lifetime.patch', 'apple-delegate-namespace.patch')) {
-            git -C $source apply --ignore-whitespace (Join-Path $PWD "ports/cpp-client-telemetry/$patch")
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-      - name: Build native test targets
-        id: build
-        uses: ./.github/actions/build-native
-        with:
-          platform: ${{ inputs.platform }}
-          generator: ${{ inputs.generator }}
-          config: ${{ env.BUILD_CONFIG }}
-          mode: tests
 
       - name: Set up native test paths
         env:
@@ -285,7 +292,9 @@ jobs:
 
   csharp:
     name: C#
-    needs: runtime
+    needs: native
+    # Binding tests can still run if C/C++ tests failed after the upload.
+    if: ${{ !cancelled() && needs.native.outputs.runtime-artifact-id != '' }}
     uses: ./.github/workflows/test-csharp.yml
     with:
       rid: ${{ inputs.rid }}
@@ -293,7 +302,8 @@ jobs:
 
   python:
     name: Python
-    needs: runtime
+    needs: native
+    if: ${{ !cancelled() && needs.native.outputs.runtime-artifact-id != '' }}
     uses: ./.github/workflows/test-python.yml
     with:
       rid: ${{ inputs.rid }}
@@ -301,7 +311,8 @@ jobs:
 
   js:
     name: JavaScript
-    needs: runtime
+    needs: native
+    if: ${{ !cancelled() && needs.native.outputs.runtime-artifact-id != '' }}
     uses: ./.github/workflows/test-js.yml
     with:
       rid: ${{ inputs.rid }}
@@ -309,7 +320,8 @@ jobs:
 
   rust:
     name: Rust
-    needs: runtime
+    needs: native
+    if: ${{ !cancelled() && needs.native.outputs.runtime-artifact-id != '' }}
     uses: ./.github/workflows/test-rust.yml
     with:
       rid: ${{ inputs.rid }}

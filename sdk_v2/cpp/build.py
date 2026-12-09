@@ -106,7 +106,6 @@ def _parse_args() -> argparse.Namespace:
     # Build phases
     parser.add_argument("--configure", action="store_true", help="Run CMake configure to generate makefiles.")
     parser.add_argument("--build", action="store_true", help="Build.")
-    parser.add_argument("--target", nargs="+", help="Build only the specified CMake targets.")
     parser.add_argument("--test", action="store_true", help="Run tests.")
     parser.add_argument(
         "--clean", action="store_true", help="Run 'cmake --build --target clean' for the selected config."
@@ -511,10 +510,8 @@ def configure(args: argparse.Namespace) -> None:
 
 
 def build(args: argparse.Namespace) -> None:
-    """Build the requested targets, or all targets by default."""
+    """Build all targets."""
     command = [str(args.cmake_path), "--build", str(args.build_dir), "--config", args.config]
-    if args.target:
-        command += ["--target", *args.target]
 
     if args.parallel > 1:
         # CMake maps this to the native parallelism flag for the active generator:

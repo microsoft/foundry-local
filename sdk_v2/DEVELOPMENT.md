@@ -16,10 +16,10 @@ convenience script.
 ## GitHub CI
 
 [SDK CI](../.github/workflows/ci.yml) runs on Linux and Windows (x64 and ARM64)
-and macOS (ARM64). Each platform publishes a smoke-tested native runtime for
-C#, Python, JavaScript, and Rust. C/C++ tests run independently in their own
-build tree; their result is still required. Windows x64 also tests .NET
-Framework.
+and macOS (ARM64). Each platform builds the native SDK and C/C++ test targets
+once, publishes a smoke-tested runtime, then runs C/C++ tests in the same build
+tree. C#, Python, JavaScript, and Rust use that runtime after the native job ends,
+even if C/C++ tests fail after the upload. Windows x64 also tests .NET Framework.
 
 Open **Actions → SDK CI → Summary** for the matrix result, per-SDK test
 reports, and links to the smoke-tested runtime archives. The **SDK CI result**
