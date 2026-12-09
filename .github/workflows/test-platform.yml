@@ -41,12 +41,13 @@ jobs:
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
 
       - name: Bootstrap vcpkg
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' || runner.os == 'Windows'
         run: |
           $root = Join-Path $env:RUNNER_TEMP vcpkg
           git clone https://github.com/microsoft/vcpkg.git $root
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$root/bootstrap-vcpkg.sh" -disableMetrics
+          $bootstrap = if ($IsWindows) { 'bootstrap-vcpkg.bat' } else { 'bootstrap-vcpkg.sh' }
+          & (Join-Path $root $bootstrap) -disableMetrics
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
 

@@ -42,7 +42,8 @@ jobs:
           RID: ${{ inputs.rid }}
         run: |
           $tests = 'test/FoundryLocal.Tests'
-          dotnet build "$tests/Microsoft.AI.Foundry.Local.Tests.csproj" -c Release -f net8.0 -r $env:RID "-p:FoundryLocalNativeBinDir=$env:NATIVE_DIR"
+          dotnet build "$tests/Microsoft.AI.Foundry.Local.Tests.csproj" -c Release -f net8.0 -r $env:RID `
+            -p:RestoreSources=https://api.nuget.org/v3/index.json "-p:FoundryLocalNativeBinDir=$env:NATIVE_DIR"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $filter = '/*/*/(RequestPreflightAbiTests)|(ToolDefinitionAbiTests)|(NativeRuntimeCompatibilityTests)/*'
           dotnet "$tests/bin/Release/net8.0/$env:RID/Microsoft.AI.Foundry.Local.Tests.dll" --treenode-filter $filter --minimum-expected-tests 3

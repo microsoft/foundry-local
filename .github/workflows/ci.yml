@@ -36,7 +36,7 @@ jobs:
           - rid: win-arm64
             platform: Windows
             runner: foundry-local-github-win-16-arm64-scus-ss
-            generator: Visual Studio 18 2026
+            generator: Visual Studio 17 2022
           - rid: osx-arm64
             platform: macOS
             runner: macos-15

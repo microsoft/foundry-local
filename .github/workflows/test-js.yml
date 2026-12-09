@@ -36,6 +36,7 @@ jobs:
           package-manager-cache: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: inputs.rid != 'linux-arm64'
         with:
           python-version: '3.13'
           architecture: ${{ endsWith(inputs.rid, '-arm64') && 'arm64' || 'x64' }}
@@ -43,7 +44,9 @@ jobs:
       - name: Build and test the JavaScript binding
         env:
           NATIVE_DIR: ${{ steps.native.outputs.path }}
+          RID: ${{ inputs.rid }}
         run: |
+          if ($env:RID -eq 'linux-arm64') { $env:PYTHON = (Get-Command python3 -CommandType Application).Source }
           $rid = node -p 'process.platform + "-" + process.arch'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node -e 'require("node:fs").cpSync(process.env.NATIVE_DIR, process.argv[1], { recursive: true, verbatimSymlinks: true })' "prebuilds/$rid"
