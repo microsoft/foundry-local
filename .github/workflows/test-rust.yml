@@ -67,7 +67,21 @@ jobs:
             $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 `
               -property installationPath
             if (!$vs) { throw 'Visual Studio ARM64 tools not found' }
-            & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -SkipAutomaticLocation -Arch arm64 -HostArch arm64
+            # VS 2022's PowerShell wrapper rejects an ARM64 host even when the native tools are installed.
+            $setup = Join-Path $env:RUNNER_TEMP rust-vcvars.cmd
+            @"
+          @echo off
+          call "$vs\VC\Auxiliary\Build\vcvarsall.bat" arm64 >nul
+          if errorlevel 1 exit /b %errorlevel%
+          set
+          "@ | Set-Content -LiteralPath $setup -Encoding ascii
+            $toolchainEnv = & $setup
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($line in $toolchainEnv) {
+              if ($line -match '^([^=]+)=(.*)$') {
+                [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+              }
+            }
 
             $llvm = 'clang+llvm-22.1.0-aarch64-pc-windows-msvc'
             $archive = Join-Path $env:RUNNER_TEMP "$llvm.tar.xz"
