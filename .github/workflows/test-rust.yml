@@ -94,6 +94,20 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $env:PATH = "$env:RUNNER_TEMP/$llvm/bin;$env:PATH"
             $env:CC_aarch64_pc_windows_msvc = (Get-Command clang-cl).Source
+
+            $ninjaDir = Join-Path $env:RUNNER_TEMP ninja
+            $ninjaArchive = Join-Path $env:RUNNER_TEMP ninja-winarm64.zip
+            Invoke-WebRequest 'https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-winarm64.zip' `
+              -OutFile $ninjaArchive
+            if ((Get-FileHash $ninjaArchive -Algorithm SHA256).Hash -ne
+                'e52f0bdef9dfb1003229dbd6508a508c4073fd017247002adc66e5e806cb0391') {
+              throw 'Unexpected Ninja archive checksum'
+            }
+            Expand-Archive -LiteralPath $ninjaArchive -DestinationPath $ninjaDir -Force
+            $env:PATH = "$ninjaDir;$env:PATH"
+            & (Join-Path $ninjaDir ninja.exe) --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
             $env:CMAKE_GENERATOR = 'Ninja'
             # AWS-LC's optimized ARM64 sources do not compile with clang-cl in this debug build.
             $env:AWS_LC_SYS_NO_ASM = '1'
