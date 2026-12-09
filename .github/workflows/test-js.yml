@@ -12,7 +12,7 @@ on:
 
 jobs:
   test:
-    name: Tests
+    name: JavaScript tests
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
     defaults:
