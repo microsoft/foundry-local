@@ -34,16 +34,18 @@ class NonStreamingDisconnectMonitor {
       throw std::invalid_argument("Non-streaming disconnect monitoring requires a TCP connection");
     }
 
-    thread_ = std::jthread([this](std::stop_token stop) {
-      while (!stop.stop_requested()) {
+    thread_ = std::thread([this] {
+      std::unique_lock lock(mutex_);
+      while (!stop_requested_) {
+        lock.unlock();
         if (PeerDisconnected(tcp_->getHandle())) {
           request_.CancelCurrentOrNext();
           disconnected_.store(true);
           return;
         }
 
-        std::unique_lock lock(mutex_);
-        cv_.wait_for(lock, std::chrono::milliseconds(10), [&] { return stop.stop_requested(); });
+        lock.lock();
+        cv_.wait_for(lock, std::chrono::milliseconds(10), [this] { return stop_requested_; });
       }
     });
   }
@@ -55,7 +57,11 @@ class NonStreamingDisconnectMonitor {
 
   bool Stop() {
     if (thread_.joinable()) {
-      thread_.request_stop();
+      {
+        std::lock_guard lock(mutex_);
+        stop_requested_ = true;
+      }
+
       cv_.notify_one();
       thread_.join();
       if (!disconnected_.load() && PeerDisconnected(tcp_->getHandle())) {
@@ -107,7 +113,8 @@ class NonStreamingDisconnectMonitor {
   std::atomic_bool disconnected_{false};
   std::mutex mutex_;
   std::condition_variable cv_;
-  std::jthread thread_;
+  bool stop_requested_ = false;
+  std::thread thread_;
 };
 
 }  // namespace fl

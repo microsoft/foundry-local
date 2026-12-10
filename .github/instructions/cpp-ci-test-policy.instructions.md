@@ -8,7 +8,7 @@ applyTo: "sdk_v2/cpp/test/**"
 
 The integration test suite must never pull a multi-GB model over the network during a CI run. The gate is centralized in `SharedTestEnv::AcquireModels()` (`sdk_v2/cpp/test/sdk_api/shared_test_env.h`):
 
-- `fl::test::IsRunningInCI()` (defined in `test/internal_api/test_model_cache.h`) returns true when `TF_BUILD=true` (Azure DevOps) or `GITHUB_ACTIONS=true` (GitHub Actions), case-insensitive — mirrors the C# `IsRunningInCI()` helper.
+- `fl::test::IsRunningInCI()` (defined in `test/internal_api/test_model_cache.h`) recognizes `GITHUB_ACTIONS=true` case-insensitively, matching the C# test helper.
 - When in CI **and** `model.IsCached()` is false, the model is left out of `acquired_`. Per-test `SetUp()` then sees the modality accessor return `nullptr` and calls `GTEST_SKIP()`.
 - `FOUNDRY_TEST_DATA_DIR` populates the cache. The path is passed to `Configuration::SetModelCacheDir()`, and `LocalModelScanner` finds models by `genai_config.json` + `inference_model.json` regardless of the `{publisher}/` subdirectory layout.
 
@@ -32,11 +32,9 @@ operators. Its deterministic output is checked against an independent integer re
 turns and isolated concurrent requests. It covers SDK dispatch, paging, eviction/replay, cancellation, usage, and
 unload, not CUDA kernel correctness or trained-model quality.
 
-The packaging pipeline includes the unconditional `cpp_test_engine` stage from
-`.pipelines/v2/templates/stages-test-engine.yml`. It runs on the existing `onnxruntime-Ubuntu2404-AMD-CPU` pool image
-without a custom container and uses the same stable ORT and GenAI packages as the SDK build. The XML gate rejects
-missing lifecycle cases, skipped/disabled/unexecuted tests, and failures. Do not bypass failures with skips or
-`continueOnError`. Its binaries are not published as SDK artifacts.
+The [platform workflow](../workflows/test-platform.yml) runs the Engine suite in the Linux C/C++ test jobs.
+Its XML gate rejects missing lifecycle cases, skipped or unexecuted tests, and failures. Do not bypass failures
+with skips or `continue-on-error`.
 
 ## Debugging skips in CI
 

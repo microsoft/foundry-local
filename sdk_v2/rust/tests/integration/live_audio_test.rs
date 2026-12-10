@@ -44,6 +44,11 @@ async fn live_streaming_e2e_with_synthetic_pcm_returns_valid_response() {
     let model = match matching_model {
         Some(model) => model,
         None => {
+            assert_ne!(
+                std::env::var("FOUNDRY_REQUIRE_CATALOG_FIXTURES").as_deref(),
+                Ok("true"),
+                "required cached Nemotron fixture was not discovered"
+            );
             eprintln!("Skipping E2E test: no cached Nemotron streaming-audio model available");
             return;
         }

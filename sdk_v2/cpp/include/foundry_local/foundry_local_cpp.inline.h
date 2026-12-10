@@ -51,6 +51,10 @@ inline Error::Error(flStatus& status)
     : std::runtime_error(GetErrorMessage(status)),
       code_(detail::api()->Status_GetErrorCode(&status)) {}
 
+template <std::size_t N>
+inline Error::Error(const char (&message)[N], flErrorCode code)
+    : Error(std::string_view(message, N).substr(0, std::string_view(message, N).find('\0')), code) {}
+
 inline Error::Error(std::string_view message, flErrorCode code)
     : std::runtime_error(std::string(message)), code_(code) {}
 

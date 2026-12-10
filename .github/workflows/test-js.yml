@@ -1,0 +1,93 @@
+name: Test JavaScript
+
+on:
+  workflow_call:
+    inputs:
+      rid:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+
+jobs:
+  test:
+    name: JavaScript tests
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: sdk_v2/js
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/native
+        id: native
+        with:
+          rid: ${{ inputs.rid }}
+
+      - name: Provision JavaScript test models
+        uses: ./.github/actions/model-fixtures
+        timeout-minutes: 35
+        with:
+          native-dir: ${{ steps.native.outputs.path }}
+          predictive: ${{ inputs.rid == 'linux-x64' }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          architecture: ${{ endsWith(inputs.rid, '-arm64') && 'arm64' || 'x64' }}
+          package-manager-cache: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: inputs.rid != 'linux-arm64'
+        with:
+          python-version: '3.13'
+          architecture: ${{ endsWith(inputs.rid, '-arm64') && 'arm64' || 'x64' }}
+
+      - name: Build the native addon
+        env:
+          NATIVE_DIR: ${{ steps.native.outputs.path }}
+          RID: ${{ inputs.rid }}
+        run: |
+          if ($env:RID -eq 'linux-arm64') { $env:PYTHON = (Get-Command python3 -CommandType Application).Source }
+          $rid = node -p 'process.platform + "-" + process.arch'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -e 'require("node:fs").cpSync(process.env.NATIVE_DIR, process.argv[1], { recursive: true, verbatimSymlinks: true })' "prebuilds/$rid"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:FOUNDRY_LOCAL_LIB_DIR = (Resolve-Path "prebuilds/$rid").Path
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build:native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path "prebuilds/$rid/foundry_local_node.node")) { throw 'Native addon was not produced' }
+          "FOUNDRY_LOCAL_LIB_DIR=$env:FOUNDRY_LOCAL_LIB_DIR" >> $env:GITHUB_ENV
+
+      - name: Build TypeScript
+        run: npm run build:ts
+
+      - name: Run type checks and Vitest
+        run: |
+          npm run test:types
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force TestResults | Out-Null
+          npx --no-install vitest run --reporter=default --reporter=junit --outputFile.junit=TestResults/vitest.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:gc -- --reporter=junit --outputFile.junit=TestResults/vitest-gc.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$gc = Get-Content -Raw TestResults/vitest-gc.xml
+          if (!$gc.SelectSingleNode("//testcase[contains(@name,'garbage collected') and not(skipped)]")) {
+            throw 'JavaScript real-model GC regression test did not run'
+          }
+
+      - name: Publish JavaScript test results
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/test-report
+        with:
+          sdk: javascript
+          title: JavaScript
+          rid: ${{ inputs.rid }}
+          path: sdk_v2/js/TestResults

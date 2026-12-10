@@ -1,0 +1,91 @@
+name: Test Python
+
+on:
+  workflow_call:
+    inputs:
+      rid:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+
+jobs:
+  test:
+    name: Python tests
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: sdk_v2/python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/native
+        id: native
+        with:
+          rid: ${{ inputs.rid }}
+
+      - name: Provision Python test models
+        uses: ./.github/actions/model-fixtures
+        timeout-minutes: 35
+        with:
+          native-dir: ${{ steps.native.outputs.path }}
+          predictive: ${{ inputs.rid == 'win-x64' }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: inputs.rid != 'linux-arm64'
+        with:
+          python-version: '3.13'
+          architecture: ${{ endsWith(inputs.rid, '-arm64') && 'arm64' || 'x64' }}
+
+      - name: Set up system Python
+        if: inputs.rid == 'linux-arm64'
+        run: |
+          python3 -c @'
+          import sys
+          import sysconfig
+          from pathlib import Path
+
+          if not (3, 11) <= sys.version_info[:2] < (3, 15):
+              sys.exit(f"Foundry Local requires Python 3.11-3.14; found {sys.version.split()[0]}")
+          if not Path(sysconfig.get_path("include"), "Python.h").is_file():
+              sys.exit("CFFI requires Python.h; install the system Python development headers")
+          '@
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $venv = Join-Path $env:RUNNER_TEMP python-venv
+          python3 -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          (Join-Path $venv bin) >> $env:GITHUB_PATH
+
+      - name: Run Python tests
+        env:
+          FOUNDRY_LOCAL_LIB_DIR: ${{ steps.native.outputs.path }}
+          RID: ${{ inputs.rid }}
+        run: |
+          $linkLibrary = if ($IsWindows) { 'foundry_local.lib' } elseif ($IsMacOS) {
+            'libfoundry_local.dylib'
+          } else { 'libfoundry_local.so' }
+          $stage = New-Item -ItemType Directory -Force "src/foundry_local_sdk/_native/$env:RID"
+          Copy-Item -LiteralPath "$env:FOUNDRY_LOCAL_LIB_DIR/$linkLibrary" -Destination $stage.FullName
+          python -m pip install pytest setuptools cffi typing_extensions pydantic requests openai
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --no-deps --editable .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$env:FOUNDRY_LOCAL_LIB_DIR$([IO.Path]::PathSeparator)$env:PATH"
+          $env:LD_LIBRARY_PATH = $env:FOUNDRY_LOCAL_LIB_DIR
+          $env:DYLD_LIBRARY_PATH = $env:FOUNDRY_LOCAL_LIB_DIR
+          if ($IsMacOS) { $env:ORT_LIB_PATH = "$env:FOUNDRY_LOCAL_LIB_DIR/libonnxruntime.1.dylib" }
+          python -m pytest --junitxml=TestResults/pytest.xml test/
+
+      - name: Publish Python test results
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/test-report
+        with:
+          sdk: python
+          title: Python
+          rid: ${{ inputs.rid }}
+          path: sdk_v2/python/TestResults

@@ -317,7 +317,6 @@ Test stack pinned:
 | `Model.download` progress callback                                | Not surfaced (add if needed)                  |
 | `Model.removeFromCache` / `selectVariant` / `getInputOutputInfo`  | Not surfaced (add if needed)                  |
 | Legacy v1 compatibility classes                                   | Stubs only — throw at construction            |
-| CI prebuild packaging (`.pipelines/sdk_v2/`)                      | Not implemented                               |
 
 Anything marked **not surfaced** is a deliberate scope decision, not an
 oversight — the C++ wrapper exposes the underlying call but no JS consumer

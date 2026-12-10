@@ -78,6 +78,13 @@ int main(int argc, char** argv) {
     return 1;
   }
   try {
+    const char message[] = {'S', 'D', 'K'};
+    const foundry_local::Error bounded_error(message, FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT);
+    if (std::string_view(bounded_error.what()) != "SDK" ||
+        bounded_error.Code() != FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT) {
+      throw std::runtime_error("C++ wrapper did not preserve a bounded error message");
+    }
+
     if (foundry_local::detail::api_version() != runtime_api_version || !foundry_local::detail::api()) {
       throw std::runtime_error("C++ wrapper did not negotiate the highest available API");
     }

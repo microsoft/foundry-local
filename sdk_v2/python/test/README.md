@@ -99,14 +99,12 @@ poison other integration tests that share the session-scoped `manager` fixture.
 
 ## CI behaviour
 
-`conftest.py` detects CI via `TF_BUILD` (Azure DevOps) or `GITHUB_ACTIONS`
-(case-insensitive). In CI:
+`conftest.py` recognizes `GITHUB_ACTIONS=true` case-insensitively. In CI:
 
 - Models are **never downloaded**. Tests that need a model use only what is already
   in the cache.
 - `FOUNDRY_TEST_DATA_DIR` points at the pre-staged cache assembled by the pipeline.
-- Tests that find no suitable cached model **skip** with a reason naming the task and
-  pointing at the fix (`foundry model download <alias>` locally, or pre-stage in CI).
+- Required fixtures fail the test if missing or unusable. Optional fixtures can be skipped.
 
 This matches the C++ integration test policy in
 `sdk_v2/cpp/test/sdk_api/shared_test_env.h`.

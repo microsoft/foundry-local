@@ -1,0 +1,151 @@
+name: Test Rust
+
+on:
+  workflow_call:
+    inputs:
+      rid:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+
+jobs:
+  test:
+    name: Rust tests
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: sdk_v2/rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/native
+        id: native
+        with:
+          rid: ${{ inputs.rid }}
+
+      - name: Provision Rust test models
+        uses: ./.github/actions/model-fixtures
+        timeout-minutes: 35
+        with:
+          native-dir: ${{ steps.native.outputs.path }}
+          predictive: ${{ inputs.rid == 'linux-x64' }}
+
+      - name: Set up Rust
+        env:
+          RID: ${{ inputs.rid }}
+        run: |
+          $hostTriple = switch ($env:RID) {
+            'linux-x64'   { 'x86_64-unknown-linux-gnu' }
+            'linux-arm64' { 'aarch64-unknown-linux-gnu' }
+            'win-x64'     { 'x86_64-pc-windows-msvc' }
+            'win-arm64'   { 'aarch64-pc-windows-msvc' }
+            'osx-arm64'   { 'aarch64-apple-darwin' }
+            default       { throw "Unsupported Rust RID: $env:RID" }
+          }
+          $name = if ($IsWindows) { 'rustup-init.exe' } else { 'rustup-init' }
+          $installer = Join-Path $env:RUNNER_TEMP $name
+          Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/$hostTriple/$name" -OutFile $installer
+          if (!$IsWindows) {
+            chmod +x $installer
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP cargo
+          $env:RUSTUP_HOME = Join-Path $env:RUNNER_TEMP rustup
+          & $installer -y --no-modify-path --profile minimal --default-host $hostTriple --default-toolchain stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CARGO_HOME=$env:CARGO_HOME" >> $env:GITHUB_ENV
+          "RUSTUP_HOME=$env:RUSTUP_HOME" >> $env:GITHUB_ENV
+          (Join-Path $env:CARGO_HOME bin) >> $env:GITHUB_PATH
+
+      - name: Set up Windows ARM64 toolchain
+        if: inputs.rid == 'win-arm64'
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 `
+            -property installationPath
+          if (!$vs) { throw 'Visual Studio ARM64 tools not found' }
+          # VS 2022's PowerShell wrapper rejects an ARM64 host even when the native tools are installed.
+          $setup = Join-Path $env:RUNNER_TEMP rust-vcvars.cmd
+          @"
+          @echo off
+          call "$vs\VC\Auxiliary\Build\vcvarsall.bat" arm64 >nul
+          if errorlevel 1 exit /b %errorlevel%
+          set
+          "@ | Set-Content -LiteralPath $setup -Encoding ascii
+          $toolchainEnv = & $setup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $vsPath = $env:PATH
+          foreach ($line in $toolchainEnv) {
+            if ($line -match '^([^=]+)=(.*)$') {
+              $key = $Matches[1]
+              $value = $Matches[2]
+              if ($key -eq 'PATH') {
+                $vsPath = $value
+              } elseif ([Environment]::GetEnvironmentVariable($key) -cne $value) {
+                "$key=$value" >> $env:GITHUB_ENV
+              }
+            }
+          }
+
+          $llvm = 'clang+llvm-22.1.0-aarch64-pc-windows-msvc'
+          $archive = Join-Path $env:RUNNER_TEMP "$llvm.tar.xz"
+          Invoke-WebRequest "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.0/$llvm.tar.xz" `
+            -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '446081c8bed99c74eae17b2274f99a2edf37256efbbffe8b8078ac1212efc132') {
+            throw 'Unexpected LLVM archive checksum'
+          }
+          tar -xf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $clang = Join-Path $env:RUNNER_TEMP "$llvm/bin/clang-cl.exe"
+          if (!(Test-Path -LiteralPath $clang -PathType Leaf)) { throw 'ARM64 clang-cl was not extracted' }
+          "CC_aarch64_pc_windows_msvc=$clang" >> $env:GITHUB_ENV
+
+          $ninjaDir = Join-Path $env:RUNNER_TEMP ninja
+          $ninjaArchive = Join-Path $env:RUNNER_TEMP ninja-winarm64.zip
+          Invoke-WebRequest 'https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-winarm64.zip' `
+            -OutFile $ninjaArchive
+          if ((Get-FileHash $ninjaArchive -Algorithm SHA256).Hash -ne
+              'e52f0bdef9dfb1003229dbd6508a508c4073fd017247002adc66e5e806cb0391') {
+            throw 'Unexpected Ninja archive checksum'
+          }
+          Expand-Archive -LiteralPath $ninjaArchive -DestinationPath $ninjaDir -Force
+          & (Join-Path $ninjaDir ninja.exe) --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "PATH=$ninjaDir;$env:RUNNER_TEMP/$llvm/bin;$vsPath" >> $env:GITHUB_ENV
+          'CMAKE_GENERATOR=Ninja' >> $env:GITHUB_ENV
+          # AWS-LC's optimized ARM64 sources do not compile with clang-cl in this debug build.
+          'AWS_LC_SYS_NO_ASM=1' >> $env:GITHUB_ENV
+
+      - name: Run Rust tests
+        env:
+          FOUNDRY_LOCAL_NATIVE_BIN_DIR: ${{ steps.native.outputs.path }}
+          FOUNDRY_LOCAL_LIB_DIR: ${{ steps.native.outputs.path }}
+        run: |
+          New-Item -ItemType Directory -Force TestResults | Out-Null
+          $testArgs = @('--tests', '--', '--test-threads=1', '--nocapture')
+          if ($env:FOUNDRY_REQUIRE_NON_GENERATIVE_MODELS -ne 'true') {
+            $testArgs += '--skip', 'non_generative_test::'
+          }
+          cargo +stable test @testArgs 2>&1 |
+            Tee-Object TestResults/cargo-test.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --doc 2>&1 | Tee-Object TestResults/cargo-doc-test.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish Rust test results
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/test-report
+        with:
+          sdk: rust
+          title: Rust
+          rid: ${{ inputs.rid }}
+          path: sdk_v2/rust/TestResults
+          format: logs
