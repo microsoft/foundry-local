@@ -456,10 +456,22 @@ bool ShouldStartInsideReasoning(const ToolCallContext& context, bool prompt_open
 ToolCallPayloadParser CreateToolCallPayloadParser(const ToolCallContext& context) {
   if (context.tool_plan && context.tool_output && context.HasToolCallTokens()) {
     if (context.native_qwen_xml_tool_calls) {
-      return CreateQwenXmlToolCallPayloadParser(context.tools_json, context.tool_kinds,
-                                                /*recovery_aware=*/true,
-                                                context.tool_call_start, context.tool_call_end,
-                                                context.tool_plan);
+      auto parse = CreateQwenXmlToolCallPayloadParser(context.tools_json, context.tool_kinds,
+                                                      /*recovery_aware=*/true,
+                                                      context.tool_call_start, context.tool_call_end,
+                                                      context.tool_plan);
+      if (context.HasDistinctToolBoundaryTokens() && parse) {
+        // The stream router only enters this parser on the model's opening token, outside Markdown fences.
+        return [parse = std::move(parse)](std::string_view source, bool end_of_stream) {
+          auto result = parse(source, end_of_stream);
+          if (result.disposition == ToolCallPayloadDisposition::kRejected) {
+            result.disposition = ToolCallPayloadDisposition::kMalformed;
+            result.error = "Invalid native tool-call framing or undeclared function name";
+          }
+          return result;
+        };
+      }
+      return parse;
     }
     if (context.native_tagged_json_tool_calls) {
       return CreateQwenTaggedJsonToolCallPayloadParser(
@@ -475,19 +487,40 @@ ToolCallPayloadParser CreateToolCallPayloadParser(const ToolCallContext& context
   return {};
 }
 
+ToolCallStreamAccumulator CreateToolCallAccumulator(const ToolCallContext& context) {
+  using Framing = ToolCallStreamAccumulator::PayloadFraming;
+  return ToolCallStreamAccumulator(context.tool_output ? context.GeneratedToolCallStart() : std::string{},
+                                   context.tool_output ? context.GeneratedToolCallEnd() : std::string{},
+                                   context.tools_json, context.reasoning_end,
+                                   CreateToolCallPayloadParser(context), context.tool_plan != nullptr,
+                                   context.native_qwen_xml_tool_calls ? Framing::kQwenXmlOrJson : Framing::kJson);
+}
+
+bool ShouldDiscardTruncatedNativeToolBatch(const ToolCallContext& context,
+                                           const ToolCallStreamAccumulator& accumulator,
+                                           bool host_output_limit_reached,
+                                           std::optional<BackendTerminationCause> backend_termination) {
+  return context.UsesNativeQwenToolCalls() && accumulator.InsideToolCall() &&
+         (host_output_limit_reached || backend_termination == BackendTerminationCause::kOutputTokenLimit ||
+          backend_termination == BackendTerminationCause::kSessionTokenLimit);
+}
+
 void SelectSupportedToolProtocol(ToolCallContext& context) {
-  if (context.native_qwen_xml_tool_calls &&
-      !CanDecodeQwenXmlToolSchemas(context.tools_json, context.tool_kinds)) {
-    context.native_qwen_xml_tool_calls = false;
-    if (!context.native_tagged_json_tool_calls && context.backend_supports_guidance != true) {
-      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-               "The native XML protocol cannot represent these tool schemas and the loaded backend "
-               "does not report support for guided fallback. Use a qualified lossless tool protocol "
-               "or a guidance-capable runtime; generation has not started.");
+  if (context.native_qwen_xml_tool_calls) {
+    auto incompatible = QwenXmlIncompatibleTools(context.tools_json, context.tool_kinds);
+    if (!incompatible.empty()) {
+      if (context.native_tagged_json_tool_calls || context.backend_supports_guidance == true) {
+        context.native_qwen_xml_tool_calls = false;
+      } else if (context.HasDistinctToolBoundaryTokens()) {
+        context.native_json_only_tools = std::move(incompatible);
+      } else {
+        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
+                 "The native XML protocol cannot represent these tool schemas without authoritative tool markers "
+                 "or guided fallback; generation has not started.");
+      }
     }
-    context.guidance_disabled = context.native_tagged_json_tool_calls;
   }
-  if (context.native_qwen_xml_tool_calls || context.native_tagged_json_tool_calls) {
+  if (context.UsesNativeQwenToolCalls()) {
     context.guidance_disabled = true;
   }
   if (context.backend_supports_guidance == false &&
@@ -569,7 +602,7 @@ ToolCallStreamAccumulator::Output RouteRawToolOutput(
 
   const auto push_structured = [&](const std::string& text) {
     if (!recognize_structured) {
-      output.events.emplace_back(text);
+      AppendToolOutput(output, structured_accumulator.PushLiteral(text));
       return;
     }
     auto structured_output = structured_accumulator.Push(text);
@@ -691,8 +724,7 @@ ToolCallStreamAccumulator::Output PushToolOutputSegment(
       (raw_detector == nullptr || !raw_detector->InsideEnvelope() || structured_accumulator.InsideToolCall())) {
     auto ownership = structured_accumulator.ObserveTokenBoundaries(
         segment.text, segment.token_id == context.tool_call_start_token_id,
-        segment.token_id == context.tool_call_end_token_id,
-        /*json_string_payload=*/!context.native_qwen_xml_tool_calls);
+        segment.token_id == context.tool_call_end_token_id);
     if (ownership.malformed) {
       return ownership;
     }
@@ -705,9 +737,7 @@ ToolCallStreamAccumulator::Output PushToolOutputSegment(
       return RouteRawToolOutput(raw_detector->Push(segment.text), *raw_detector, structured_accumulator,
                                 /*recognize_structured=*/false);
     }
-    ToolCallStreamAccumulator::Output output;
-    output.events.emplace_back(segment.text);
-    return output;
+    return structured_accumulator.PushLiteral(segment.text);
   }
 
   return PushToolOutput(segment.text, raw_detector, structured_accumulator);
@@ -1045,12 +1075,8 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "Guided tool recovery requires a schema plan and no stop sequences");
   }
 
-  const bool native_retry = tool_ctx.native_qwen_xml_tool_calls || tool_ctx.native_tagged_json_tool_calls;
+  const bool native_retry = tool_ctx.UsesNativeQwenToolCalls();
   tool_ctx.ConfigureForGuidedToolRetry();
-  if (!native_retry) {
-    tool_ctx.native_qwen_xml_tool_calls = false;
-    tool_ctx.native_tagged_json_tool_calls = false;
-  }
   tool_ctx.guidance_disabled = native_retry;
   if (tool_ctx.fenced_tool_call_output) {
     tool_ctx.fenced_tool_call_output = false;
@@ -1109,6 +1135,10 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
     tool_ctx.supports_reasoning = false;
     tool_ctx.native_qwen_xml_tool_calls = false;
     tool_ctx.native_tagged_json_tool_calls = true;
+    // Older Engine builds implement turn guidance without advertising it in their capability table.
+    tool_ctx.native_json_retry =
+        tool_ctx.backend_supports_guidance != false && tool_ctx.HasDistinctToolBoundaryTokens();
+    tool_ctx.guidance_disabled = !tool_ctx.native_json_retry;
     retry_prompt->token_ids.push_back(*tool_ctx.tool_call_start_token_id);
     const auto prefix_sequences = model.GetPreprocessor().EncodeLiteral(native_json_prefix);
     const auto* prefix_data = prefix_sequences->SequenceData(0);
@@ -1156,8 +1186,7 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
             tool_ctx.tool_call_start_token_id && tool_ctx.tool_call_end_token_id) {
           const auto ownership = boundary_validator.ObserveTokenBoundaries(
               segment.text, segment.token_id == tool_ctx.tool_call_start_token_id,
-              segment.token_id == tool_ctx.tool_call_end_token_id,
-              /*json_string_payload=*/!tool_ctx.native_qwen_xml_tool_calls);
+              segment.token_id == tool_ctx.tool_call_end_token_id);
           if (ownership.malformed) {
             token_boundary_error = ownership.error;
             return;
@@ -1280,7 +1309,6 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
           structured_output.find_first_not_of(" \t\r\n", parsed.consumed_size) != std::string::npos) {
         recovery_error = parsed.error.empty() ? "Incomplete native JSON tool-call batch" : parsed.error;
       } else {
-        tool_ctx.tool_plan->ValidateBatch(parsed.calls);
         calls = std::move(parsed.calls);
       }
     } else if (!tool_ctx.fenced_tool_call_output && tool_ctx.tool_call_start_token_id &&
@@ -1626,7 +1654,7 @@ ToolCallContext BuildToolCallContextForRequest(const Request& request,
       tool_choice != FOUNDRY_LOCAL_TOOL_CHOICE_REQUIRED) {
     tool_ctx.native_tool_history =
         tool_ctx.tool_output
-            ? tool_ctx.native_qwen_xml_tool_calls || tool_ctx.native_tagged_json_tool_calls
+            ? tool_ctx.UsesNativeQwenToolCalls()
             : model.HasNativeTaggedJsonToolCalls() ||
                   (model.HasNativeQwenXmlToolCalls() &&
                    CanDecodeQwenXmlToolSchemas(tool_ctx.tools_json, tool_ctx.tool_kinds));
@@ -2160,13 +2188,7 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
   // tool-call markers configured, both marker strings are empty and the accumulator degrades to passthrough.
   // REASONING segments bypass the accumulator entirely — tool-call-shaped text inside <think>...</think> is the
   // model's scratchpad and is not a real tool call.
-  ToolCallStreamAccumulator tool_accumulator(
-      cached_tool_ctx_.tool_output ? cached_tool_ctx_.GeneratedToolCallStart() : std::string{},
-      cached_tool_ctx_.tool_output ? cached_tool_ctx_.GeneratedToolCallEnd() : std::string{},
-      cached_tool_ctx_.tools_json,
-      cached_tool_ctx_.reasoning_end,
-      chat_session_internal::CreateToolCallPayloadParser(cached_tool_ctx_),
-      cached_tool_ctx_.tool_plan != nullptr);
+  auto tool_accumulator = chat_session_internal::CreateToolCallAccumulator(cached_tool_ctx_);
   std::optional<RawEnvelopeDetector> raw_detector;
   if (const auto* descriptor = cached_tool_ctx_.ActiveRawEnvelope()) {
     raw_detector.emplace(*descriptor);
@@ -2274,12 +2296,6 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
     }
   };
 
-  auto flush_accumulator = [&](bool natural_end) {
-    emit_tool_output(chat_session_internal::FlushToolOutput(
-        active_raw_detector, tool_accumulator, natural_end,
-        cached_tool_ctx_.fenced_tool_call_output));
-  };
-
   while (!cached_generator_->IsDone() && !request.IsCancellationRequested() && !turn_guard.TurnEnded()) {
     cached_generator_->GenerateNextToken();
     const auto token_id = cached_generator_->CurrentTokenId();
@@ -2348,16 +2364,21 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
       !turn_guard.TurnEnded() && chat_session_internal::IsNaturalToolOutputEnd(
                                      request.IsCancellationRequested(), stop_sequence_matched,
                                      host_output_limit_reached, backend_termination);
+  const bool discard_interrupted_tool = chat_session_internal::ShouldDiscardTruncatedNativeToolBatch(
+      cached_tool_ctx_, tool_accumulator, host_output_limit_reached, backend_termination);
   if (harmony_decoder) {
     DeliverHarmonyOutput(
         harmony_decoder->Finish(terminal_token, natural_tool_output_end), emit_segments, emit_tool_output);
   } else {
-    flush_accumulator(natural_tool_output_end);
+    emit_tool_output(chat_session_internal::FlushToolOutput(
+        active_raw_detector, tool_accumulator, natural_tool_output_end,
+        cached_tool_ctx_.fenced_tool_call_output || discard_interrupted_tool));
   }
   emit_visible_text(text_framer.Flush());
   if (cached_tool_ctx_.tool_plan && !cached_tool_ctx_.text_output &&
       (!harmony_decoder || natural_tool_output_end) &&
       (!cached_tool_ctx_.fenced_tool_call_output || natural_tool_output_end) &&
+      !discard_interrupted_tool &&
       !cached_tool_ctx_.ActiveRawEnvelope() && !malformed_tool_output_seen &&
       !HasGeneratedToolCalls(generated_events)) {
     malformed_tool_output_seen = true;
@@ -2385,8 +2406,7 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
         harmony_decoder ? harmony_decoder->HasRecoveryCheckpoint()
                         : recovery_checkpoint.HasBoundary() ||
                               (recovery_checkpoint.HasExactPrefix() && !cached_tool_ctx_.text_output &&
-                               (cached_tool_ctx_.native_qwen_xml_tool_calls ||
-                                cached_tool_ctx_.native_tagged_json_tool_calls));
+                               cached_tool_ctx_.UsesNativeQwenToolCalls());
     const bool tool_call_published = HasGeneratedToolCalls(generated_events);
     const int attempted_tokens = std::max(output_tokens, total_tokens - prompt_tokens);
     const bool recovery_eligible = IsGuidedToolRetryEligible(
@@ -2570,12 +2590,7 @@ void ChatSession::ProcessChatCompletionsJson(PreparedChatRequest& prepared, cons
   // qwen tokenizer happens to emit `<tool_call>` as a single special token. Tokenizers that split the marker across
   // multiple tokens (or chat templates that produce marker-shaped text gradually) would silently fail. The shared
   // accumulator buffers across tokens and is verified by unit tests.
-  ToolCallStreamAccumulator tool_accumulator(tool_ctx.tool_output ? tool_ctx.GeneratedToolCallStart() : std::string{},
-                                             tool_ctx.tool_output ? tool_ctx.GeneratedToolCallEnd() : std::string{},
-                                             tool_ctx.tools_json,
-                                             tool_ctx.reasoning_end,
-                                             chat_session_internal::CreateToolCallPayloadParser(tool_ctx),
-                                             tool_ctx.tool_plan != nullptr);
+  auto tool_accumulator = chat_session_internal::CreateToolCallAccumulator(tool_ctx);
   std::optional<RawEnvelopeDetector> raw_detector;
   if (const auto* descriptor = tool_ctx.ActiveRawEnvelope()) {
     raw_detector.emplace(*descriptor);
@@ -2771,18 +2786,21 @@ void ChatSession::ProcessChatCompletionsJson(PreparedChatRequest& prepared, cons
       !turn_guard.TurnEnded() && chat_session_internal::IsNaturalToolOutputEnd(
                                      original_request.IsCancellationRequested(), stop_sequence_matched,
                                      /*host_output_limit_reached=*/false, backend_termination);
+  const bool discard_interrupted_tool = chat_session_internal::ShouldDiscardTruncatedNativeToolBatch(
+      tool_ctx, tool_accumulator, /*host_output_limit_reached=*/false, backend_termination);
   if (harmony_decoder) {
     DeliverHarmonyOutput(
         harmony_decoder->Finish(terminal_token, natural_tool_output_end), process_segments, process_tool_output);
   } else {
     process_tool_output(
         chat_session_internal::FlushToolOutput(active_raw_detector, tool_accumulator, natural_tool_output_end,
-                                               tool_ctx.fenced_tool_call_output));
+                                               tool_ctx.fenced_tool_call_output || discard_interrupted_tool));
   }
   emit_visible_text(text_framer.Flush());
   if (tool_ctx.tool_plan && !tool_ctx.text_output && !tool_ctx.ActiveRawEnvelope() &&
       (!harmony_decoder || natural_tool_output_end) &&
       (!tool_ctx.fenced_tool_call_output || natural_tool_output_end) &&
+      !discard_interrupted_tool &&
       !malformed_tool_output_seen && !HasGeneratedToolCalls(generated_events)) {
     malformed_tool_output_seen = true;
     malformed_tool_error = "The model did not emit the required tool call";
@@ -2807,7 +2825,7 @@ void ChatSession::ProcessChatCompletionsJson(PreparedChatRequest& prepared, cons
         harmony_decoder ? harmony_decoder->HasRecoveryCheckpoint()
                         : recovery_checkpoint.HasBoundary() ||
                               (recovery_checkpoint.HasExactPrefix() && !tool_ctx.text_output &&
-                               (tool_ctx.native_qwen_xml_tool_calls || tool_ctx.native_tagged_json_tool_calls));
+                               tool_ctx.UsesNativeQwenToolCalls());
     const bool tool_call_published = HasGeneratedToolCalls(generated_events);
     const auto attempted_tokens = total_tokens - prompt_tokens;
     const auto turn_output_budget = prepared.host_max_output_tokens

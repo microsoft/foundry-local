@@ -830,6 +830,23 @@ bool IsXmlTagName(std::string_view name) {
   return !name.empty() && name.find_first_of("<>=\r\n\t ") == std::string_view::npos;
 }
 
+bool CanDecodeXml(std::string_view name, const FunctionSchema& schema) {
+  return schema.valid && IsXmlTagName(name) &&
+         std::ranges::all_of(schema.properties.items(), [](const auto& property) {
+           if (!IsXmlTagName(property.key())) return false;
+           const auto& definition = property.value();
+           if (!definition.contains("anyOf")) return true;
+           const auto& branches = definition["anyOf"];
+           const bool has_string = std::ranges::any_of(branches, [](const auto& branch) {
+             return GetSupportedType(branch) == "string";
+           });
+           return !has_string || std::ranges::all_of(branches, [](const auto& branch) {
+             const auto type = GetSupportedType(branch);
+             return type == "string" || type == "array" || type == "object";
+           });
+         });
+}
+
 std::optional<std::string_view> ReadTagName(std::string_view source, size_t& position,
                                             std::string_view prefix) {
   const auto prefix_state = ConsumeLiteral(source, position, prefix);
@@ -1067,15 +1084,37 @@ RejectedBatch RejectedBatchEnd(std::string_view source, size_t invalid_position,
   }
 }
 
-ToolCallPayloadParseResult ParseBatch(std::string_view source, bool end_of_stream,
-                                      const FunctionSchemas& schemas, bool recovery_aware,
-                                      const ToolCallMarkers& markers) {
+struct TaggedJsonBlock {
+  ToolCallPayloadDisposition disposition = ToolCallPayloadDisposition::kNeedMore;
+  size_t end = 0;
+  ParsedToolCall call;
+  std::string error;
+};
+
+TaggedJsonBlock ParseTaggedJsonBlock(std::string_view source, size_t position, bool end_of_stream,
+                                    const ToolCallMarkers& markers, bool repair_extra_closes);
+
+ToolCallPayloadParseResult ParseNativeBatch(std::string_view source, bool end_of_stream,
+                                           const ToolCallMarkers& markers, const FunctionSchemas* xml_schemas,
+                                           bool recovery_aware, bool repair_extra_closes) {
   std::vector<ParsedToolCall> calls;
   size_t position = 0;
   size_t batch_end = 0;
 
   while (true) {
-    auto block = ParseBlock(source, position, schemas, markers);
+    const auto body_start = source.find_first_not_of(" \t\r\n", position + markers.start.size());
+    BlockParseResult block;
+    if (!xml_schemas || (recovery_aware && body_start != std::string_view::npos && source[body_start] == '{')) {
+      auto tagged = ParseTaggedJsonBlock(source, position, end_of_stream, markers, repair_extra_closes);
+      if (tagged.disposition != ToolCallPayloadDisposition::kParsed) {
+        return {tagged.disposition, tagged.end, {}, std::move(tagged.error)};
+      }
+
+      block = {ParseState::kComplete, tagged.end, std::move(tagged.call)};
+    } else {
+      block = ParseBlock(source, position, *xml_schemas, markers);
+    }
+
     if (block.state == ParseState::kIncomplete || block.state == ParseState::kQualifiedIncomplete) {
       if (!end_of_stream) {
         return {};
@@ -1101,7 +1140,7 @@ ToolCallPayloadParseResult ParseBatch(std::string_view source, bool end_of_strea
             .error = "Native function arguments could not be decoded without changing their values",
         };
       }
-      const auto rejected = RejectedBatchEnd(source, position, end_of_stream, schemas, markers);
+      const auto rejected = RejectedBatchEnd(source, position, end_of_stream, *xml_schemas, markers);
       if (rejected.end == 0) {
         return {};
       }
@@ -1153,8 +1192,8 @@ ToolCallPayloadParseResult ParseBatch(std::string_view source, bool end_of_strea
   };
 }
 
-ToolCallPayloadParseResult ParseTaggedJsonBatch(std::string_view source, bool end_of_stream,
-                                                const ToolCallMarkers& markers, bool repair_extra_closes = true) {
+TaggedJsonBlock ParseTaggedJsonBlock(std::string_view source, size_t position, bool end_of_stream,
+                                    const ToolCallMarkers& markers, bool repair_extra_closes) {
   const auto trim = [](std::string_view value) {
     const auto first = value.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos) {
@@ -1164,92 +1203,48 @@ ToolCallPayloadParseResult ParseTaggedJsonBatch(std::string_view source, bool en
     return value.substr(first, last - first + 1);
   };
 
-  std::vector<ParsedToolCall> calls;
-  size_t position = 0;
-  size_t batch_end = 0;
-
-  while (true) {
-    const auto remaining = source.substr(position);
-    if (!remaining.starts_with(markers.start)) {
-      if (!end_of_stream && std::string_view(markers.start).starts_with(remaining)) {
-        return {};
-      }
-      return {
-          .disposition = ToolCallPayloadDisposition::kRejected,
-          .consumed_size = source.size(),
-          .calls = {},
-          .error = {},
-      };
-    }
-
-    const auto body_start = position + markers.start.size();
-    const auto body_end = FindMarkerOutsideJsonString(source, markers.end, body_start);
-    if (body_end == std::string_view::npos) {
-      if (!end_of_stream) {
-        return {};
-      }
-      return {
-          .disposition = ToolCallPayloadDisposition::kMalformed,
-          .consumed_size = source.size(),
-          .calls = {},
-          .error = "Qwen tagged-JSON tool call is missing its closing marker",
-      };
-    }
-
-    auto body = trim(source.substr(body_start, body_end - body_start));
-    auto call_json = ParseJsonWithoutDuplicateObjectKeys(body, ToolCallPlan::kMaxDepth + 1);
-    for (size_t repaired_closes = 0;
-         repair_extra_closes && !call_json.has_value() && repaired_closes < 4 && body.ends_with('}');
-         ++repaired_closes) {
-      body.remove_suffix(1);
-      body = trim(body);
-      call_json = ParseJsonWithoutDuplicateObjectKeys(body, ToolCallPlan::kMaxDepth + 1);
-    }
-
-    if (!call_json.has_value() || !call_json->is_object() || call_json->size() != 2 ||
-        !call_json->contains("name") || !(*call_json)["name"].is_string() ||
-        !call_json->contains("arguments") || !(*call_json)["arguments"].is_object()) {
-      return {
-          .disposition = ToolCallPayloadDisposition::kMalformed,
-          .consumed_size = body_end + markers.end.size(),
-          .calls = {},
-          .error = !call_json.has_value()
-                       ? "Qwen tagged-JSON tool call is not valid strict JSON"
-                       : "Qwen tagged-JSON tool call has an invalid name/arguments envelope",
-      };
-    }
-
-    auto call = ParsedToolCall{
-        GenerateToolCallId(),
-        (*call_json)["name"].get<std::string>(),
-        (*call_json)["arguments"].dump(),
-    };
-    call.argument_source = call.arguments;
-    calls.push_back(std::move(call));
-
-    batch_end = body_end + markers.end.size();
-    position = source.find_first_not_of(" \t\r\n", batch_end);
-    if (position == std::string_view::npos) {
-      if (!end_of_stream) {
-        return {};
-      }
-      break;
-    }
-
-    const auto trailing = source.substr(position);
-    if (trailing.starts_with(markers.start)) {
-      continue;
-    }
-    if (!end_of_stream && std::string_view(markers.start).starts_with(trailing)) {
+  const auto remaining = source.substr(position);
+  if (!remaining.starts_with(markers.start)) {
+    if (!end_of_stream && std::string_view(markers.start).starts_with(remaining)) {
       return {};
     }
-    break;
+
+    return {ToolCallPayloadDisposition::kRejected, source.size(), {}, {}};
+  }
+
+  const auto body_start = position + markers.start.size();
+  const auto body_end = FindMarkerOutsideJsonString(source, markers.end, body_start);
+  if (body_end == std::string_view::npos) {
+    if (!end_of_stream) {
+      return {};
+    }
+
+    return {ToolCallPayloadDisposition::kMalformed, source.size(), {},
+            "Qwen tagged-JSON tool call is missing its closing marker"};
+  }
+
+  auto body = trim(source.substr(body_start, body_end - body_start));
+  auto call_json = ParseJsonWithoutDuplicateObjectKeys(body, ToolCallPlan::kMaxDepth + 1);
+  for (size_t repaired_closes = 0;
+       repair_extra_closes && !call_json.has_value() && repaired_closes < 4 && body.ends_with('}');
+       ++repaired_closes) {
+    body = trim(body.substr(0, body.size() - 1));
+    call_json = ParseJsonWithoutDuplicateObjectKeys(body, ToolCallPlan::kMaxDepth + 1);
+  }
+
+  const auto end = body_end + markers.end.size();
+  if (!call_json.has_value() || !call_json->is_object() || call_json->size() != 2 ||
+      !call_json->contains("name") || !(*call_json)["name"].is_string() ||
+      !call_json->contains("arguments") || !(*call_json)["arguments"].is_object()) {
+    return {ToolCallPayloadDisposition::kMalformed, end, {},
+            !call_json.has_value() ? "Qwen tagged-JSON tool call is not valid strict JSON"
+                                   : "Qwen tagged-JSON tool call has an invalid name/arguments envelope"};
   }
 
   return {
       .disposition = ToolCallPayloadDisposition::kParsed,
-      .consumed_size = batch_end,
-      .calls = std::move(calls),
+      .end = end,
+      .call = ParsedToolCall{"", (*call_json)["name"].get<std::string>(), (*call_json)["arguments"].dump()},
       .error = {},
   };
 }
@@ -1429,7 +1424,14 @@ ToolCallPayloadParser CreateQwenXmlToolCallPayloadParser(
     return RejectUndecodableToolCall;
   }
 
-  const bool unsupported_only = std::ranges::none_of(schemas, [](const auto& schema) {
+  const bool has_original_plan = original_plan != nullptr;
+  if (has_original_plan) {
+    // The full JSON decoder can handle these tools, but XML must never guess which type a value meant.
+    for (auto& [name, schema] : schemas) {
+      schema.valid = CanDecodeXml(name, schema);
+    }
+  }
+  const bool unsupported_only = !has_original_plan && std::ranges::none_of(schemas, [](const auto& schema) {
     return schema.second.recognizable;
   });
   auto plan = std::move(original_plan);
@@ -1445,11 +1447,9 @@ ToolCallPayloadParser CreateQwenXmlToolCallPayloadParser(
       return RejectUndecodableToolCall(source, end_of_stream);
     }
 
-    const auto body_start = source.find_first_not_of(" \t\r\n", markers.start.size());
-    if (recovery_aware && body_start != std::string_view::npos && source[body_start] == '{') {
-      return AdmitNativeBatch(ParseTaggedJsonBatch(source, end_of_stream, markers), plan);
-    }
-    return AdmitNativeBatch(ParseBatch(source, end_of_stream, schemas, recovery_aware, markers), plan);
+    return AdmitNativeBatch(
+        ParseNativeBatch(source, end_of_stream, markers, &schemas, recovery_aware, /*repair_extra_closes=*/true),
+        plan);
   };
 }
 
@@ -1459,26 +1459,23 @@ bool CanDecodeQwenXmlToolSchemas(
   size_t declaration_count = 0;
   const auto schemas = ParseFunctionSchemas(tools_json, tool_kinds, declaration_count);
   return HasCompleteDeclaredSet(schemas, declaration_count, tool_kinds) &&
-         std::ranges::all_of(schemas, [](const auto& schema) {
-           return schema.second.valid && IsXmlTagName(schema.first) &&
-                  std::ranges::all_of(schema.second.properties.items(), [](const auto& property) {
-                    if (!IsXmlTagName(property.key())) {
-                      return false;
-                    }
-                    const auto& definition = property.value();
-                    if (!definition.contains("anyOf")) {
-                      return true;
-                    }
-                    const bool has_string = std::ranges::any_of(definition["anyOf"], [](const auto& branch) {
-                      return GetSupportedType(branch) == "string";
-                    });
-                    return !has_string ||
-                           std::ranges::all_of(definition["anyOf"], [](const auto& branch) {
-                             const auto type = GetSupportedType(branch);
-                             return type == "string" || type == "array" || type == "object";
-                           });
-                  });
-         });
+         std::ranges::all_of(schemas, [](const auto& schema) { return CanDecodeXml(schema.first, schema.second); });
+}
+
+std::vector<std::string> QwenXmlIncompatibleTools(
+    const std::string& tools_json, const std::unordered_map<std::string, ToolKind>& tool_kinds) {
+  size_t declaration_count = 0;
+  const auto schemas = ParseFunctionSchemas(tools_json, tool_kinds, declaration_count);
+  std::vector<std::string> names;
+  for (const auto& [name, kind] : tool_kinds) {
+    const auto found = schemas.find(name);
+    if (found == schemas.end() || !CanDecodeXml(name, found->second)) {
+      names.push_back(name);
+    }
+  }
+
+  std::ranges::sort(names);
+  return names;
 }
 
 ToolCallPayloadParser CreateQwenTaggedJsonToolCallPayloadParser(
@@ -1497,7 +1494,9 @@ ToolCallPayloadParser CreateQwenTaggedJsonToolCallPayloadParser(
   auto plan = original_plan ? std::move(original_plan) : CreateNativeToolPlan(tools_json);
   return [markers = std::move(markers), plan = std::move(plan), repair_extra_closes](
              std::string_view source, bool end_of_stream) {
-    return AdmitNativeBatch(ParseTaggedJsonBatch(source, end_of_stream, markers, repair_extra_closes), plan);
+    return AdmitNativeBatch(
+        ParseNativeBatch(source, end_of_stream, markers, nullptr, /*recovery_aware=*/false, repair_extra_closes),
+        plan);
   };
 }
 

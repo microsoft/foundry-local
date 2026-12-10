@@ -47,7 +47,7 @@ PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessag
     std::unordered_map<std::string, std::string> native_literal_markers;
     const bool native_literals =
         !tool_ctx.harmony &&
-        (tool_ctx.native_tool_history || tool_ctx.native_qwen_xml_tool_calls || tool_ctx.native_tagged_json_tool_calls);
+        (tool_ctx.native_tool_history || tool_ctx.UsesNativeQwenToolCalls());
     const std::string serialization_witness = "\\\"\n@";
     const auto json_string_contents = [](const std::string& value) {
       auto encoded = nlohmann::json(value).dump();
@@ -95,6 +95,14 @@ PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessag
       }
       if (!tool_ctx.automatic_retry_instruction.empty()) {
         state += "\n" + tool_ctx.automatic_retry_instruction;
+      }
+      if (!tool_ctx.native_json_only_tools.empty()) {
+        state += "\nUse a JSON tool-call body (not function or parameter tags) for these tools: " +
+                 nlohmann::json(tool_ctx.native_json_only_tools).dump() +
+                 R"(. Between the usual tool-call markers, emit {"name":"tool_name","arguments":{...}} )"
+                 "with the actual name and original argument object. Follow the tool's complete schema. "
+                 "Use JSON null, numbers, booleans and strings as distinct values. "
+                 "Use the ordinary tool-call format for other tools.";
       }
       if (!projected_json.empty() && projected_json.front().value("role", "") == "system") {
         auto content = projected_json.front().value("content", "");
