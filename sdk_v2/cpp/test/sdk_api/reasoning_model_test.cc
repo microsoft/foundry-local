@@ -61,8 +61,19 @@ class ReasoningWebServiceFixture : public WebServiceFixture {
     }
   }
 
-  static const std::string& model_id() {
-    return SharedTestEnv::Get().reasoning_model_id();
+  static json ReasoningRequestBody() {
+    // Greedy decoding can exhaust the token budget before Qwen3 emits the visible answer.
+    return {
+        {"model", SharedTestEnv::Get().reasoning_model_id()},
+        {"messages", json::array({
+                         {{"role", "system"}, {"content", "You are a helpful math assistant. Be brief."}},
+                         {{"role", "user"}, {"content", "What is 2+2? Answer with just the number."}},
+                     })},
+        {"temperature", 0.6},
+        {"top_p", 0.95},
+        {"seed", 42},
+        {"max_completion_tokens", 2048},
+    };
   }
 };
 
@@ -102,16 +113,7 @@ TEST_F(ReasoningFixture, SingleTurnStripsThinkBlock) {
 
 TEST_F(ReasoningWebServiceFixture, ChatCompletionsReturnsReasoningContent) {
   auto client = MakeClient(180);
-  json request_body = {
-      {"model", model_id()},
-      {"messages", json::array({
-                       {{"role", "user"}, {"content", "What is 2+2? Answer with just the number."}},
-                   })},
-      {"temperature", 0},
-      {"max_tokens", 1024},
-  };
-
-  auto result = client.Post("/v1/chat/completions", request_body.dump(), "application/json");
+  auto result = client.Post("/v1/chat/completions", ReasoningRequestBody().dump(), "application/json");
   ASSERT_TRUE(result) << "HTTP request failed: " << httplib::to_string(result.error());
   ASSERT_EQ(result->status, 200) << result->body;
 
@@ -128,16 +130,9 @@ TEST_F(ReasoningWebServiceFixture, ChatCompletionsReturnsReasoningContent) {
 
 TEST_F(ReasoningWebServiceFixture, ChatCompletionsStreamsReasoningContent) {
   auto client = MakeClient(180);
-  json request_body = {
-      {"model", model_id()},
-      {"messages", json::array({
-                       {{"role", "user"}, {"content", "What is 2+2? Answer with just the number."}},
-                   })},
-      {"temperature", 0},
-      {"max_tokens", 1024},
-      {"stream", true},
-      {"stream_options", {{"include_usage", true}}},
-  };
+  auto request_body = ReasoningRequestBody();
+  request_body["stream"] = true;
+  request_body["stream_options"] = {{"include_usage", true}};
 
   auto result = client.Post("/v1/chat/completions", request_body.dump(), "application/json");
   ASSERT_TRUE(result) << "HTTP request failed: " << httplib::to_string(result.error());
