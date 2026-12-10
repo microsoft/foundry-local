@@ -1,533 +1,624 @@
+//! Build script for the Foundry Local Rust SDK.
+//!
+//! Obtains the native `foundry_local` library (plus ONNX Runtime + GenAI) and
+//! makes it discoverable at runtime via the `FOUNDRY_NATIVE_DIR` compile-time
+//! env that `detail::api` consults.
+//!
+//! Native acquisition order:
+//!   1. `FOUNDRY_LOCAL_NATIVE_BIN_DIR` — copy native files from a local C++ build
+//!      (the dev path, mirroring the C# `FoundryLocalNativeBinDir`).
+//!   2. `FOUNDRY_LOCAL_RUNTIME_VERSION` — download the Runtime NuGet package
+//!      (`Microsoft.AI.Foundry.Local.Runtime`) plus ORT/GenAI for the RID.
+//!   3. Otherwise no-op: the library is resolved at runtime from
+//!      `FOUNDRY_LOCAL_LIB_DIR`, next to the executable, or the system path.
+
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::process::Command;
 
-/// Feeds tried in order. Primary: nuget.org (stable releases). Fallback:
-/// the public ORT-Nightly NuGet feed (where dev / pre-release
-/// builds of Foundry Local Core, ONNX Runtime and ONNX Runtime GenAI live
-/// before they reach nuget.org). If a download from a feed fails for any
-/// reason, the next feed is tried.
-const FEEDS: &[&str] = &[
-    "https://api.nuget.org/v3/index.json",
-    "https://pkgs.dev.azure.com/aiinfra/PublicPackages/_packaging/ORT-Nightly/nuget/v3/index.json",
-];
+mod build_support;
+mod http_extract;
 
-/// Versions loaded from deps_versions.json (or deps_versions_winml.json).
-/// Both files share common keys — the build script picks the
-/// right file based on the winml cargo feature.
+use build_support::{NuGetConfig, NuGetMode};
+
 struct DepsVersions {
-    core: String,
-    winml_runtime: Option<String>,
     ort: String,
     genai: String,
 }
 
-fn load_deps_versions() -> DepsVersions {
-    let winml = env::var("CARGO_FEATURE_WINML").is_ok();
-    let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let manifest_path = Path::new(&manifest_dir);
+fn load_deps_versions(manifest_dir: &Path) -> DepsVersions {
+    let candidates = [
+        manifest_dir.join("deps_versions.json"),
+        manifest_dir.join("..").join("deps_versions.json"),
+    ];
+    let json_path = candidates
+        .iter()
+        .find(|p| p.exists())
+        .cloned()
+        .unwrap_or_else(|| candidates[0].clone());
+    println!("cargo:rerun-if-changed={}", json_path.display());
 
-    // Standard and WinML each have their own versions file.
-    let filename = if winml {
-        "deps_versions_winml.json"
-    } else {
-        "deps_versions.json"
-    };
-
-    // Check manifest dir first (packaged crate), then parent (repo layout)
-    let json_path = if manifest_path.join(filename).exists() {
-        manifest_path.join(filename)
-    } else {
-        manifest_path.join("..").join(filename)
-    };
-
-    // Tell Cargo to rebuild if the versions file changes
-    println!(
-        "cargo:rerun-if-changed={}",
-        json_path
-            .canonicalize()
-            .unwrap_or(json_path.clone())
-            .display()
-    );
-
-    let content = fs::read_to_string(&json_path).expect("Failed to read deps_versions.json");
-    // Strip UTF-8 BOM if present (PowerShell may write files with BOM)
-    let stripped_content = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
-    let val: serde_json::Value =
-        serde_json::from_str(stripped_content).expect("Failed to parse deps_versions.json");
-
-    let s = |obj: &serde_json::Value, key: &str| -> String {
-        obj.get(key)
+    let content = fs::read_to_string(&json_path).unwrap_or_default();
+    let stripped = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
+    let val: serde_json::Value = serde_json::from_str(stripped).unwrap_or(serde_json::Value::Null);
+    let s = |key: &str| -> String {
+        val.get(key)
+            .and_then(|o| o.get("version"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string()
     };
-    let flc = &val["foundry-local-core"];
-    let winml_runtime = &val["windows-ai-machinelearning"];
-    let ort = &val["onnxruntime"];
-    let genai = &val["onnxruntime-genai"];
     DepsVersions {
-        core: s(flc, "nuget"),
-        winml_runtime: env::var("FOUNDRY_LOCAL_WINDOWS_AI_MACHINELEARNING_VERSION")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                winml_runtime
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .map(|v| v.to_string())
-            }),
-        ort: s(ort, "version"),
-        genai: s(genai, "version"),
+        ort: s("onnxruntime"),
+        genai: s("onnxruntime-genai"),
     }
 }
 
-struct NuGetPackage {
-    name: &'static str,
-    version: String,
-    expected_file: String,
-    include_files: &'static [&'static str],
-    always_extract: bool,
+/// Fail the build if the crate-local `deps_versions.json` has drifted from the
+/// canonical `sdk/deps_versions.json`.
+///
+/// The crate copy is what ships in the published crate (Cargo cannot `include`
+/// files outside the package root), while the canonical file is the single
+/// source of truth in the source tree. When both are present — i.e. an in-repo
+/// build — their version pins must match. When the canonical parent is absent
+/// (a build from the published crate), there is nothing to check.
+fn assert_deps_versions_in_sync(manifest_dir: &Path) {
+    let crate_copy = manifest_dir.join("deps_versions.json");
+    let canonical = manifest_dir.join("..").join("deps_versions.json");
+    println!("cargo:rerun-if-changed={}", canonical.display());
+
+    let (Ok(local), Ok(parent)) = (
+        fs::read_to_string(&crate_copy),
+        fs::read_to_string(&canonical),
+    ) else {
+        return; // published crate: canonical parent absent — nothing to check.
+    };
+
+    // Compare version pins only, ignoring the free-form "_comment" field so the
+    // two files may carry their own descriptive comments.
+    let pins = |s: &str| -> serde_json::Value {
+        let stripped = s.strip_prefix('\u{FEFF}').unwrap_or(s);
+        let mut v: serde_json::Value =
+            serde_json::from_str(stripped).unwrap_or(serde_json::Value::Null);
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove("_comment");
+        }
+        v
+    };
+
+    assert!(
+        pins(&local) == pins(&parent),
+        "deps_versions.json drift: {} differs from canonical {}. \
+         Re-copy the canonical file into the crate before publishing.",
+        crate_copy.display(),
+        canonical.display()
+    );
 }
 
-const ALL_NATIVE_FILES: &[&str] = &[];
-const WINML_RUNTIME_FILES: &[&str] = &["Microsoft.Windows.AI.MachineLearning.dll"];
+/// Cargo's *target* OS (e.g. "windows", "linux", "macos"), not the build host.
+/// Set by Cargo for build scripts, so it is correct under cross-compilation.
+fn target_os() -> String {
+    env::var("CARGO_CFG_TARGET_OS").unwrap_or_default()
+}
+
+/// Cargo's *target* architecture (e.g. "x86_64", "aarch64"), not the build host.
+fn target_arch() -> String {
+    env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default()
+}
 
 fn get_rid() -> Option<&'static str> {
-    let os = env::consts::OS;
-    let arch = env::consts::ARCH;
-    match (os, arch) {
+    match (target_os().as_str(), target_arch().as_str()) {
         ("windows", "x86_64") => Some("win-x64"),
         ("windows", "aarch64") => Some("win-arm64"),
         ("linux", "x86_64") => Some("linux-x64"),
         ("linux", "aarch64") => Some("linux-arm64"),
         ("macos", "aarch64") => Some("osx-arm64"),
+        ("macos", "x86_64") => Some("osx-x64"),
         _ => None,
     }
 }
 
 fn native_lib_extension() -> &'static str {
-    match env::consts::OS {
+    match target_os().as_str() {
         "windows" => "dll",
-        "linux" => "so",
         "macos" => "dylib",
         _ => "so",
     }
 }
 
-fn native_lib_prefix() -> &'static str {
-    if env::consts::OS == "windows" {
-        ""
-    } else {
-        "lib"
-    }
+struct NuGetPackage {
+    name: String,
+    version: String,
+    expected_file: String,
 }
 
-fn get_packages(rid: &str) -> Vec<NuGetPackage> {
-    let winml = env::var("CARGO_FEATURE_WINML").is_ok();
-    // Microsoft.ML.OnnxRuntime.Gpu.Linux only ships x86_64 native binaries, so use it
-    // only for linux-x64. For linux-arm64 fall through to the Foundry package which
-    // provides the arm64 ORT runtime.
-    let is_linux_x64 = rid == "linux-x64";
-    let deps = load_deps_versions();
+fn get_packages(deps: &DepsVersions, runtime_version: &str) -> Vec<NuGetPackage> {
     let ext = native_lib_extension();
-    let prefix = native_lib_prefix();
+    let prefix = if target_os() == "windows" { "" } else { "lib" };
 
-    let core_file = format!("Microsoft.AI.Foundry.Local.Core.{ext}");
-    let ort_file = format!("{prefix}onnxruntime.{ext}");
-    let genai_file = format!("{prefix}onnxruntime-genai.{ext}");
-    let winml_runtime_file = "Microsoft.Windows.AI.MachineLearning.dll".to_string();
-
-    // Use pinned versions directly — dynamic resolution via resolve_latest_version
-    // is unreliable (feed returns versions in unexpected order, and some old versions
-    // require authentication).
-
-    let mut packages = Vec::new();
-
-    if winml {
-        packages.push(NuGetPackage {
-            name: "Microsoft.AI.Foundry.Local.Core.WinML",
-            version: deps.core.clone(),
-            expected_file: core_file.clone(),
-            include_files: ALL_NATIVE_FILES,
-            always_extract: false,
-        });
-        packages.push(NuGetPackage {
-            name: "Microsoft.ML.OnnxRuntime.Foundry",
+    // Single unified runtime package. On Windows it bundles the reg-free WinML 2.x
+    // runtime (Microsoft.Windows.AI.MachineLearning.dll) next to foundry_local; there
+    // is no separate .Runtime.WinML flavor. Kept consistent with the C#/JS/Python
+    // bindings, which were unified onto this one package.
+    vec![
+        NuGetPackage {
+            name: "Microsoft.AI.Foundry.Local.Runtime".to_string(),
+            version: runtime_version.to_string(),
+            expected_file: format!("{prefix}foundry_local.{ext}"),
+        },
+        NuGetPackage {
+            name: "Microsoft.ML.OnnxRuntime".to_string(),
             version: deps.ort.clone(),
-            expected_file: ort_file.clone(),
-            include_files: ALL_NATIVE_FILES,
-            always_extract: false,
-        });
-        packages.push(NuGetPackage {
-            name: "Microsoft.ML.OnnxRuntimeGenAI.Foundry",
+            expected_file: format!("{prefix}onnxruntime.{ext}"),
+        },
+        NuGetPackage {
+            name: "Microsoft.ML.OnnxRuntimeGenAI.Foundry".to_string(),
             version: deps.genai.clone(),
-            expected_file: genai_file.clone(),
-            include_files: ALL_NATIVE_FILES,
-            always_extract: false,
-        });
-        if rid.starts_with("win-") {
-            let winml_runtime = deps
-                .winml_runtime
-                .clone()
-                .expect("deps_versions_winml.json is missing windows-ai-machinelearning.version");
-            packages.push(NuGetPackage {
-                name: "Microsoft.Windows.AI.MachineLearning",
-                version: winml_runtime,
-                expected_file: winml_runtime_file,
-                include_files: WINML_RUNTIME_FILES,
-                always_extract: true,
-            });
-        }
-    } else {
-        packages.push(NuGetPackage {
-            name: "Microsoft.AI.Foundry.Local.Core",
-            version: deps.core.clone(),
-            expected_file: core_file,
-            include_files: ALL_NATIVE_FILES,
-            always_extract: false,
-        });
-
-        if is_linux_x64 {
-            packages.push(NuGetPackage {
-                name: "Microsoft.ML.OnnxRuntime.Gpu.Linux",
-                version: deps.ort.clone(),
-                expected_file: ort_file.clone(),
-                include_files: ALL_NATIVE_FILES,
-                always_extract: false,
-            });
-        } else {
-            packages.push(NuGetPackage {
-                name: "Microsoft.ML.OnnxRuntime.Foundry",
-                version: deps.ort.clone(),
-                expected_file: ort_file.clone(),
-                include_files: ALL_NATIVE_FILES,
-                always_extract: false,
-            });
-        }
-
-        packages.push(NuGetPackage {
-            name: "Microsoft.ML.OnnxRuntimeGenAI.Foundry",
-            version: deps.genai.clone(),
-            expected_file: genai_file,
-            include_files: ALL_NATIVE_FILES,
-            always_extract: false,
-        });
-    }
-
-    packages
+            expected_file: format!("{prefix}onnxruntime-genai.{ext}"),
+        },
+    ]
 }
 
-/// Resolve the PackageBaseAddress from a NuGet v3 service index. The result
-/// is cached per feed URL so repeated calls within a single build (e.g. one
-/// per package, plus retries on fallback feeds) only hit the network once.
-fn resolve_base_address(feed_url: &str) -> Result<String, String> {
-    static BASE_ADDRESS_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
-    {
-        let guard = BASE_ADDRESS_CACHE.lock().unwrap();
-        if let Some(map) = guard.as_ref() {
-            if let Some(cached) = map.get(feed_url) {
-                return Ok(cached.clone());
-            }
-        }
+fn resolve_base_address(
+    agent: &ureq::Agent,
+    feed_url: &str,
+    cache: &mut HashMap<String, String>,
+) -> Result<String, String> {
+    if let Some(base) = cache.get(feed_url) {
+        return Ok(base.clone());
     }
-
-    let body: String = ureq::get(feed_url)
+    let safe_feed_url = build_support::redact_url(feed_url);
+    let body: String = agent
+        .get(feed_url)
         .call()
-        .map_err(|e| format!("Failed to fetch NuGet feed index at {feed_url}: {e}"))?
+        .map_err(|error| {
+            build_support::redact_urls_in_text(&format!(
+                "fetch feed index {safe_feed_url}: {error}"
+            ))
+        })?
         .body_mut()
         .read_to_string()
-        .map_err(|e| format!("Failed to read feed index response: {e}"))?;
-
+        .map_err(|e| format!("read feed index: {e}"))?;
     let index: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Failed to parse feed index JSON: {e}"))?;
-
-    let resources = index["resources"]
-        .as_array()
-        .ok_or("Feed index missing 'resources' array")?;
-
-    for resource in resources {
-        let rtype = resource["@type"].as_str().unwrap_or("");
-        if rtype == "PackageBaseAddress/3.0.0" {
+        serde_json::from_str(&body).map_err(|e| format!("parse feed index: {e}"))?;
+    for resource in index["resources"].as_array().ok_or("missing resources")? {
+        if resource["@type"].as_str() == Some("PackageBaseAddress/3.0.0") {
             if let Some(id) = resource["@id"].as_str() {
+                build_support::validate_http_package_base_address(id)?;
                 let base = if id.ends_with('/') {
                     id.to_string()
                 } else {
                     format!("{id}/")
                 };
-                let mut guard = BASE_ADDRESS_CACHE.lock().unwrap();
-                guard
-                    .get_or_insert_with(HashMap::new)
-                    .insert(feed_url.to_string(), base.clone());
+                cache.insert(feed_url.to_string(), base.clone());
                 return Ok(base);
             }
         }
     }
-
-    Err(format!(
-        "Could not find PackageBaseAddress/3.0.0 in feed {feed_url}"
-    ))
+    Err(format!("no PackageBaseAddress in {safe_feed_url}"))
 }
 
-/// Try to download and extract a single package from a specific feed. Returns
-/// `Ok(())` on success, `Err(reason)` on any failure (network, HTTP error,
-/// zip parse error, etc.).
-fn try_download_from_feed(
+fn try_download(
+    agent: &ureq::Agent,
     pkg: &NuGetPackage,
     rid: &str,
-    out_dir: &Path,
+    staging_dir: &Path,
     feed_url: &str,
-) -> Result<(), String> {
-    let base_address = resolve_base_address(feed_url)?;
-    let lower_name = pkg.name.to_lowercase();
-    let lower_version = pkg.version.to_lowercase();
-    let url =
-        format!("{base_address}{lower_name}/{lower_version}/{lower_name}.{lower_version}.nupkg");
+    service_index_cache: &mut HashMap<String, String>,
+) -> Result<Vec<PathBuf>, String> {
+    let base = resolve_base_address(agent, feed_url, service_index_cache)?;
+    let name = pkg.name.to_lowercase();
+    let version = pkg.version.to_lowercase();
+    let url = format!("{base}{name}/{version}/{name}.{version}.nupkg");
+    println!("cargo:warning=Downloading {} {}", pkg.name, pkg.version);
 
-    let feed_host = feed_url
-        .split("://")
-        .nth(1)
-        .and_then(|s| s.split('/').next())
-        .unwrap_or(feed_url);
-
-    println!(
-        "cargo:warning=Downloading {name} {ver} from {host}",
-        name = pkg.name,
-        ver = pkg.version,
-        host = feed_host,
-    );
-
-    let mut response = ureq::get(&url)
-        .call()
-        .map_err(|e| format!("Failed to download {} from {feed_host}: {e}", pkg.name))?;
-
+    let mut response = agent.get(&url).call().map_err(|error| {
+        build_support::redact_urls_in_text(&format!("download {}: {error}", pkg.name))
+    })?;
     let mut bytes = Vec::new();
     response
         .body_mut()
         .as_reader()
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed to read response body for {}: {e}", pkg.name))?;
+        .map_err(|e| format!("read body {}: {e}", pkg.name))?;
 
-    let ext = native_lib_extension();
-    let native_prefix = format!("runtimes/{rid}/native/");
-    let runtime_prefix = format!("runtimes/{rid}/");
-
-    let cursor = io::Cursor::new(&bytes);
-    let mut archive = zip::ZipArchive::new(cursor)
-        .map_err(|e| format!("Failed to open nupkg as zip for {}: {e}", pkg.name))?;
-
-    let mut extracted = 0usize;
-    for i in 0..archive.len() {
-        let mut file = archive
-            .by_index(i)
-            .map_err(|e| format!("Failed to read zip entry: {e}"))?;
-
-        let name = file.name().to_string();
-        if !name.ends_with(&format!(".{ext}")) {
-            continue;
-        }
-
-        let direct_runtime_file = name
-            .strip_prefix(&runtime_prefix)
-            .map(|relative| !relative.is_empty() && !relative.contains('/'))
-            .unwrap_or(false);
-        if !name.starts_with(&native_prefix) && !direct_runtime_file {
-            continue;
-        }
-
-        let file_name = Path::new(&name)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-
-        if file_name.is_empty() {
-            continue;
-        }
-
-        if !pkg.include_files.is_empty()
-            && !pkg
-                .include_files
-                .iter()
-                .any(|included| file_name.eq_ignore_ascii_case(included))
-        {
-            continue;
-        }
-
-        let dest = out_dir.join(&file_name);
-        let mut out_file = fs::File::create(&dest)
-            .map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
-        io::copy(&mut file, &mut out_file)
-            .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
-
-        println!("cargo:warning=  Extracted {file_name}");
-        extracted += 1;
+    // Integrity guard: reject an empty/truncated payload before we try to treat
+    // it as a nupkg archive.
+    if bytes.is_empty() {
+        return Err(format!("downloaded {} {} is empty", pkg.name, pkg.version));
     }
 
-    if extracted == 0 {
-        println!(
-            "cargo:warning=  No native libraries found for RID '{rid}' in {} {}",
-            pkg.name, pkg.version
-        );
-    }
-
-    Ok(())
+    http_extract::extract_package(
+        io::Cursor::new(bytes),
+        rid,
+        native_lib_extension(),
+        &pkg.expected_file,
+        staging_dir,
+    )
+    .map_err(|error| format!("extract nupkg {}: {error}", pkg.name))
 }
 
-/// Download a .nupkg and extract native libraries for the given RID into `out_dir`.
-/// Skips download if native files from this package are already present.
-/// Tries each configured feed in order; on failure falls back to the next.
-fn download_and_extract(pkg: &NuGetPackage, rid: &str, out_dir: &Path) -> Result<(), String> {
-    // Skip if this package's main native library is already in out_dir
-    // (e.g. pre-populated from FOUNDRY_NATIVE_OVERRIDE_DIR).
-    if !pkg.always_extract && out_dir.join(&pkg.expected_file).exists() {
-        println!(
-            "cargo:warning={} already present, skipping download.",
-            pkg.name
-        );
+fn download_and_extract(
+    agent: &ureq::Agent,
+    pkg: &NuGetPackage,
+    rid: &str,
+    out_dir: &Path,
+    feeds: &[String],
+    service_index_cache: &mut HashMap<String, String>,
+) -> Result<(), String> {
+    if build_support::package_is_current(out_dir, &pkg.expected_file, &pkg.version) {
         return Ok(());
     }
-
-    let mut last_error = String::new();
-    for (i, feed_url) in FEEDS.iter().enumerate() {
-        match try_download_from_feed(pkg, rid, out_dir, feed_url) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                let is_last = i == FEEDS.len() - 1;
-                if !is_last {
-                    println!(
-                        "cargo:warning={} {}: {e}; trying next feed...",
-                        pkg.name, pkg.version
-                    );
+    if pkg.version.trim().is_empty() {
+        return Err(format!("no version configured for {}", pkg.name));
+    }
+    let staging_dir = out_dir.join(format!(".nuget-http-{}", pkg.expected_file));
+    let mut last = String::new();
+    for feed in feeds {
+        match try_download(agent, pkg, rid, &staging_dir, feed, service_index_cache) {
+            // Integrity guard: a "successful" download must actually yield the
+            // expected native binary (the archive opened as a valid zip and the
+            // expected file landed on disk). Cryptographic SHA-512 verification
+            // against the published packageHash is not performed because package
+            // registration layouts differ across feeds.
+            Ok(files) => {
+                let stage_result = http_extract::stage_files(&files, out_dir);
+                http_extract::cleanup_dir(&staging_dir);
+                stage_result?;
+                for file in files {
+                    if let Some(file_name) = file.file_name() {
+                        println!("cargo:warning=  Extracted {}", file_name.to_string_lossy());
+                    }
                 }
-                last_error = e;
+                build_support::record_package_version(out_dir, &pkg.expected_file, &pkg.version)?;
+                return Ok(());
+            }
+            Err(error) => {
+                http_extract::cleanup_dir(&staging_dir);
+                last = error;
             }
         }
     }
     Err(format!(
-        "Failed to download {} {} from any configured feed: {last_error}",
+        "download {} {} failed: {last}",
         pkg.name, pkg.version
     ))
 }
 
-/// Check whether all required native libraries are already present in `out_dir`.
-fn libs_already_present(packages: &[NuGetPackage], out_dir: &Path) -> bool {
+fn missing_packages<'a>(packages: &'a [NuGetPackage], out_dir: &Path) -> Vec<&'a NuGetPackage> {
     packages
         .iter()
-        .all(|pkg| out_dir.join(&pkg.expected_file).exists())
+        .filter(|pkg| !build_support::package_is_current(out_dir, &pkg.expected_file, &pkg.version))
+        .collect()
 }
 
-fn remove_unneeded_winml_runtime_files(out_dir: &Path) {
-    if env::var("CARGO_FEATURE_WINML").is_err() || env::consts::OS != "windows" {
-        return;
+fn reset_temp_dir(path: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "remove temporary directory {}: {error}",
+                path.display()
+            ))
+        }
     }
+    fs::create_dir_all(path)
+        .map_err(|error| format!("create temporary directory {}: {error}", path.display()))
+}
 
-    let directml = out_dir.join("DirectML.dll");
-    if directml.exists() {
-        match fs::remove_file(&directml) {
-            Ok(()) => println!("cargo:warning=Removed unneeded DirectML.dll from OUT_DIR"),
-            // Best-effort cleanup: a locked DirectML.dll (common on Windows when a
-            // previous build's process still holds a handle) shouldn't fail the
-            // entire build script, since the DLL is unused under WinML 2.0.
-            Err(e) => {
-                println!("cargo:warning=Could not remove unneeded DirectML.dll from OUT_DIR: {e}")
+fn cleanup_temp_dir(path: &Path) {
+    if let Err(error) = fs::remove_dir_all(path) {
+        println!(
+            "cargo:warning=Could not remove temporary directory {}: {error}",
+            path.display()
+        );
+    }
+}
+
+fn stage_restored_package(
+    pkg: &NuGetPackage,
+    package_dir: &Path,
+    rid: &str,
+    out_dir: &Path,
+) -> Result<(), String> {
+    let files = build_support::collect_native_files(package_dir, rid, native_lib_extension())?;
+    if files.is_empty() {
+        return Err(format!(
+            "No native files found for RID '{rid}' in {} {}.",
+            pkg.name, pkg.version
+        ));
+    }
+    if !build_support::contains_expected_file(&files, &pkg.expected_file) {
+        return Err(format!(
+            "{} {} did not contain expected file {} for RID '{rid}'.",
+            pkg.name, pkg.version, pkg.expected_file
+        ));
+    }
+    build_support::invalidate_package(out_dir, &pkg.expected_file)?;
+    http_extract::stage_files(&files, out_dir)?;
+    for file in files {
+        let file_name = file.file_name().expect("staged native file has a name");
+        println!("cargo:warning=  Staged {}", file_name.to_string_lossy());
+    }
+    if out_dir.join(&pkg.expected_file).exists() {
+        build_support::record_package_version(out_dir, &pkg.expected_file, &pkg.version)
+    } else {
+        Err(format!(
+            "{} {} restored but did not contain expected file {}",
+            pkg.name, pkg.version, pkg.expected_file
+        ))
+    }
+}
+
+fn run_command(command: &str, args: &[std::ffi::OsString], operation: &str) -> Result<(), String> {
+    let output = Command::new(command).args(args).output().map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            format!(
+                "{operation} command not found: '{command}'. Install it or configure its \
+                     FOUNDRY_LOCAL_*_COMMAND override."
+            )
+        } else {
+            format!("start {operation}: {error}")
+        }
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = build_support::redact_urls_in_text(&format!("{stdout}\n{stderr}"));
+    Err(format!(
+        "{operation} failed (exit {}).\n{}",
+        output
+            .status
+            .code()
+            .map_or_else(|| "unknown".to_string(), |code| code.to_string()),
+        detail.trim()
+    ))
+}
+
+fn restore_with_dotnet(
+    config: &NuGetConfig,
+    packages: &[NuGetPackage],
+    rid: &str,
+    out_dir: &Path,
+) -> Result<(), String> {
+    let missing = missing_packages(packages, out_dir);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let temp_dir = out_dir.join("nuget-dotnet-restore");
+    reset_temp_dir(&temp_dir)?;
+    let result = (|| {
+        let project_path = temp_dir.join("restore.csproj");
+        let packages_dir = temp_dir.join("packages");
+        fs::create_dir_all(&packages_dir)
+            .map_err(|error| format!("create package directory: {error}"))?;
+        let package_refs: Vec<_> = missing
+            .iter()
+            .map(|pkg| (pkg.name.as_str(), pkg.version.as_str()))
+            .collect();
+        fs::write(
+            &project_path,
+            build_support::generate_restore_project(&package_refs),
+        )
+        .map_err(|error| format!("write restore project: {error}"))?;
+        let args = build_support::build_dotnet_restore_args(config, &project_path, &packages_dir);
+        println!("cargo:warning=Running dotnet restore for native runtime packages");
+        run_command(&config.dotnet_command, &args, "dotnet restore")?;
+        for pkg in missing {
+            let package_dir =
+                build_support::find_dotnet_package_dir(&packages_dir, &pkg.name, &pkg.version)?;
+            stage_restored_package(pkg, &package_dir, rid, out_dir)?;
+        }
+        Ok(())
+    })();
+    cleanup_temp_dir(&temp_dir);
+    result
+}
+
+fn restore_with_nuget(
+    config: &NuGetConfig,
+    packages: &[NuGetPackage],
+    rid: &str,
+    out_dir: &Path,
+) -> Result<(), String> {
+    let missing = missing_packages(packages, out_dir);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let temp_dir = out_dir.join("nuget-cli-restore");
+    reset_temp_dir(&temp_dir)?;
+    let result = (|| {
+        let packages_dir = temp_dir.join("packages");
+        fs::create_dir_all(&packages_dir)
+            .map_err(|error| format!("create package directory: {error}"))?;
+        for pkg in missing {
+            let args = build_support::build_nuget_install_args(
+                config,
+                &pkg.name,
+                &pkg.version,
+                &packages_dir,
+            );
+            println!(
+                "cargo:warning=Running nuget install for {} {}",
+                pkg.name, pkg.version
+            );
+            run_command(&config.nuget_command, &args, "nuget install")?;
+            let package_dir =
+                build_support::find_nuget_package_dir(&packages_dir, &pkg.name, &pkg.version)?;
+            stage_restored_package(pkg, &package_dir, rid, out_dir)?;
+        }
+        Ok(())
+    })();
+    cleanup_temp_dir(&temp_dir);
+    result
+}
+
+fn copy_from_local_dir(src: &Path, out_dir: &Path) -> Result<bool, String> {
+    println!("cargo:rerun-if-changed={}", src.display());
+    let entries =
+        fs::read_dir(src).map_err(|error| format!("read local native directory: {error}"))?;
+    let mut copied = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && build_support::is_native_payload(&path, native_lib_extension()) {
+            println!("cargo:rerun-if-changed={}", path.display());
+            if let Some(name) = path.file_name() {
+                fs::copy(&path, out_dir.join(name)).map_err(|error| {
+                    format!("copy local native payload {}: {error}", path.display())
+                })?;
+                http_extract::make_host_executable(&out_dir.join(name))?;
+                println!(
+                    "cargo:warning=Copied {} from FOUNDRY_LOCAL_NATIVE_BIN_DIR",
+                    name.to_string_lossy()
+                );
+                copied = true;
             }
         }
+    }
+    if copied {
+        build_support::invalidate_package_version_markers(out_dir)?;
+    }
+    Ok(copied)
+}
+
+fn emit_native_dir(out_dir: &Path) {
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-env=FOUNDRY_NATIVE_DIR={}", out_dir.display());
+    // Link kernel32 when *targeting* Windows (not merely when built on Windows),
+    // so cross-compiled builds get the right platform libraries.
+    if target_os() == "windows" {
+        println!("cargo:rustc-link-lib=kernel32");
     }
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=FOUNDRY_NATIVE_OVERRIDE_DIR");
-    println!("cargo:rerun-if-env-changed=FOUNDRY_LOCAL_WINDOWS_AI_MACHINELEARNING_VERSION");
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_WINML");
+    println!("cargo:rerun-if-env-changed=FOUNDRY_LOCAL_NATIVE_BIN_DIR");
+    println!("cargo:rerun-if-env-changed=FOUNDRY_LOCAL_RUNTIME_VERSION");
+    println!("cargo:rerun-if-env-changed=FOUNDRY_LOCAL_NUGET_MODE");
+    println!("cargo:rerun-if-env-changed=FOUNDRY_LOCAL_NUGET_FEEDS");
+    println!("cargo:rerun-if-env-changed=FOUNDRY_LOCAL_NUGET_CONFIG");
+    println!("cargo:rerun-if-env-changed=FOUNDRY_LOCAL_DOTNET_COMMAND");
+    println!("cargo:rerun-if-env-changed=FOUNDRY_LOCAL_NUGET_COMMAND");
 
+    // docs.rs builds run in an offline sandbox and only need the crate to
+    // type-check — `cargo doc` never links or runs the native library. Skip all
+    // native acquisition there so documentation always builds regardless of the
+    // native-dependency env vars. (This crate's default path is already a no-op,
+    // but the guard makes docs builds robust and self-documenting.)
+    if env::var_os("DOCS_RS").is_some() {
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
 
-    let rid = match get_rid() {
-        Some(r) => r,
-        None => {
-            println!(
-                "cargo:warning=Unsupported platform: {} {}. Native libraries will not be downloaded.",
-                env::consts::OS,
-                env::consts::ARCH,
-            );
-            return;
-        }
-    };
+    // Guard: the crate-local deps_versions.json (what ships in the published
+    // crate) must not drift from the canonical sdk/deps_versions.json.
+    assert_deps_versions_in_sync(&manifest_dir);
 
-    // If FOUNDRY_NATIVE_OVERRIDE_DIR is set (e.g. by CI), copy native
-    // libraries from that directory into OUT_DIR. This pre-populates FLC Core
-    // binaries that aren't published to a feed yet. The download loop below
-    // will then only fetch packages whose files are still missing (ORT, GenAI).
-    if let Ok(override_dir) = env::var("FOUNDRY_NATIVE_OVERRIDE_DIR") {
-        let src = Path::new(&override_dir);
+    // 1. Local C++ build output (dev path).
+    if let Ok(local) = env::var("FOUNDRY_LOCAL_NATIVE_BIN_DIR") {
+        let src = Path::new(&local);
         if src.is_dir() {
-            let ext = native_lib_extension();
-            for entry in fs::read_dir(src).expect("Failed to read FOUNDRY_NATIVE_OVERRIDE_DIR") {
-                let path = entry.expect("Failed to read dir entry").path();
-                if path.extension().and_then(|e| e.to_str()) == Some(ext) {
-                    let dest = out_dir.join(path.file_name().unwrap());
-                    if env::var("CARGO_FEATURE_WINML").is_ok()
-                        && env::consts::OS == "windows"
-                        && path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| n.eq_ignore_ascii_case("DirectML.dll"))
-                            .unwrap_or(false)
-                    {
-                        println!("cargo:warning=Skipped unneeded DirectML.dll from override dir");
-                        continue;
-                    }
-
-                    fs::copy(&path, &dest).expect("Failed to copy native lib from override dir");
-                    println!(
-                        "cargo:warning=Copied {} from override dir",
-                        path.file_name().unwrap().to_string_lossy()
-                    );
+            match copy_from_local_dir(src, &out_dir) {
+                Ok(true) => {
+                    emit_native_dir(&out_dir);
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    println!("cargo:warning=local native staging failed: {error}");
+                    return;
                 }
             }
         }
     }
 
-    let packages = get_packages(rid);
-    let packages_require_extraction = packages.iter().any(|pkg| pkg.always_extract);
-
-    // Skip all downloads if every required library is already present.
-    // WinML packages that overwrite stale runtime files still need to run.
-    if !packages_require_extraction && libs_already_present(&packages, &out_dir) {
-        println!("cargo:warning=Native libraries already present in OUT_DIR, skipping download.");
-        println!("cargo:rustc-link-search=native={}", out_dir.display());
-        println!("cargo:rustc-env=FOUNDRY_NATIVE_DIR={}", out_dir.display());
-        #[cfg(windows)]
-        println!("cargo:rustc-link-lib=kernel32");
+    // 2. Runtime NuGet download (release path), only when a version is pinned.
+    let runtime_version = env::var("FOUNDRY_LOCAL_RUNTIME_VERSION").unwrap_or_default();
+    if !runtime_version.trim().is_empty() {
+        let rid = match get_rid() {
+            Some(r) => r,
+            None => {
+                println!(
+                    "cargo:warning=Unsupported platform {} {}; skipping native download.",
+                    target_os(),
+                    target_arch()
+                );
+                return;
+            }
+        };
+        let deps = load_deps_versions(&manifest_dir);
+        let packages = get_packages(&deps, &runtime_version);
+        let config = build_support::read_config()
+            .unwrap_or_else(|error| panic!("invalid NuGet configuration: {error}"));
+        if let Some(config_file) = &config.config_file {
+            println!("cargo:rerun-if-changed={config_file}");
+        }
+        let package_versions: Vec<_> = packages
+            .iter()
+            .map(|pkg| (pkg.expected_file.as_str(), pkg.version.as_str()))
+            .collect();
+        let result = build_support::reset_native_cache_if_stale(
+            &out_dir,
+            &package_versions,
+            native_lib_extension(),
+        )
+        .and_then(|_| match config.mode {
+            NuGetMode::Http => {
+                let mut failed = false;
+                let mut service_index_cache = HashMap::new();
+                let http_config = ureq::Agent::config_builder().https_only(true).build();
+                let http_agent = ureq::Agent::new_with_config(http_config);
+                for pkg in &packages {
+                    if let Err(error) = download_and_extract(
+                        &http_agent,
+                        pkg,
+                        rid,
+                        &out_dir,
+                        &config.feeds,
+                        &mut service_index_cache,
+                    ) {
+                        println!("cargo:warning={error}");
+                        failed = true;
+                    }
+                }
+                if failed {
+                    Err("one or more native runtime packages failed to download".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            NuGetMode::Dotnet => restore_with_dotnet(&config, &packages, rid, &out_dir),
+            NuGetMode::Nuget => restore_with_nuget(&config, &packages, rid, &out_dir),
+        });
+        if let Err(error) = result {
+            println!("cargo:warning=native package acquisition failed: {error}");
+            return;
+        }
+        emit_native_dir(&out_dir);
         return;
     }
 
-    let mut download_failed = false;
-    for pkg in &packages {
-        if let Err(e) = download_and_extract(pkg, rid, &out_dir) {
-            println!("cargo:warning=Error downloading {}: {e}", pkg.name);
-            download_failed = true;
-        }
-    }
-
-    remove_unneeded_winml_runtime_files(&out_dir);
-
-    if download_failed && !libs_already_present(&packages, &out_dir) {
-        panic!(
-            "One or more native library downloads failed and required libraries are missing. \
-             You can manually place native libraries in the output directory: {}",
-            out_dir.display()
+    // 3. No build-time native configured. Runtime discovery handles loading:
+    //    FOUNDRY_LOCAL_LIB_DIR, the executable's directory, or the system loader
+    //    path (see detail::api::resolve_library_path). Stay quiet when the runtime
+    //    override is set — the `FOUNDRY_LOCAL_LIB_DIR=... cargo run` workflow is a
+    //    fully supported path and shouldn't trigger a build warning. Only hint when
+    //    nothing is configured at build *or* run time.
+    println!("cargo:rerun-if-env-changed=FOUNDRY_LOCAL_LIB_DIR");
+    if env::var_os("FOUNDRY_LOCAL_LIB_DIR").is_none() {
+        println!(
+            "cargo:warning=foundry-local-sdk: no native library configured. Provide it at build time \
+             via FOUNDRY_LOCAL_NATIVE_BIN_DIR (local C++ build) or FOUNDRY_LOCAL_RUNTIME_VERSION (NuGet), \
+             or at runtime via FOUNDRY_LOCAL_LIB_DIR / by placing foundry_local on the loader search path."
         );
     }
-
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-env=FOUNDRY_NATIVE_DIR={}", out_dir.display());
-
-    // LocalFree (used to free native-allocated buffers) lives in kernel32.lib on Windows.
-    #[cfg(windows)]
-    println!("cargo:rustc-link-lib=kernel32");
 }

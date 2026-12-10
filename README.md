@@ -19,11 +19,11 @@
 
 Foundry Local is an **end-to-end local AI solution** for building applications that run entirely on the user's device. It provides native SDKs (C, C++, C#, JavaScript, Python, and Rust), a curated catalog of optimized models, and automatic hardware acceleration — all in a lightweight package (~20 MB). The compact size makes it easy to integrate into your application and distribute to end users.
 
-The runtime is implemented in C++ and exposes a stable C ABI that underpins the other language bindings. C and C++ applications can use it directly: the [C API](sdk_v2/cpp/README.md#c-api) provides versioned function tables and opaque handles, while the [C++ SDK](sdk_v2/cpp/README.md) provides a header-only C++17 wrapper with RAII resource management.
+The runtime is implemented in C++ and exposes a stable C ABI that underpins the other language bindings. C and C++ applications can use it directly: the [C API](sdk/cpp/README.md#c-api) provides versioned function tables and opaque handles, while the [C++ SDK](sdk/cpp/README.md) provides a header-only C++17 wrapper with RAII resource management.
 
 Conversations never leave the device, responses start immediately with zero network latency, and your app works offline. No per-token costs, no API keys, no backend infrastructure to maintain, and no Azure subscription required.
 
-Foundry Local may collect usage data and send it to Microsoft to help improve our products and services. See the [privacy statement](sdk_v2/cpp/docs/Privacy.md) for more details.
+Foundry Local may collect usage data and send it to Microsoft to help improve our products and services. See the [privacy statement](sdk/cpp/docs/Privacy.md) for more details.
 
 ### Key Features
 
@@ -144,7 +144,7 @@ Explore complete working examples in the [`samples/`](samples/) folder:
 | [**Python**](samples/python/) | 7 | Hello world, real-time transcription, embeddings, tool calling, web server, vision, and BYOM |
 | [**Rust**](samples/rust/) | 7 | Hello world, real-time transcription, embeddings, tool calling, web server, vision, and BYOM |
 
-C developers can use the [C API guide](sdk_v2/cpp/README.md#c-api) and [public C header](sdk_v2/cpp/include/foundry_local/foundry_local_c.h) to integrate the same runtime directly.
+C developers can use the [C API guide](sdk/cpp/README.md#c-api) and [public C header](sdk/cpp/include/foundry_local/foundry_local_c.h) to integrate the same runtime directly.
 
 ## 🖥️ CLI
 

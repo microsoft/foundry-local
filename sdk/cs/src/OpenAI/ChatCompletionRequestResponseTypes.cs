@@ -17,6 +17,8 @@ using Microsoft.AI.Foundry.Local;
 using Microsoft.AI.Foundry.Local.Detail;
 using Microsoft.Extensions.Logging;
 
+using OpenAIChatMessage = Betalgo.Ranul.OpenAI.ObjectModels.RequestModels.ChatMessage;
+
 // https://platform.openai.com/docs/api-reference/chat/create
 // Using the Betalgo ChatCompletionCreateRequest and extending with the `metadata` field for additional parameters
 // which is part of the OpenAI spec but for some reason not part of the Betalgo request object.
@@ -32,9 +34,12 @@ internal class ChatCompletionCreateRequestExtended : ChatCompletionCreateRequest
     public new ResponseFormatExtended? ResponseFormat { get; set; }
 
     internal static ChatCompletionCreateRequestExtended FromUserInput(string modelId,
-                                                                      IEnumerable<ChatMessage> messages,
+                                                                      IEnumerable<OpenAIChatMessage> messages,
                                                                       IEnumerable<ToolDefinition>? tools,
-                                                                      OpenAIChatClient.ChatSettings settings)
+#pragma warning disable CS0618 // OpenAIChatClient is obsolete
+                                                                      OpenAIChatClient.ChatSettings settings,
+#pragma warning restore CS0618
+                                                                      bool stream)
     {
         var request = new ChatCompletionCreateRequestExtended
         {
@@ -47,7 +52,7 @@ internal class ChatCompletionCreateRequestExtended : ChatCompletionCreateRequest
             N = settings.N,
             Temperature = settings.Temperature,
             PresencePenalty = settings.PresencePenalty,
-            Stream = settings.Stream,
+            Stream = stream,
             TopP = settings.TopP,
             // Apply tool calling and structured output settings
             ResponseFormat = settings.ResponseFormat,
@@ -81,17 +86,6 @@ internal static class ChatCompletionsRequestResponseExtensions
     internal static string ToJson(this ChatCompletionCreateRequestExtended request)
     {
         return JsonSerializer.Serialize(request, JsonSerializationContext.Default.ChatCompletionCreateRequestExtended);
-    }
-
-    internal static ChatCompletionCreateResponse ToChatCompletion(this ICoreInterop.Response response, ILogger logger)
-    {
-        if (response.Error != null)
-        {
-            logger.LogError("Error from chat_completions: {Error}", response.Error);
-            throw new FoundryLocalException($"Error from chat_completions command: {response.Error}");
-        }
-
-        return response.Data!.ToChatCompletion(logger);
     }
 
     internal static ChatCompletionCreateResponse ToChatCompletion(this string responseData, ILogger logger)

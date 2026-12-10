@@ -2,151 +2,412 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 # --------------------------------------------------------------------------
-"""Shared test configuration and fixtures for Foundry Local Python SDK tests.
+"""Shared fixtures for the Foundry Local Python SDK test suite.
 
-NOTE: "conftest.py" is a special filename that pytest uses to auto-discover
-fixtures and shared utilities. All fixtures defined here are automatically
-available to every test file without needing an explicit import.
-This serves the same role as testUtils.ts in the JS SDK.
+CI policy mirrors the C++ integration tests (see
+``sdk/cpp/test/sdk_api/shared_test_env.h``):
+
+- ``IS_CI`` recognizes ``GITHUB_ACTIONS=true`` case-insensitively.
+- Tests that require a model **never download** in CI. They use a model
+  only when it is already present in the local model cache. Missing
+  fixtures fail when required and can be skipped otherwise.
+- Locally the same rule applies: pre-cache models with the Foundry
+  Local CLI before running model-dependent tests.
+
+The ``Manager`` is a singleton — it is created exactly once per test
+process by the session-scoped ``manager`` fixture.
 """
 
 from __future__ import annotations
 
 import os
-import logging
+import threading
+from pathlib import Path
 
 import pytest
 
-from pathlib import Path
 
-from foundry_local_sdk.configuration import Configuration, LogLevel
-from foundry_local_sdk.foundry_local_manager import FoundryLocalManager
-
-logger = logging.getLogger(__name__)
-
-TEST_MODEL_ALIAS = "qwen2.5-0.5b"
-AUDIO_MODEL_ALIAS = "whisper-tiny"
-EMBEDDING_MODEL_ALIAS = "qwen3-embedding-0.6b"
-
-def get_git_repo_root() -> Path:
-    """Walk upward from __file__ until we find a .git directory."""
-    current = Path(__file__).resolve().parent
-    while True:
-        if (current / ".git").exists():
-            return current
-        parent = current.parent
-        if parent == current:
-            raise RuntimeError("Could not find git repo root")
-        current = parent
-
-
-def get_test_data_shared_path() -> str:
-    """Return absolute path to the test-data-shared folder.
-
-    Uses FOUNDRY_TEST_DATA_DIR env var if set (CI), otherwise falls back
-    to looking for test-data-shared as a sibling of the repo root.
-    """
-    env_path = os.environ.get("FOUNDRY_TEST_DATA_DIR")
-    if env_path and os.path.isdir(env_path):
-        return env_path
-    repo_root = get_git_repo_root()
-    return str(repo_root.parent / "test-data-shared")
+# ---------------------------------------------------------------------------
+# CI detection
+# ---------------------------------------------------------------------------
 
 
 def is_running_in_ci() -> bool:
-    """Check whether the tests are running in CI."""
     azure_devops = os.environ.get("TF_BUILD", "false").lower() == "true"
     github_actions = os.environ.get("GITHUB_ACTIONS", "false").lower() == "true"
     return azure_devops or github_actions
 
 
-IS_RUNNING_IN_CI = is_running_in_ci()
+IS_CI: bool = is_running_in_ci()
+REQUIRE_CATALOG_FIXTURES = os.environ.get("FOUNDRY_REQUIRE_CATALOG_FIXTURES") == "true"
 
-skip_in_ci = pytest.mark.skipif(IS_RUNNING_IN_CI, reason="Skipped in CI environments")
-
-
-def get_test_config() -> Configuration:
-    """Build a Configuration suitable for integration tests."""
-    repo_root = get_git_repo_root()
-    return Configuration(
-        app_name="FoundryLocalTest",
-        model_cache_dir=get_test_data_shared_path(),
-        log_level=LogLevel.WARNING,
-        logs_dir=str(repo_root / "sdk" / "python" / "logs"),
-    )
+# Required model cache path for sdk Python tests.
+FOUNDRY_TEST_DATA_DIR: str | None = os.environ.get("FOUNDRY_TEST_DATA_DIR") or None
 
 
-def get_multiply_tool():
-    """Tool definition for the multiply_numbers function-calling test."""
-    return {
-        "type": "function",
-        "function": {
-            "name": "multiply_numbers",
-            "description": "A tool for multiplying two numbers.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "first": {
-                        "type": "integer",
-                        "description": "The first number in the operation",
-                    },
-                    "second": {
-                        "type": "integer",
-                        "description": "The second number in the operation",
-                    },
-                },
-                "required": ["first", "second"],
-            },
-        },
-    }
+@pytest.fixture
+def cancel_on_native_processing(monkeypatch):
+    """Cancel a synchronous request while a native callback holds it in flight."""
+    from foundry_local_sdk._native import ffi
+    from foundry_local_sdk._native.api import api
+    from foundry_local_sdk.request import Request
+    from foundry_local_sdk.session import Session
+
+    event = threading.Event()
+    cancel_attempted = threading.Event()
+    callback_timed_out = threading.Event()
+    original_cancel = Request.cancel
+    original_process = Session.process_request
+
+    def cancel(request):
+        original_cancel(request)
+        cancel_attempted.set()
+
+    @ffi.callback("flStreamingCallback")
+    def on_native_processing(data, _user_data):
+        event.set()
+        if not cancel_attempted.wait(timeout=5):
+            callback_timed_out.set()
+        if data.item_queue != ffi.NULL:
+            item = ffi.new("flItem**")
+            while api.item.ItemQueue_TryPop(data.item_queue, item):
+                api.item.Item_Release(item[0])
+        return 0
+
+    def process(session, request, *, cancel_event=None):
+        if cancel_event is not event or event.is_set():
+            return original_process(session, request, cancel_event=cancel_event)
+
+        # Hold a native output callback until the dispatcher cancels the synchronous request.
+        assert not session._streaming_enabled
+        api.check_status(api.inference.Session_SetStreamingCallback(session._ptr, on_native_processing, ffi.NULL))
+        try:
+            return original_process(session, request, cancel_event=cancel_event)
+        finally:
+            api.check_status(
+                api.inference.Session_SetStreamingCallback(
+                    session._ptr, ffi.cast("flStreamingCallback", 0), ffi.NULL
+                )
+            )
+            assert not callback_timed_out.is_set(), "Cancellation did not reach the in-flight native request"
+
+    monkeypatch.setattr(Request, "cancel", cancel)
+    monkeypatch.setattr(Session, "process_request", process)
+    return event
 
 
 # ---------------------------------------------------------------------------
-# Session-scoped fixtures
+# Session-scoped manager — singleton, created exactly once per test process
 # ---------------------------------------------------------------------------
+
 
 @pytest.fixture(scope="session")
 def manager():
-    """Initialize FoundryLocalManager once for the entire test session."""
-    # Reset singleton in case a previous run left state
-    FoundryLocalManager.instance = None
+    """Initialize the FoundryLocalManager singleton for the test session.
 
-    config = get_test_config()
-    FoundryLocalManager.initialize(config)
+    A working manager is the most basic prerequisite for the entire integration
+    suite — without it nothing the SDK does is meaningful. Any failure here
+    (package not importable, native library can't be dlopened, initialize
+    raises) is therefore a hard error, not a skip. Converting it to
+    ``pytest.skip`` would silently turn a broken build into a green CI run by
+    cascading the skip through every test that depends on this fixture.
+    """
+    from foundry_local_sdk import Configuration, FoundryLocalManager, LogLevel
+
+    # Track whether this fixture is responsible for closing the singleton.
+    # If another fixture already initialised it, we are just borrowing it
+    # and must not close it on teardown.
+    created_here = False
+
+    if not FOUNDRY_TEST_DATA_DIR:
+        pytest.skip("FOUNDRY_TEST_DATA_DIR is required for sdk Python tests.")
+
+    if not os.path.isdir(FOUNDRY_TEST_DATA_DIR):
+        pytest.skip(f"FOUNDRY_TEST_DATA_DIR does not exist: {FOUNDRY_TEST_DATA_DIR}")
+
+    if FoundryLocalManager.instance is None:
+        config_kwargs = {
+            "app_name": "FoundryLocalPythonTests",
+            "log_level": LogLevel.WARNING,
+            "model_cache_dir": FOUNDRY_TEST_DATA_DIR,
+        }
+
+        config = Configuration(**config_kwargs)
+        FoundryLocalManager.initialize(config)
+        created_here = True
+
     mgr = FoundryLocalManager.instance
-    assert mgr is not None, "FoundryLocalManager.initialize did not set instance"
-
-    yield mgr
-
-    # Teardown: unload all loaded models
     try:
-        catalog = mgr.catalog
-        loaded = catalog.get_loaded_models()
-        for model_variant in loaded:
+        yield mgr
+    finally:
+        # Only close if we created the singleton AND it has not been replaced
+        # or torn down by another test (the zz_* tests intentionally call
+        # shutdown()/close() and run last alphabetically, leaving the
+        # singleton field as None or pointing at a different instance).
+        if created_here and FoundryLocalManager.instance is mgr:
             try:
-                model_variant.unload()
+                mgr.close()
             except Exception as e:
-                logger.warning("Failed to unload model %s during teardown: %s", model_variant.id, e)
+                # Teardown must not break unrelated tests, but a silent swallow
+                # hides real native shutdown bugs. Surface as a warning so it
+                # appears in pytest's warnings summary without failing the run.
+                import warnings
+
+                warnings.warn(
+                    f"FoundryLocalManager teardown raised: {e!r}",
+                    RuntimeWarning,
+                    stacklevel=1,
+                )
+
+
+# ---------------------------------------------------------------------------
+# Model discovery helpers
+# ---------------------------------------------------------------------------
+
+
+def _find_smallest_cached_model_for_task(
+    manager, task: str, *, name_substr: str | None = None, catalog=None, require_size: bool = True
+):
+    """Return the smallest cached model variant whose task matches.
+
+    Walks each alias and its variants — selecting a CPU variant when the default selection has the wrong task
+    — to mirror the C++ helper ``FindSmallestModelByTask``. When ``name_substr`` is supplied, additionally
+    requires the model id or alias to contain that substring (case-insensitive); used to constrain ASR
+    selection to whisper-family models since that is the only ASR runtime the native side currently implements.
+    """
+    from foundry_local_sdk.exception import FoundryLocalException
+
+    needle = name_substr.lower() if name_substr else None
+
+    def _name_matches(m) -> bool:
+        if needle is None:
+            return True
+        candidates = (getattr(m, "alias", "") or "", getattr(m.info, "id", "") or "")
+        return any(needle in c.lower() for c in candidates)
+
+    best = None
+    best_size = None
+    for model in (catalog or manager.catalog).list_models():
+        info = model.info
+        if info.task != task:
+            # Try variants for a matching task. Only swallow SDK errors —
+            # let unrelated Python errors surface.
+            try:
+                variants = model.variants
+            except FoundryLocalException:
+                variants = []
+            matched = None
+            for v in variants:
+                if v.info.task == task:
+                    matched = v
+                    break
+            if matched is None:
+                continue
+            try:
+                model.select_variant(matched)
+            except FoundryLocalException:
+                continue
+            info = model.info
+        if not model.is_cached:
+            continue
+        if not _name_matches(model):
+            continue
+        size = info.file_size_mb or 0
+        if require_size and size <= 0:
+            continue
+        if best_size is None or size < best_size:
+            best = model
+            best_size = size
+    return best
+
+
+def _model_fixture_or_skip(manager, task: str, role: str, *, load: bool, name_substr: str | None = None):
+    from foundry_local_sdk.exception import FoundryLocalException
+
+    model = _find_smallest_cached_model_for_task(manager, task, name_substr=name_substr)
+    if model is None:
+        extra = f" with name containing {name_substr!r}" if name_substr else ""
+        reason = (
+            f"No cached {role} model (task={task!r}){extra} available. "
+            f"In CI: pre-stage one in FOUNDRY_TEST_DATA_DIR. "
+            f"Locally: run 'foundry model download <alias>' first."
+        )
+        if REQUIRE_CATALOG_FIXTURES:
+            pytest.fail(reason)
+        pytest.skip(reason)
+    if load:
+        try:
+            model.load()
+        except FoundryLocalException as e:
+            if REQUIRE_CATALOG_FIXTURES:
+                raise
+            pytest.skip(f"Could not load {role} model {model.alias!r}: {e}")
+    return model
+
+
+def _register_staged_model(catalog, directory: str, model_id: str, task: str):
+    if not FOUNDRY_TEST_DATA_DIR:
+        return None
+
+    package = Path(FOUNDRY_TEST_DATA_DIR) / "Microsoft" / directory / "v2"
+    if not package.is_dir():
+        return None
+
+    from foundry_local_sdk import ModelInfoBuilder
+
+    with ModelInfoBuilder() as metadata:
+        metadata.set_string_property("task", task)
+        return catalog.register_model(package, model_id, metadata)
+
+
+def _get_required_catalog_model(manager, environment: str):
+    model_id = os.environ.get(environment)
+    if not model_id:
+        return None
+    model = manager.catalog.get_model_variant(model_id)
+    if model is None or not model.is_cached:
+        pytest.fail(f"Required catalog variant {model_id!r} is not cached.")
+    model.load()
+    return model
+
+
+# Pinned chat model for deterministic streaming/content assertions. Matches the
+# JS/C#/C++ integration suites (qwen2.5-0.5b-instruct, generic-cpu variant 4) so
+# cross-language tests exercise the same weights. Auto-selecting "smallest cached
+# chat model" can pick a reasoning/thinking model whose output is unsuitable for
+# substring-based content assertions.
+_PINNED_CHAT_MODEL_ID = "qwen2.5-0.5b-instruct-generic-cpu:4"
+
+
+@pytest.fixture(scope="session")
+def chat_model(manager):
+    """Pinned cached chat-completion model, loaded. Falls back to smallest cached
+    chat model when the pinned variant is not present. Skips if none cached.
+    """
+    from foundry_local_sdk.exception import FoundryLocalException
+
+    pinned = manager.catalog.get_model_variant(_PINNED_CHAT_MODEL_ID)
+    if pinned is not None and pinned.is_cached:
+        try:
+            pinned.load()
+            return pinned
+        except FoundryLocalException as e:
+            if REQUIRE_CATALOG_FIXTURES:
+                raise
+            pytest.skip(f"Could not load pinned chat model {_PINNED_CHAT_MODEL_ID!r}: {e}")
+    if REQUIRE_CATALOG_FIXTURES:
+        pytest.fail(f"Required catalog variant {_PINNED_CHAT_MODEL_ID!r} is not cached.")
+
+    return _model_fixture_or_skip(manager, "chat-completion", "chat", load=True)
+
+
+@pytest.fixture(scope="session")
+def embedding_model(manager):
+    """Smallest cached embeddings model, loaded. Skips if none cached."""
+    return _model_fixture_or_skip(manager, "embeddings", "embedding", load=True)
+
+
+@pytest.fixture(scope="session")
+def ranking_model(manager):
+    """Smallest cached and explicitly loaded ranking model."""
+    from foundry_local_sdk import CatalogType
+
+    if (model := _get_required_catalog_model(manager, "FOUNDRY_TEST_CLM_MODEL")) is not None:
+        return model
+
+    catalog = manager.get_catalog(CatalogType.LOCAL)
+    model = _find_smallest_cached_model_for_task(
+        manager, "ranking", catalog=catalog, require_size=False
+    )
+    if model is None:
+        model = _register_staged_model(
+            catalog,
+            "clm-v0.1-8b-mixed-generic-cpu-2",
+            "clm-v0.1-8b-mixed-generic-cpu:2",
+            "ranking",
+        )
+    if model is None:
+        pytest.skip("No cached local ranking model is registered.")
+    model.load()
+    return model
+
+
+@pytest.fixture(scope="session")
+def decision_model(manager):
+    """Smallest cached and explicitly loaded decision model."""
+    from foundry_local_sdk import CatalogType
+
+    if (model := _get_required_catalog_model(manager, "FOUNDRY_TEST_KEV_MODEL")) is not None:
+        return model
+
+    catalog = manager.get_catalog(CatalogType.LOCAL)
+    model = _find_smallest_cached_model_for_task(
+        manager, "decision", catalog=catalog, require_size=False
+    )
+    if model is None:
+        model = _register_staged_model(
+            catalog,
+            "kev-0.8b-mixed-generic-cpu-2",
+            "kev-0.8b-mixed-generic-cpu:2",
+            "decision",
+        )
+    if model is None:
+        pytest.skip("No cached local decision model is registered.")
+    model.load()
+    return model
+
+
+@pytest.fixture(scope="session")
+def audio_model(manager):
+    """Smallest cached ASR model, loaded. Skips if none cached.
+
+    Used by tests that exercise the streaming live-audio path, which works with any
+    ``automatic-speech-recognition`` model the native side can load (e.g. nemotron-style). Tests that hit the
+    one-shot file transcription path should depend on :func:`whisper_audio_model` instead — today only the
+    whisper decoder implements that path.
+    """
+    return _model_fixture_or_skip(manager, "automatic-speech-recognition", "audio", load=True)
+
+
+@pytest.fixture(scope="session")
+def whisper_audio_model(manager):
+    """Smallest cached whisper-family ASR model, loaded. Skips if none cached.
+
+    The one-shot ``AudioClient.transcribe`` path goes through ``onnx_audio_generator``, which only implements
+    whisper-style decoders today — a non-whisper ASR model loads but fails at inference time with
+    ``model does not support audio processing``. Constrain selection to models whose id/alias contains
+    ``whisper``.
+    """
+    return _model_fixture_or_skip(
+        manager, "automatic-speech-recognition", "whisper-audio", load=True, name_substr="whisper"
+    )
+
+
+@pytest.fixture(scope="session")
+def streaming_audio_model(manager):
+    """Smallest cached nemotron-family ASR model, loaded. Skips if none cached.
+
+    The live-streaming PCM path (``AudioItem`` format-descriptor + ``ItemQueue``) requires a streaming-capable
+    decoder. Whisper-style models load but fail when fed unbounded streamed PCM, so constrain selection to
+    models whose id/alias contains ``nemotron``.
+    """
+    return _model_fixture_or_skip(
+        manager, "automatic-speech-recognition", "streaming-audio", load=True, name_substr="nemotron"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Native-layer availability — used to skip integration tests if the .pyd
+# was not built or is incompatible with the current Python.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="session")
+def native_api():
+    try:
+        from foundry_local_sdk._native.api import api, ffi  # noqa: F401
     except Exception as e:
-        logger.warning("Failed to get loaded models during teardown: %s", e)
+        pytest.skip(f"native cffi extension not loadable: {e}")
+    from foundry_local_sdk._native.api import api, ffi
 
-    # Reset the singleton so that other test sessions start clean
-    FoundryLocalManager.instance = None
-
-
-@pytest.fixture(scope="session")
-def catalog(manager):
-    """Return the Catalog from the session-scoped manager."""
-    return manager.catalog
-
-
-@pytest.fixture(scope="session")
-def core_interop(manager):
-    """Return the CoreInterop from the session-scoped manager (internal, for component tests)."""
-    return manager._core_interop
-
-
-@pytest.fixture(scope="session")
-def model_load_manager(manager):
-    """Return the ModelLoadManager from the session-scoped manager (internal, for component tests)."""
-    return manager._model_load_manager
+    return api, ffi

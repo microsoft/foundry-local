@@ -18,7 +18,7 @@ jobs:
     defaults:
       run:
         shell: pwsh
-        working-directory: sdk_v2/cs
+        working-directory: sdk/cs
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,5 +73,5 @@ jobs:
           sdk: csharp
           title: C#
           rid: ${{ inputs.rid }}
-          path: sdk_v2/cs/TestResults
+          path: sdk/cs/TestResults
           format: logs

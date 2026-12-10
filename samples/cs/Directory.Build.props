@@ -2,7 +2,7 @@
 
   <!-- Fix a RuntimeIdentifier at evaluation time on every platform.
 
-       The Foundry Local v2 package includes RID-specific native runtime assets.
+       The Foundry Local package includes RID-specific native runtime assets.
        Fixing the RID before restore keeps NuGet's assets file and the subsequent
        build aligned and avoids NETSDK1047.
 

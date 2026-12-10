@@ -1,40 +1,51 @@
 # Foundry Local Python SDK – Test Suite
 
-This test suite mirrors the structure of the JS (`sdk_v2/js/test/`) and C# (`sdk_v2/cs/test/`) SDK test suites.
+This test suite mirrors the structure of the C++ (`sdk/cpp/test/`), C# (`sdk/cs/test/`),
+and JS (`sdk/js/test/`) SDK test suites.
 
 ## Prerequisites
 
-1. **Python 3.11+** (tested with 3.12/3.13)
-2. **SDK installed in editable mode** from the `sdk/python` directory:
+1. **Python 3.11 – 3.14** (see `requires-python` in `pyproject.toml`).
+2. **SDK installed in editable mode** from the `sdk/python` directory, with the `dev`
+   extras (pulls in `pytest`, `pytest-cov`, `mypy`, `ruff`):
    ```bash
-   pip install -e .
+   cd sdk/python
+   pip install -e ".[dev]"
    ```
-3. **Test dependencies**:
-   ```bash
-   pip install -r requirements-dev.txt
-   ```
-4. **Test model data** – the `test-data-shared` folder must exist as a sibling of the git repo root
-   (e.g. `../test-data-shared` relative to the repo). It should contain cached models for
-   `qwen2.5-0.5b` and `whisper-tiny`.
+3. **Native library built** — the cffi extension `foundry_local_sdk._native.api` must be
+   importable. Build the C++ SDK first (`python sdk/cpp/build.py`); the Python build
+   discovers it via the standard repo layout.
+4. **(Integration only) Test model data** — `automatic-speech-recognition`, `chat-completion`,
+   and `embeddings` models pre-cached. Either:
+   - Point `FOUNDRY_TEST_DATA_DIR` at a pre-staged cache (the CI pattern, mirrors the C++
+     `FOUNDRY_TEST_DATA_DIR` env var), **or**
+   - Locally run `foundry model download <alias>` to populate the default cache.
+
+   Integration tests **never download** — they skip with a clear reason when no suitable
+   model is cached.
 
 ## Running the tests
 
 From the `sdk/python` directory:
 
 ```bash
-# Run all tests
+# Everything (unit + integration)
 python -m pytest test/
 
-# Run with verbose output
+# Unit tests only — no native lib, no manager, no models required
+python -m pytest test/unit/
+
+# Integration tests only — require native lib + cached models
+python -m pytest test/integration/
+
+# Verbose
 python -m pytest test/ -v
 
-# Run a specific test file
-python -m pytest test/test_catalog.py
+# Single file / test
+python -m pytest test/integration/test_catalog.py
+python -m pytest test/integration/test_chat_client.py::test_basic_completion
 
-# Run a specific test class or function
-python -m pytest test/test_catalog.py::TestCatalog::test_should_list_models
-
-# List all collected tests without running them
+# List collected tests without running
 python -m pytest test/ --collect-only
 ```
 
@@ -42,39 +53,69 @@ python -m pytest test/ --collect-only
 
 ```
 test/
-├── conftest.py                        # Shared fixtures & config (equivalent to testUtils.ts)
-├── test_foundry_local_manager.py      # FoundryLocalManager initialization (2 tests)
-├── test_catalog.py                    # Catalog listing, lookup, error cases (9 tests)
-├── test_model.py                      # Model caching & load/unload lifecycle (2 tests)
-├── detail/
-│   └── test_model_load_manager.py     # ModelLoadManager core interop & web service (5 tests)
-└── openai/
-    ├── test_chat_client.py            # Chat completions, streaming, error validation (7 tests)
-    └── test_audio_client.py           # Audio transcription (6 tests)
+├── conftest.py                          # Session fixtures: manager, chat_model,
+│                                        # embedding_model, audio_model,
+│                                        # whisper_audio_model, native_api
+├── unit/                                # Pure unit tests — no native lib required
+│   ├── test_chat_settings.py
+│   ├── test_configuration.py
+│   ├── test_imports.py
+│   ├── test_items.py
+│   ├── test_live_audio_types.py
+│   └── test_session_types.py
+└── integration/                         # Native lib + live manager required
+    ├── test_audio_client.py
+    ├── test_catalog.py
+    ├── test_chat_client.py
+    ├── test_configuration_native.py
+    ├── test_embedding_client.py
+    ├── test_ep_lifecycle.py
+    ├── test_items.py
+    ├── test_live_audio.py
+    ├── test_model_lifecycle.py
+    ├── test_native_layer.py
+    ├── test_session.py
+    ├── test_session_validation.py
+    ├── test_use_after_close.py
+    ├── test_web_service_and_eps.py
+    ├── test_zz_manager_shutdown.py      # Runs last (alphabetical) — tears down
+    └── test_zz_singleton_recreate.py    #   the manager singleton
 ```
 
-**Total: 31 tests**
+The `test_zz_*` files intentionally sort last so the singleton-mutating tests don't
+poison other integration tests that share the session-scoped `manager` fixture.
 
 ## Key conventions
 
 | Concept | Python (pytest) | JS (Mocha) | C# (TUnit) |
 |---|---|---|---|
-| Shared setup | `conftest.py` (auto-discovered) | `testUtils.ts` (explicit import) | `Utils.cs` (`[Before(Assembly)]`) |
-| Session fixture | `@pytest.fixture(scope="session")` | manual singleton | `[Before(Assembly)]` static |
-| Teardown | `yield` + cleanup in fixture | `after()` hook | `[After(Assembly)]` |
-| Skip in CI | `@skip_in_ci` marker | `IS_RUNNING_IN_CI` + `this.skip()` | `[SkipInCI]` attribute |
+| Shared setup | `conftest.py` (auto-discovered) | `testUtils.ts` (explicit import) | `Utils.cs` (static ctor) |
+| Singleton | `@pytest.fixture(scope="session") manager` | manual singleton | `FoundryLocalManager.Instance` |
+| Teardown | `yield` + `mgr.close()` in fixture | `after()` hook | `[After(Assembly)]` |
+| Integration gating | fixture-driven `pytest.skip(...)` when no cached model | inline `this.skip()` | `[SkipUnlessIntegration]` |
+| Native availability | `native_api` fixture skips if `.pyd` unloadable | N/A | manager init fails → all integration skipped |
 | Expected failure | `@pytest.mark.xfail` | N/A | N/A |
 | Timeout | `@pytest.mark.timeout(30)` | `this.timeout(30000)` | `[Timeout(30000)]` |
 
-## CI environment detection
+## CI behaviour
 
-Tests that require the web service are skipped when the test harness detects CI,
-including when `GITHUB_ACTIONS=true`.
+`conftest.py` recognizes `GITHUB_ACTIONS=true` case-insensitively. In CI:
 
-## Test models
+- Models are **never downloaded**. Tests that need a model use only what is already
+  in the cache.
+- `FOUNDRY_TEST_DATA_DIR` points at the pre-staged cache assembled by the pipeline.
+- Required fixtures fail the test if missing or unusable. Optional fixtures can be skipped.
 
-| Alias | Use | Variant |
+This matches the C++ integration test policy in
+`sdk/cpp/test/sdk_api/shared_test_env.h`.
+
+## Fixtures (in `conftest.py`)
+
+| Fixture | Scope | Notes |
 |---|---|---|
-| `qwen2.5-0.5b` | Chat completions | `qwen2.5-0.5b-instruct-generic-cpu:4` |
-| `whisper-tiny` | Audio transcription | `openai-whisper-tiny-generic-cpu:4` |
-| `qwen3-embedding-0.6b` | Embeddings | `qwen3-embedding-0.6b-generic-cpu:1` |
+| `manager` | session | Initializes `FoundryLocalManager` singleton. Hard failure on init error — a broken manager isn't a "skip", it's a build break. |
+| `chat_model` | session | Smallest cached `chat-completion` model, loaded. Skips if none. |
+| `embedding_model` | session | Smallest cached `embeddings` model, loaded. Skips if none. |
+| `audio_model` | session | Smallest cached `automatic-speech-recognition` model, loaded. Used by streaming live-audio tests (any ASR variant). |
+| `whisper_audio_model` | session | Smallest cached whisper-family ASR model. Required by the one-shot `AudioClient.transcribe` path (only whisper decoders implement it today). |
+| `native_api` | session | Skips if the cffi extension `foundry_local_sdk._native.api` is unloadable. |

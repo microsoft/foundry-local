@@ -1,7 +1,7 @@
 # Foundry Local Samples
 
-These focused examples demonstrate the Foundry Local v2 SDKs with the same seven capabilities in every supported
-language. Except for the web-server sample, inference runs natively in the application process.
+These examples demonstrate seven Foundry Local SDK capabilities across five languages.
+Except for the web-server sample, inference runs natively in the application process.
 
 > **New to Foundry Local?** Start with the [main README](../README.md), then choose a language below.
 
@@ -14,11 +14,11 @@ language. Except for the web-server sample, inference runs natively in the appli
 
 | Language | SDK | Samples |
 |----------|-----|---------|
-| [C++](cpp/) | [`sdk_v2/cpp`](../sdk_v2/cpp/) | 7 |
-| [C#](cs/) | [`sdk_v2/cs`](../sdk_v2/cs/) | 7 |
-| [JavaScript](js/) | [`sdk_v2/js`](../sdk_v2/js/) | 7 |
-| [Python](python/) | [`sdk_v2/python`](../sdk_v2/python/) | 7 |
-| [Rust](rust/) | [`sdk_v2/rust`](../sdk_v2/rust/) | 7 |
+| [C++](cpp/) | [`sdk/cpp`](../sdk/cpp/) | 7 |
+| [C#](cs/) | [`sdk/cs`](../sdk/cs/) | 7 |
+| [JavaScript](js/) | [`sdk/js`](../sdk/js/) | 7 |
+| [Python](python/) | [`sdk/python`](../sdk/python/) | 7 |
+| [Rust](rust/) | [`sdk/rust`](../sdk/rust/) | 7 |
 
 ## Capabilities
 

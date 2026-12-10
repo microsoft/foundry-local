@@ -1,4 +1,4 @@
-// --------------------------------------------------------------------------------------------------------------------
+﻿// --------------------------------------------------------------------------------------------------------------------
 // <copyright company="Microsoft">
 //   Copyright (c) Microsoft. All rights reserved.
 // </copyright>
@@ -6,66 +6,29 @@
 
 namespace Microsoft.AI.Foundry.Local.Tests;
 
-using Microsoft.Extensions.Logging;
+using System.Threading.Tasks;
 
-using Moq;
-
+/// <summary>
+/// Tests for <see cref="FoundryLocalException"/> error-code surfacing. These require neither the native
+/// library nor a downloaded model.
+/// </summary>
 internal sealed class FoundryLocalExceptionTests
 {
     [Test]
-    public async Task PublicCtor_MessageOnly_SetsMessage()
+    public async Task Constructor_WithErrorCode_SetsErrorCodeAndMessage()
     {
-        var ex = new FoundryLocalException("test error");
+        var ex = new FoundryLocalException("boom", FoundryLocalErrorCode.InvalidUsage);
 
-        await Assert.That(ex.Message).IsEqualTo("test error");
-        await Assert.That(ex.InnerException).IsNull();
+        await Assert.That(ex.ErrorCode).IsEqualTo(FoundryLocalErrorCode.InvalidUsage);
+        await Assert.That(ex.Message).IsEqualTo("boom");
     }
 
     [Test]
-    public async Task PublicCtor_WithInnerException_PropagatesBoth()
+    public async Task Constructor_MessageOnly_LeavesErrorCodeNull()
     {
-        var inner = new InvalidOperationException("inner");
-        var ex = new FoundryLocalException("outer", inner);
+        var ex = new FoundryLocalException("x");
 
-        await Assert.That(ex.Message).IsEqualTo("outer");
-        await Assert.That(ex.InnerException).IsSameReferenceAs(inner);
-    }
-
-    [Test]
-    public async Task InternalCtor_WithLogger_LogsError()
-    {
-        var mockLogger = new Mock<ILogger>();
-        var ex = new FoundryLocalException("logged error", mockLogger.Object);
-
-        await Assert.That(ex.Message).IsEqualTo("logged error");
-
-        mockLogger.Verify(
-            l => l.Log(
-                LogLevel.Error,
-                It.IsAny<EventId>(),
-                It.Is<It.IsAnyType>((v, _) => v.ToString()!.Contains("logged error")),
-                null,
-                It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
-            Times.Once);
-    }
-
-    [Test]
-    public async Task InternalCtor_WithInnerExceptionAndLogger_LogsWithInner()
-    {
-        var mockLogger = new Mock<ILogger>();
-        var inner = new InvalidOperationException("inner cause");
-        var ex = new FoundryLocalException("logged outer", inner, mockLogger.Object);
-
-        await Assert.That(ex.Message).IsEqualTo("logged outer");
-        await Assert.That(ex.InnerException).IsSameReferenceAs(inner);
-
-        mockLogger.Verify(
-            l => l.Log(
-                LogLevel.Error,
-                It.IsAny<EventId>(),
-                It.Is<It.IsAnyType>((v, _) => v.ToString()!.Contains("logged outer")),
-                inner,
-                It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
-            Times.Once);
+        await Assert.That(ex.ErrorCode).IsNull();
+        await Assert.That(ex.Message).IsEqualTo("x");
     }
 }

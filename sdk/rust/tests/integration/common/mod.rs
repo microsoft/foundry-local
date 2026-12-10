@@ -1,10 +1,11 @@
 //! Shared test utilities and configuration for Foundry Local SDK integration tests.
 //!
-//! Mirrors `testUtils.ts` from the JavaScript SDK test suite.
+//! CI fixtures are staged by `.github/actions/model-fixtures/action.yml`.
 
 #![allow(dead_code)]
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use foundry_local_sdk::{FoundryLocalConfig, FoundryLocalManager, LogLevel};
 
@@ -17,9 +18,34 @@ pub const WHISPER_MODEL_ALIAS: &str = "whisper-tiny";
 /// Default model alias used for embedding integration tests.
 pub const EMBEDDING_MODEL_ALIAS: &str = "qwen3-embedding-0.6b";
 
-/// Expected transcription text fragment for the shared audio test file.
-pub const EXPECTED_TRANSCRIPTION_TEXT: &str =
-    " And lots of times you need to give people more than one link at a time";
+/// Stable phrases expected in the shared audio test file's transcription.
+pub const EXPECTED_TRANSCRIPTION_PHRASES: &[&str] = &[
+    "more than one link",
+    "behind the scenes photo gallery",
+    "like these next few links",
+];
+
+/// Assert transcript content while ignoring punctuation, case, and whitespace variation.
+pub fn assert_transcript_semantically_matches(text: &str) {
+    fn normalize(value: &str) -> String {
+        value
+            .to_lowercase()
+            .chars()
+            .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    let normalized = normalize(text);
+    for phrase in EXPECTED_TRANSCRIPTION_PHRASES {
+        assert!(
+            normalized.contains(&normalize(phrase)),
+            "Transcription should contain '{phrase}', got: {text}"
+        );
+    }
+}
 
 // ── Environment helpers ──────────────────────────────────────────────────────
 
@@ -76,11 +102,15 @@ pub fn get_audio_file_path() -> PathBuf {
 /// Build a [`FoundryLocalConfig`] suitable for integration tests.
 ///
 /// * `modelCacheDir`  → `<repo-root>/../test-data-shared`
-/// * `logsDir`        → `<repo-root>/sdk/rust/logs`
+/// * `logsDir`        → `<repo-root>/sdk/cpp/build/rust-integration-logs`
 /// * `logLevel`       → `Warn`
 pub fn test_config() -> FoundryLocalConfig {
     let repo_root = get_git_repo_root();
-    let logs_dir = repo_root.join("sdk").join("rust").join("logs");
+    let logs_dir = repo_root
+        .join("sdk")
+        .join("cpp")
+        .join("build")
+        .join("rust-integration-logs");
 
     FoundryLocalConfig::new("FoundryLocalTest")
         .model_cache_dir(get_test_data_shared_path().to_string_lossy().into_owned())
@@ -88,12 +118,63 @@ pub fn test_config() -> FoundryLocalConfig {
         .log_level(LogLevel::Warn)
 }
 
-/// Create (or return the cached) [`FoundryLocalManager`] for tests.
+static TEST_MANAGER: OnceLock<Mutex<Option<Arc<FoundryLocalManager>>>> = OnceLock::new();
+static REGISTER_MANAGER_CLEANUP: Once = Once::new();
+
+extern "C" {
+    fn atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
+}
+
+extern "C" fn cleanup_test_manager() {
+    let Some(slot) = TEST_MANAGER.get() else {
+        return;
+    };
+    let manager = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(manager) = manager {
+        let _ = manager.shutdown();
+        drop(manager);
+    }
+}
+
+/// Create (or return) the shared [`FoundryLocalManager`] for tests.
 ///
-/// Panics if creation fails so that test set-up failures are immediately
-/// visible.
-pub fn get_test_manager() -> &'static FoundryLocalManager {
-    FoundryLocalManager::create(test_config()).expect("Failed to create FoundryLocalManager")
+/// The manager remains shared for the test run, then an `atexit` callback drops
+/// the final strong handle before the native library's C++ static destructors
+/// run. This preserves one-time initialization without leaking the manager into
+/// process teardown.
+pub fn get_test_manager() -> Arc<FoundryLocalManager> {
+    let slot = TEST_MANAGER.get_or_init(|| Mutex::new(None));
+    let mut manager = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let manager = manager.get_or_insert_with(|| {
+        FoundryLocalManager::create(test_config()).expect("Failed to create FoundryLocalManager")
+    });
+    let result = Arc::clone(manager);
+
+    REGISTER_MANAGER_CLEANUP.call_once(|| {
+        // SAFETY: the callback has C ABI, takes no arguments, and remains valid
+        // for the process lifetime.
+        let status = unsafe { atexit(cleanup_test_manager) };
+        assert_eq!(status, 0, "failed to register test-manager cleanup");
+    });
+
+    result
+}
+
+/// Serialises the web-service integration tests.
+///
+/// The local web service is a single process-wide native resource and
+/// [`FoundryLocalManager::start_web_service`] is not idempotent, yet Rust runs
+/// `#[tokio::test]`s concurrently. Each web-service test holds this async lock
+/// for its whole body so their start/stop lifecycles never overlap.
+pub async fn web_service_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    static WEB_SERVICE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    WEB_SERVICE_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
 }
 
 // ── Tool definitions ─────────────────────────────────────────────────────────

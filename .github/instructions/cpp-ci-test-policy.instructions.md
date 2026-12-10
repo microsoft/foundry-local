@@ -1,12 +1,12 @@
 ---
 description: "Use when adding a new test fixture, modality, or model dependency to the C++ integration test suite, or when debugging unexpected GTEST_SKIP messages in CI."
-applyTo: "sdk_v2/cpp/test/**"
+applyTo: "sdk/cpp/test/**"
 ---
 # C++ Test CI Policy
 
 ## No model downloads in CI
 
-The integration test suite must never pull a multi-GB model over the network during a CI run. The gate is centralized in `SharedTestEnv::AcquireModels()` (`sdk_v2/cpp/test/sdk_api/shared_test_env.h`):
+The integration test suite must never pull a multi-GB model over the network during a CI run. The gate is centralized in `SharedTestEnv::AcquireModels()` (`sdk/cpp/test/sdk_api/shared_test_env.h`):
 
 - `fl::test::IsRunningInCI()` (defined in `test/internal_api/test_model_cache.h`) recognizes `GITHUB_ACTIONS=true` case-insensitively, matching the C# test helper.
 - When in CI **and** `model.IsCached()` is false, the model is left out of `acquired_`. Per-test `SetUp()` then sees the modality accessor return `nullptr` and calls `GTEST_SKIP()`.
@@ -22,7 +22,7 @@ The integration test suite must never pull a multi-GB model over the network dur
 ## Dynamic Engine lane
 
 Engine-capable builds compile and run `DynamicEngineChatTest` using the checked-in
-`sdk_v2/cpp/test/testdata/tiny-paged-attention` model. The ordinary CMake testdata rule stages the assets, and
+`sdk/cpp/test/testdata/tiny-paged-attention` model. The ordinary CMake testdata rule stages the assets, and
 `test::GetTestDataPath` locates them. Missing assets fail suite setup; no model environment variables, GPU,
 credentials, shared cache, or downloads are needed. The reproducible generator is beside the model, but generation
 dependencies are not required to build or run tests.

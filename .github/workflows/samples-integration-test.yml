@@ -4,12 +4,12 @@ on:
   pull_request:
     paths:
       - 'samples/**'
-      - 'sdk_v2/**'
+      - 'sdk/**'
       - '.github/workflows/samples-integration-test.yml'
   push:
     paths:
       - 'samples/**'
-      - 'sdk_v2/**'
+      - 'sdk/**'
       - '.github/workflows/samples-integration-test.yml'
     branches:
       - main

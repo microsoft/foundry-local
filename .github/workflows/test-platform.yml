@@ -29,7 +29,7 @@ jobs:
     defaults:
       run:
         shell: pwsh
-        working-directory: sdk_v2/cpp
+        working-directory: sdk/cpp
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -288,7 +288,7 @@ jobs:
           sdk: cpp
           title: C/C++
           rid: ${{ inputs.rid }}
-          path: sdk_v2/cpp/${{ steps.build.outputs.build-root }}/TestResults
+          path: sdk/cpp/${{ steps.build.outputs.build-root }}/TestResults
 
   csharp:
     name: C#

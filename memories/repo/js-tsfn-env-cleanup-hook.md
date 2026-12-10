@@ -24,7 +24,7 @@ tool that names the faulting frame.
 
 **Rule:** for a process-lifetime TSFN, register a cleanup hook at `Init` that
 does the `Release()`, and null the handle so the destructor does not
-double-release. Example (`sdk_v2/js/native/src/addon.cc`,
+double-release. Example (`sdk/js/native/src/addon.cc`,
 `AddonData::buffer_release_tsfn`):
 
 ```cpp

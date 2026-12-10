@@ -1,6 +1,6 @@
 ---
 description: Use when touching ORT/GenAI loading, DLL/SO discovery, the `foundry_local` native library's link dependencies, or any binding's native-load logic (C# `DllLoader`, Python `lib_loader`, etc.).
-applyTo: "sdk_v2/{cpp/src/util,cpp/src/manager.cc,cs/src/Detail/DllLoader.cs,python/src/foundry_local_sdk/_native}/**"
+applyTo: "sdk/{cpp/src/util,cpp/src/manager.cc,cs/src/Detail/DllLoader.cs,python/src/foundry_local_sdk/_native}/**"
 ---
 
 # ORT Runtime Loading Contract
@@ -12,7 +12,7 @@ are ordinary load-time link dependencies on every platform.
 
 Every language binding is responsible for preloading ORT then GenAI by absolute
 path before loading `foundry_local`. See
-[`sdk_v2/cpp/docs/OrtRuntimeLoading.md`](../../sdk_v2/cpp/docs/OrtRuntimeLoading.md)
+[`sdk/cpp/docs/OrtRuntimeLoading.md`](../../sdk/cpp/docs/OrtRuntimeLoading.md)
 for the full contract.
 
 ## Rules

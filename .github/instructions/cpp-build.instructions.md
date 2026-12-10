@@ -1,6 +1,6 @@
 ---
 description: Use when building or rebuilding the C++ SDK, picking a build output directory, or wiring native binaries into the C# / Python SDKs that load them by absolute path.
-applyTo: sdk_v2/cpp/**
+applyTo: sdk/cpp/**
 ---
 
 # C++ build hygiene — always use `build.py`, never bypass it
@@ -11,14 +11,14 @@ applyTo: sdk_v2/cpp/**
 
 | Command | Output path | Use? |
 |---|---|---|
-| `python build.py --build --config Debug` | `sdk_v2/cpp/build/Windows/Debug/bin/Debug/foundry_local.dll` | ✅ canonical |
-| `python build.py --build_dir build --config Debug --build` | `sdk_v2/cpp/build/Debug/bin/Debug/foundry_local.dll` | ❌ wrong path |
-| `cmake --build build/Debug --config Debug` | `sdk_v2/cpp/build/Debug/bin/Debug/foundry_local.dll` | ❌ wrong path |
-| `cmake --build build/Windows/RelWithDebInfo --config RelWithDebInfo` | `sdk_v2/cpp/build/Windows/RelWithDebInfo/bin/RelWithDebInfo/foundry_local.dll` | ⚠️ correct path but bypasses configure & vcpkg sync — only OK for fast incremental rebuilds when `build.py --configure` has already run for that config |
+| `python build.py --build --config Debug` | `sdk/cpp/build/Windows/Debug/bin/Debug/foundry_local.dll` | ✅ canonical |
+| `python build.py --build_dir build --config Debug --build` | `sdk/cpp/build/Debug/bin/Debug/foundry_local.dll` | ❌ wrong path |
+| `cmake --build build/Debug --config Debug` | `sdk/cpp/build/Debug/bin/Debug/foundry_local.dll` | ❌ wrong path |
+| `cmake --build build/Windows/RelWithDebInfo --config RelWithDebInfo` | `sdk/cpp/build/Windows/RelWithDebInfo/bin/RelWithDebInfo/foundry_local.dll` | ⚠️ correct path but bypasses configure & vcpkg sync — only OK for fast incremental rebuilds when `build.py --configure` has already run for that config |
 
 ## Why
 
-`build.py` derives the build directory from the host platform: `build/<Windows|Linux|macOS|Android-<abi>>/<Config>`. The C# tests load the native via [foundry_local.native.cfg](../../sdk_v2/cs/test/FoundryLocal.Tests/bin/Debug/net9.0/win-x64/foundry_local.native.cfg) which hard-codes the platform-segmented path. Build outputs that land anywhere else are invisible to the C# test host and require manual `Copy-Item` to fix — which is fragile, easy to forget, and silently runs the C# tests against a stale ABI.
+`build.py` derives the build directory from the host platform: `build/<Windows|Linux|macOS|Android-<abi>>/<Config>`. The [C# project](../../sdk/cs/src/Microsoft.AI.Foundry.Local.csproj) detects the platform-segmented path and writes it to `foundry_local.native.cfg` for the tests. Outputs in other directories will not be auto-detected.
 
 ## Allowed exceptions
 

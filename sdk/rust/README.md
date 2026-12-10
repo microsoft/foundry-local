@@ -2,13 +2,21 @@
 
 The Foundry Local Rust SDK provides an async Rust interface for running AI models locally on your machine. Discover, download, load, and run inference — all without cloud dependencies.
 
+For typed inference, session state, and streaming examples across languages,
+see [Inference with the Foundry Local SDK](../INFERENCING.md).
+
+The Rust binding uses the same `foundry_local` C ABI as the other language bindings.
+
 ## Features
 
 - **Local-first AI** — Run models entirely on your machine with no cloud calls
 - **Model catalog** — Browse and discover available models; check what's cached or loaded
+- **Bring your own model (BYOM)** — Register existing local model assets without copying or taking ownership of them
 - **Automatic model management** — Download, load, unload, and remove models from cache
 - **Chat completions** — OpenAI-compatible chat API with both non-streaming and streaming responses
 - **Embeddings** — Generate text embeddings via OpenAI-compatible API
+- **Ranking and typed decisions** — Typed in-process clients for the `/v1/rank`
+  and `/v1/systemone` JSON contracts
 - **Audio transcription** — Transcribe audio files locally with streaming support
 - **Tool calling** — Function/tool calling with streaming, multi-turn conversation support
 - **Response format control** — Text, JSON, JSON Schema, and Lark grammar constrained output
@@ -16,13 +24,15 @@ The Foundry Local Rust SDK provides an async Rust interface for running AI model
 - **Embedded web service** — Start a local HTTP server for OpenAI-compatible API access
 - **WinML support** — Automatic execution provider download on Windows for NPU/GPU acceleration
 - **Configurable inference** — Control temperature, max tokens, top-k, top-p, frequency penalty, random seed, and more
+- **Exact request preflight** — Capture a chat request and session state, then asynchronously query its native token budget before generation
 - **Async-first** — Every operation is `async`; designed for use with the `tokio` runtime
-- **Safe FFI** — Dynamically loads the native Foundry Local Core engine with a safe Rust wrapper
+- **Safe FFI** — Dynamically loads the native Foundry Local engine (`foundry_local`) with a safe Rust wrapper
 
 ## Prerequisites
 
 - **Rust** 1.70+ (stable toolchain)
-- An internet connection during first build (to download native libraries)
+- The native `foundry_local` engine (plus its ONNX Runtime / GenAI dependencies) available at
+  build or run time — see [Native binary](#native-binary)
 
 ## Installation
 
@@ -34,7 +44,7 @@ Or add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-foundry-local-sdk = "0.1"
+foundry-local-sdk = "2"
 ```
 
 You also need an async runtime. Most examples use [tokio](https://crates.io/crates/tokio):
@@ -49,19 +59,20 @@ tokio-stream = "0.1"       # for StreamExt on streaming responses
 
 | Feature   | Description |
 |-----------|-------------|
-| `winml`   | Use the WinML backend (Windows only). Selects different ONNX Runtime and GenAI packages for NPU/GPU acceleration. |
 | `nightly` | Resolve the latest nightly build of the Core package from the ORT-Nightly feed. |
 
 Enable features in `Cargo.toml`:
 
 ```toml
 [dependencies]
-foundry-local-sdk = { version = "0.1", features = ["winml"] }
+foundry-local-sdk = { version = "2", features = ["nightly"] }
 ```
 
-> **Note:** The `winml` feature is only relevant on Windows. On macOS and Linux, the standard build is used regardless. No code changes are needed — your application code stays the same.
-
-With `winml` enabled on Windows, the build downloads `Microsoft.Windows.AI.MachineLearning.dll` from the pinned `Microsoft.Windows.AI.MachineLearning` NuGet version. Set `FOUNDRY_LOCAL_WINDOWS_AI_MACHINELEARNING_VERSION` before `cargo build` to use a newer runtime DLL, or set `FOUNDRY_NATIVE_OVERRIDE_DIR` to a directory containing the DLL.
+> **Windows hardware acceleration (WinML):** No feature flag or separate package is required.
+> The single `Microsoft.AI.Foundry.Local.Runtime` package bundles the reg-free WinML 2.x runtime
+> on Windows automatically, and the SDK pre-loads it alongside `foundry_local`. WinML execution
+> providers (NPU/GPU) are then discovered and downloaded at runtime — see
+> [Explicit EP Management](#explicit-ep-management). On macOS and Linux this is a no-op.
 
 ### Explicit EP Management
 
@@ -137,6 +148,46 @@ model
 
 Catalog access does not block on EP downloads. Call `download_and_register_eps` when you need hardware-accelerated execution providers.
 
+### Azure ML registry catalog
+
+Use `manager.get_catalog_with_options(CatalogType::AzureRegistry, &options)`,
+where `options` is a `CatalogOptions` string map containing `name` (the registry
+name) and optionally `credential` (`azure_cli`, the default, or `workload_identity`).
+Authenticate with Azure CLI (`az login`) or configure workload identity as appropriate.
+See the minimal [registry example](examples/azure_registry_catalog.rs):
+`cargo run --example azure_registry_catalog`.
+It downloads and loads `qwen2.5-0.5b` from `azureml-dev`, sends one chat prompt, and unloads it.
+Review the model license before running; adjust the registry/model names as needed.
+
+Registry catalogs/options require native API v4. The SDK negotiates v4, v3, then
+v2; existing `catalog()`, `get_catalog(Public/Local)` and empty-options public/local
+calls continue to work on older runtimes. Catalog identity, caching and refresh
+are managed by the native core; the binding does not cache credentials or results.
+
+## Native shared serving
+
+Opt in through normal SDK configuration; no separate host installation or control API is needed:
+
+```rust
+let manager = FoundryLocalManager::create(
+    FoundryLocalConfig::new("my-app").use_shared_host(true),
+)?;
+```
+
+In-process remains the default. Metadata, discovery and model downloads do not start a host; execution, cache removal,
+EP download/registration or `start_web_service()` starts or joins it. Clients must match the Foundry native build, IPC
+protocol, platform and effective catalog, data/cache, provider, web, logs directory/level, telemetry and additional
+settings other than `UserAgent`. Dependency hashes and packaging paths do not split hosts; the first starter's verified
+runtime serves all clients. Hosted mode cannot be combined with `service_endpoint` and never falls back to in-process
+execution.
+
+Shutdown/drop is client-local. Retained handles and admitted work keep their required native lifetime.
+After the final owner, the host drains admitted work, allows a five-second reconnect grace and exits normally.
+Keep the manager alive while using HTTP: connections are not owners. Explicit model unload stays shared and
+rejects in-use models; web-service Stop rejects other owners or active HTTP work.
+
+See the [shared-host requirements](../cpp/README.md#quick-start) for inherited environment/cwd and Linux prerequisites.
+
 ## Quick Start
 
 ```rust
@@ -176,6 +227,104 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Usage
 
+### Ranking and typed decisions
+
+```rust
+use foundry_local_sdk::{RankingRequest, RankingSession};
+
+if !model.is_cached().await? {
+    return Err("download and review the model before opening a session".into());
+}
+model.load().await?;
+let rank_result = async {
+    let session = RankingSession::new(&model).await?;
+    let request = RankingRequest::new(
+        "Which activity is more suitable?",
+        vec!["Have a picnic".into(), "Visit a museum".into()],
+    );
+    session.rank(&request).await
+}
+.await;
+// The inner scope drops the session on both success and error.
+let unload_result = model.unload().await;
+let result = match (rank_result, unload_result) {
+    (Ok(result), Ok(())) => result,
+    (Ok(_), Err(unload_error)) => return Err(unload_error.into()),
+    (Err(rank_error), _) => return Err(rank_error.into()),
+};
+println!("best: {}", result.ranked[0].candidate);
+```
+
+Typed decisions use keyed questions and return answers under the same keys:
+
+```rust
+use std::collections::BTreeMap;
+use foundry_local_sdk::{
+    DecisionAnswerValue, DecisionQuestion, DecisionQuestionType, DecisionRequest,
+    DecisionSession,
+};
+use serde_json::json;
+
+model.load().await?;
+let decision_result = async {
+    let session = DecisionSession::new(&model).await?;
+    let mut umbrella = DecisionQuestion::new(DecisionQuestionType::Noul);
+    umbrella.instructions = json!("Should I take an umbrella?");
+    let questions = BTreeMap::from([
+        ("umbrella".into(), umbrella),
+        (
+            "activity".into(),
+            DecisionQuestion::choice(BTreeMap::from([
+                ("indoors".into(), json!("Visit a museum")),
+                ("outdoors".into(), json!("Have a picnic")),
+            ])),
+        ),
+        (
+            "urgency".into(),
+            DecisionQuestion::score(vec![json!("low"), json!("medium"), json!("high")]),
+        ),
+    ]);
+    let mut request = DecisionRequest::new(questions);
+    request.state = json!({"weather": "heavy rain"});
+    session.decide(&request).await
+}
+.await;
+let unload_result = model.unload().await;
+let result = match (decision_result, unload_result) {
+    (Ok(result), Ok(())) => result,
+    (Ok(_), Err(unload_error)) => return Err(unload_error.into()),
+    (Err(decision_error), _) => return Err(decision_error.into()),
+};
+for (key, answer) in &result.answers {
+    match answer.value() {
+        Some(DecisionAnswerValue::Noul(probability)) => {
+            println!("{key}: probability={probability}");
+        }
+        Some(DecisionAnswerValue::Choice(choice)) => println!("{key}: choice={choice}"),
+        Some(DecisionAnswerValue::Score(score)) => println!("{key}: score={score}"),
+        None => println!("{key}: missing value"),
+    }
+}
+```
+
+Both sessions send and receive exactly one OpenAI-JSON text item through the
+native generic session. Ranking and decision models must be cached and loaded
+before constructing a session. Session clones share the same underlying native
+session; drop every clone before calling `model.unload().await`.
+
+Dropping a `rank` or `decide` future signals cancellation through the generic
+`Session::process_request` mechanism. Queued work is skipped, but active native
+inference may finish before observing the signal and can temporarily keep
+`model.unload().await` from succeeding. Drain the session with a bounded
+follow-up request (preserving session reuse), drop every handle, and retry
+unload with a bounded wait rather than assuming cancellation makes unload
+immediate.
+
+Native integration tests discover cached packages by task. Set
+`FOUNDRY_TEST_CLM_MODEL` and `FOUNDRY_TEST_KEV_MODEL` to exact registered model
+IDs to select specific packages; otherwise the tests use the first cached
+`ranking` and `decision` models and skip cleanly when unavailable.
+
 ### Browsing the Model Catalog
 
 The `Catalog` lets you discover what models are available, which are already cached locally, and which are currently loaded in memory.
@@ -202,6 +351,39 @@ let cached = catalog.get_cached_models().await?;
 let loaded = catalog.get_loaded_models().await?;
 ```
 
+### Registering a Local Model (BYOM)
+
+Use the local catalog to register an existing ONNX GenAI model directory. Registration does not copy or take
+ownership of the model assets.
+
+```rust
+use foundry_local_sdk::{
+    FoundryLocalConfig, FoundryLocalManager, ModelInfoBuilder,
+};
+
+let manager = FoundryLocalManager::create(FoundryLocalConfig::new("my_app"))?;
+let local_catalog = manager.local_catalog()?;
+
+let mut metadata = local_catalog.create_model_info()?;
+metadata
+    .set_string_property("task", "chat-completion")?
+    .set_string_property("device_type", "CPU")?
+    .set_string_property("execution_provider", "CPUExecutionProvider")?;
+
+let model = local_catalog
+    .register_model("C:/models/my-model", "my-model:1", metadata)
+    .await?;
+
+// The external model directory is left untouched.
+local_catalog.unregister_model(model.id()).await?;
+```
+
+The existing `manager.catalog()` accessor remains the default public catalog. Use
+`manager.get_catalog(CatalogType::Public)` when explicit catalog selection is preferred.
+
+Models registered with task `coding` use the existing text-only `ChatSession` interface. See
+[coding models](../INFERENCING.md#coding-models) for capability and compatibility details.
+
 ### Model Lifecycle
 
 Each model may have multiple variants (different quantizations, hardware targets). The SDK auto-selects the best available variant, preferring cached versions. All models are represented by the `Model` type.
@@ -212,7 +394,7 @@ let model = catalog.get_model("phi-3.5-mini").await?;
 // Inspect available variants
 println!("Selected: {}", model.id());
 for v in model.variants() {
-    println!("  {} (info.cached: {})", v.id(), v.info().cached);
+    println!("  {} (info.cached: {})", v.id(), v.info()?.cached);
 }
 ```
 
@@ -257,7 +439,7 @@ let client = model.create_chat_client()
     .temperature(0.7)
     .max_tokens(256)
     .top_p(0.9)
-    .frequency_penalty(0.5);
+    .frequency_penalty(0.0);
 
 // Non-streaming completion
 let response = client.complete_chat(
@@ -301,7 +483,7 @@ Define functions the model can call and handle the multi-turn conversation:
 ```rust
 use foundry_local_sdk::{
     ChatCompletionRequestMessage, ChatCompletionRequestToolMessage,
-    ChatCompletionTools, ChatToolChoice, FinishReason,
+    ChatCompletionTools, ChatFinishReason, ChatToolChoice,
 };
 use serde_json::json;
 
@@ -333,7 +515,7 @@ let mut messages: Vec<ChatCompletionRequestMessage> = vec![
 let response = client.complete_chat(&messages, Some(&tools)).await?;
 let choice = &response.choices[0];
 
-if choice.finish_reason == Some(FinishReason::ToolCalls) {
+if choice.finish_reason == Some(ChatFinishReason::ToolCalls) {
     if let Some(tool_calls) = &choice.message.tool_calls {
         for tc in tool_calls {
             // Execute the tool (your application logic)
@@ -360,7 +542,7 @@ if choice.finish_reason == Some(FinishReason::ToolCalls) {
 }
 ```
 
-Tool calling also works with streaming via `complete_streaming_chat` — accumulate tool call fragments during streaming and check for `FinishReason::ToolCalls`.
+Tool calling also works with streaming via `complete_streaming_chat` — accumulate tool call fragments during streaming and check for `ChatFinishReason::ToolCalls`.
 
 ### Response Format Options
 
@@ -466,8 +648,8 @@ All settings are configured via chainable builder methods on `ChatClient`:
 | `max_tokens(v)` | `u32` | Maximum number of tokens to generate |
 | `top_p(v)` | `f64` | Nucleus sampling probability (0.0–1.0) |
 | `top_k(v)` | `u32` | Top-k sampling parameter (Foundry extension) |
-| `frequency_penalty(v)` | `f64` | Frequency penalty |
-| `presence_penalty(v)` | `f64` | Presence penalty |
+| `frequency_penalty(v)` | `f64` | OpenAI frequency penalty; currently only `0` is supported |
+| `presence_penalty(v)` | `f64` | OpenAI presence penalty; currently only `0` is supported |
 | `n(v)` | `u32` | Number of completions to generate |
 | `random_seed(v)` | `u64` | Random seed for reproducible results (Foundry extension) |
 | `response_format(v)` | `ChatResponseFormat` | Output format (Text, JsonObject, JsonSchema, LarkGrammar) |
@@ -532,26 +714,81 @@ let manager = FoundryLocalManager::create(config)?;
 | Log level | `.log_level(level)` | `Warn` | `Trace`, `Debug`, `Info`, `Warn`, `Error`, `Fatal` |
 | Web service URLs | `.web_service_urls(urls)` | `None` | Bind address for the embedded web service |
 | Service endpoint | `.service_endpoint(url)` | `None` | URL of an existing external service to connect to |
-| Library path | `.library_path(path)` | Auto-discovered | Path to native Foundry Local Core libraries |
+| Library path | `.library_path(path)` | Auto-discovered | Path to the native `foundry_local` library (or its directory) |
 | Additional settings | `.additional_setting(k, v)` | `None` | Extra key-value settings passed to Core |
 | Logger | `.logger(impl Logger)` | `None` | Application logger (stub — not yet wired) |
 
 ## How It Works
 
-### Native Library Download
+### Native binary
 
-The `build.rs` build script automatically downloads the required native libraries at compile time:
+The SDK loads the `foundry_local` native library (and its ONNX Runtime / GenAI dependencies) at
+runtime. The `build.rs` build script can obtain it in two ways, controlled by environment variables:
 
-1. Queries NuGet/ORT-Nightly feeds for package metadata
-2. Downloads `.nupkg` packages (zip archives)
-3. Extracts platform-specific native libraries (`.dll`, `.so`, or `.dylib`)
-4. Places them in Cargo's `OUT_DIR` for runtime discovery
+| Variable | Purpose |
+|----------|---------|
+| `FOUNDRY_LOCAL_NATIVE_BIN_DIR` | Copy native binaries from a local C++ build output directory (the dev path). Mirrors the C# `FoundryLocalNativeBinDir`. |
+| `FOUNDRY_LOCAL_RUNTIME_VERSION` | Download the Runtime NuGet package (`Microsoft.AI.Foundry.Local.Runtime`) plus ONNX Runtime / GenAI for the target RID. On Windows this package bundles the reg-free WinML 2.x runtime. |
 
-Downloaded libraries are cached — subsequent builds skip the download step.
+When `FOUNDRY_LOCAL_RUNTIME_VERSION` is set, the NuGet acquisition path supports three modes:
+
+- **`http` (default)** — talks to the NuGet v3 HTTP protocol directly. No external tools are
+  required, but feeds must support anonymous HTTPS access.
+- **`dotnet`** — runs `dotnet restore` against a temporary project. Use this with a
+  `NuGet.Config` or a credential provider supported by the .NET SDK.
+- **`nuget`** — runs `nuget install` once per package. Use this when authentication depends on a
+  NuGet or Visual Studio credential provider that the standalone NuGet CLI can host.
+
+By default, HTTP mode tries NuGet.org first, then the Microsoft package feed proxy
+(`https://packagefeedproxy.microsoft.io/nuget/v3/index.json`), then the public ORT-Nightly Azure Artifacts feed.
+The proxy provides a fallback for networks that block direct NuGet.org access. Explicit feed overrides replace
+this list; `dotnet` and `nuget` modes receive the same default sources but control their own source selection.
+
+| Variable | Applies to | Purpose |
+|----------|------------|---------|
+| `FOUNDRY_LOCAL_NUGET_MODE` | all | `http` (default), `dotnet`, or `nuget`. |
+| `FOUNDRY_LOCAL_NUGET_FEEDS` | all | Semicolon-separated NuGet v3 service-index URLs. Replaces the public defaults. `http` mode requires HTTPS. |
+| `FOUNDRY_LOCAL_NUGET_CONFIG` | `dotnet`, `nuget` | Path to a `NuGet.Config`. When set, the config owns package sources; no command-line sources are added. |
+| `FOUNDRY_LOCAL_DOTNET_COMMAND` | `dotnet` | Command or path for the .NET CLI. Defaults to `dotnet`. |
+| `FOUNDRY_LOCAL_NUGET_COMMAND` | `nuget` | Command or path for the NuGet CLI. Defaults to `nuget.exe` on Windows and `nuget` elsewhere. |
+
+Authentication is delegated to the standard NuGet tooling in `dotnet` and `nuget` modes. The build
+script does not read or print credentials, and it redacts query strings, fragments, and embedded
+credentials from URLs in tool errors.
+
+To use an anonymous mirror directly:
+
+```bash
+export FOUNDRY_LOCAL_RUNTIME_VERSION="x.y.z" # Replace with the runtime package version.
+export FOUNDRY_LOCAL_NUGET_FEEDS=https://mirror.example/nuget/v3/index.json
+cargo build
+```
+
+To use package sources and credentials from a `NuGet.Config`:
+
+```bash
+export FOUNDRY_LOCAL_RUNTIME_VERSION="x.y.z" # Replace with the runtime package version.
+export FOUNDRY_LOCAL_NUGET_MODE=dotnet
+export FOUNDRY_LOCAL_NUGET_CONFIG="$HOME/.nuget/NuGet/NuGet.Config"
+cargo build
+```
+
+If neither is set at build time, the library is resolved at **runtime** from (in order):
+
+1. `FoundryLocalConfig::library_path` — a path to the `foundry_local` library file or its directory.
+2. The `FOUNDRY_LOCAL_LIB_DIR` environment variable.
+3. The directory of the running executable.
+4. The system loader search path.
+
+ONNX Runtime and GenAI are pre-loaded before `foundry_local` so the dynamic loader resolves the
+engine's dependencies regardless of rpath/search-path setup. On platforms where GenAI honours it,
+`ORT_LIB_PATH` is set to the pre-loaded ONNX Runtime.
 
 ### Runtime Loading
 
-At runtime, the SDK uses `libloading` to dynamically load the Foundry Local Core library and resolve function pointers. No static linking or system-wide installation is required.
+At runtime, the SDK uses `libloading` to dynamically load the `foundry_local` library, resolve the
+API version 2 function table via `FoundryLocalGetApi`, and cache the sub-API tables. No static
+linking or system-wide installation is required.
 
 ## Platform Support
 
@@ -569,16 +806,17 @@ Sample applications are available in [`samples/rust/`](../../samples/rust/):
 
 | Sample | Description |
 |--------|-------------|
-| `native-chat-completions` | Non-streaming and streaming chat completions |
-| `tool-calling-foundry-local` | Function/tool calling with multi-turn conversations |
-| `audio-transcription-example` | Audio transcription (non-streaming and streaming) |
-| `foundry-local-webserver` | Embedded OpenAI-compatible REST API server |
+| `hello-world` | Complete manager, catalog, model, inference, and cleanup lifecycle |
+| `realtime-transcription` | Native live PCM transcription |
+| `embeddings` | Native embedding generation and comparison |
+| `tool-calling` | Function/tool calling with multi-turn conversations |
+| `web-server` | Embedded OpenAI-compatible REST API server |
 
 Run a sample with:
 
 ```sh
 cd samples/rust
-cargo run -p native-chat-completions
+cargo run -p hello-world
 ```
 
 ## License

@@ -14,7 +14,7 @@ where a successful drain was mis-attributed as a cancelled mid-stream and the
 `StreamingResponse.FinalResponse`.
 
 **Rule:** snapshot any state derived from the shared cts **before**
-`TryComplete()`. Example (from `sdk_v2/cs/src/Session.cs`):
+`TryComplete()`. Example (from `sdk/cs/src/Session.cs`):
 
 ```csharp
 responsePtr = _session.ProcessRequest(request.Ptr);

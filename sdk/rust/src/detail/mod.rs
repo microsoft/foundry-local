@@ -1,6 +1,13 @@
-pub(crate) mod core_interop;
-pub(crate) mod model;
-mod model_load_manager;
-pub(crate) mod model_variant;
+//! Internal implementation detail of the Foundry Local SDK.
+//!
+//! Nothing in this module is part of the public API.
 
-pub use self::model_load_manager::ModelLoadManager;
+pub(crate) mod api;
+pub(crate) mod ffi;
+pub(crate) mod info;
+pub(crate) mod items;
+pub(crate) mod manager;
+pub(crate) mod model;
+pub(crate) mod native;
+pub(crate) mod session;
+pub(crate) mod task;
