@@ -33,7 +33,6 @@
 
     <!-- 
       set a default Version so if someone creates a nuget package locally it has a meaningful name.
-      CI builds will set the version using .pipelines\sdk\templates\sdk-version.yml
       We only set this if we're actually generating a package (build or pack) so that Visual Studio doesn't 
       constantly restore packages. Assuming it considers the csproj to be 'changed' due to the dynamic timestamp.
       -->

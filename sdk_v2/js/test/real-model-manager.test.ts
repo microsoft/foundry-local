@@ -46,6 +46,8 @@ describe("real-model manager fixture", () => {
     vi.stubEnv("FOUNDRY_TEST_DATA_DIR", "/model-cache");
     vi.stubEnv("CI", "true");
     vi.stubEnv("TF_BUILD", undefined);
+    vi.stubEnv("FOUNDRY_TEST_CLM_MODEL", undefined);
+    vi.stubEnv("FOUNDRY_TEST_KEV_MODEL", undefined);
     mocks.existsSync.mockReturnValue(true);
     mocks.statSync.mockReturnValue({ isDirectory: () => true });
     mocks.createManager.mockReturnValue(manager);
@@ -122,6 +124,23 @@ describe("real-model manager fixture", () => {
     expect(fixture.model).toBe(stagedModel);
     expect(localCatalog.registerModel).not.toHaveBeenCalled();
     expect(publicCatalog.getModel).not.toHaveBeenCalled();
+  });
+
+  it("uses the explicitly provisioned public CPU package for ranking", async () => {
+    const modelId = "clm-v0.1-8b-generic-cpu:2";
+    vi.stubEnv("FOUNDRY_TEST_CLM_MODEL", modelId);
+    mocks.existsSync.mockImplementation(
+      (path: string) => !path.endsWith("genai_config.json") || path.endsWith(join("v2", "genai_config.json")),
+    );
+    mocks.readdirSync.mockReturnValue([{ name: "v2", isDirectory: () => true }]);
+    const { setupRealModelManager } = await import("./_fixtures/realModelManager.js");
+    await setupRealModelManager({ task: "ranking", namePreference: "clm", loadModel: false });
+
+    expect(localCatalog.registerModel).toHaveBeenCalledWith(
+      join("/model-cache", "Microsoft", "clm-v0.1-8b-generic-cpu-2", "v2"),
+      modelId,
+      mocks.metadata,
+    );
   });
 
   it("registers the runtime directory inside a multi-variant staged package", async () => {

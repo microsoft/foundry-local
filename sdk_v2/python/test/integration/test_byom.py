@@ -91,6 +91,8 @@ def test_local_catalog_registers_and_unregisters_without_deleting_assets(manager
         assert registered.get_int_property("custom_count", -1) == 42
         assert is_dataclass(info)
         assert asdict(info)["id"] == model_id
+        with pytest.raises(FrozenInstanceError):
+            info.task = "embeddings"  # type: ignore[misc]
         assert Path(registered.get_path()).resolve() == model_path.resolve()
 
         round_trip = local_catalog.get_model_variant(model_id)
@@ -172,13 +174,3 @@ def test_byom_strings_reject_embedded_nul_before_native_call(manager) -> None:
         local_catalog.get_model_versions("alias", "name\x00suffix")
     with pytest.raises(ValueError, match="embedded NUL"):
         local_catalog.unregister_model("model:1\x00suffix")
-
-
-def test_model_info_is_a_frozen_value_snapshot(manager) -> None:
-    models = manager.catalog.list_models()
-    if not models:
-        pytest.skip("Public catalog is empty.")
-
-    info = models[0].info
-    with pytest.raises(FrozenInstanceError):
-        info.task = "embeddings"  # type: ignore[misc]

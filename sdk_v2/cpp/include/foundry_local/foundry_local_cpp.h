@@ -50,6 +50,8 @@ namespace foundry_local {
 class Error : public std::runtime_error {
  public:
   Error(flStatus& status);
+  template <std::size_t N>
+  Error(const char (&message)[N], flErrorCode code);
   Error(std::string_view message, flErrorCode code);
   flErrorCode Code() const noexcept { return code_; }
 

@@ -49,8 +49,7 @@ pub fn assert_transcript_semantically_matches(text: &str) {
 
 // ── Environment helpers ──────────────────────────────────────────────────────
 
-/// Returns `true` when the tests are running inside a CI environment
-/// (Azure DevOps or GitHub Actions).
+/// Returns `true` when the tests are running inside a CI environment.
 pub fn is_running_in_ci() -> bool {
     let azure_devops = std::env::var("TF_BUILD").unwrap_or_else(|_| "false".into());
     let github_actions = std::env::var("GITHUB_ACTIONS").unwrap_or_else(|_| "false".into());

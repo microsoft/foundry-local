@@ -4,10 +4,12 @@
 #include "internal_api/test_model_cache.h"
 #include "c_api_types.h"
 #include "items/tool_call_item.h"
+#include "util/scope_guard.h"
 #include "util/utf8_path.h"
 #include "utils/temp_path.h"
 
 #include <foundry_local/foundry_local_cpp.h>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -318,10 +320,18 @@ TEST(CApiTest, ConcurrentServiceUrlReadersCanCopyDuringListenerChanges) {
   const std::unique_ptr<flManager, decltype(api->Manager_Release)> manager(native, api->Manager_Release);
   ASSERT_FL_OK(api, api->Manager_WebServiceStart(native));
 
-  std::vector<std::jthread> readers;
+  std::atomic_bool stop{false};
+  std::vector<std::thread> readers;
+  fl::ScopeGuard join_readers([&]() noexcept {
+    stop.store(true);
+    for (auto& reader : readers) {
+      reader.join();
+    }
+  });
+
   for (size_t i = 0; i < 4; ++i) {
-    readers.emplace_back([&](std::stop_token stop) {
-      while (!stop.stop_requested()) {
+    readers.emplace_back([&] {
+      while (!stop.load()) {
         const char* const* urls = nullptr;
         size_t count = 0;
         ASSERT_FL_OK(api, api->Manager_WebServiceUrls(native, &urls, &count));

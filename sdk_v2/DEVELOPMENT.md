@@ -13,6 +13,34 @@ If that passes, your machine is correctly configured.
 The Rust SDK uses its own Cargo workflow and is not included in this
 convenience script.
 
+## GitHub CI
+
+[SDK CI](../.github/workflows/ci.yml) runs on Linux and Windows (x64 and ARM64)
+and macOS (ARM64). Each platform builds the native SDK and C/C++ test targets
+once, publishes a smoke-tested runtime, then runs C/C++ tests in the same build
+tree. C#, Python, JavaScript, and Rust use that runtime after the native job ends,
+even if C/C++ tests fail after the upload. Windows x64 also tests .NET Framework.
+
+Open **Actions → SDK CI → Summary** for the matrix result, per-SDK test
+reports, and links to the smoke-tested runtime archives. The **SDK CI result**
+job gives branch protection one check for the whole matrix. Use **Run workflow**
+for a manual run once the workflow is on the default branch.
+
+Add platforms in the [CI matrix](../.github/workflows/ci.yml). Add SDKs as
+reusable test workflows called by [the platform workflow](../.github/workflows/test-platform.yml);
+bindings consume its native runtime artifact and publish their own test results.
+
+C/C++, C#, Python, JavaScript, and Rust run against pinned public Foundry Local
+catalog variants. Each SDK job downloads its fixtures once, before any tests,
+and reuses the same `FOUNDRY_TEST_DATA_DIR` within the job.
+
+The matrix includes the native integration suite, JavaScript's real-model GC
+test, and Rust's serial integration suites. Ranking and decision are required
+on Linux x64 for C/C++, C#, JavaScript, and Rust, and on Windows x64 for Python.
+They use pinned public CLM and KEV CPU variants. Tests that require exported
+FP32/CUDA models, separately qualified Qwen models, or external Rust services
+are opt-in.
+
 ## Prerequisites
 
 The five SDKs covered by this script (C++, C#, Python, JS/TS, Java) build on
@@ -99,9 +127,10 @@ See `pwsh ./build_and_test_all.ps1 -?` for the full parameter list.
 Model-dependent sdk_v2 tests require `FOUNDRY_TEST_DATA_DIR` to point to a
 local model cache directory.
 
-In CI, sdk_v2 pipelines pre-populate this directory from Azure Artifacts.
-For local runs, developers should populate a local cache first, then point
-`FOUNDRY_TEST_DATA_DIR` at it.
+GitHub Actions pre-populates this directory using the
+[model-fixtures action](../.github/actions/model-fixtures/action.yml), which
+lists the pinned catalog variants. For local runs, populate a local cache first,
+then point `FOUNDRY_TEST_DATA_DIR` at it.
 
 ### Local developer flow (recommended)
 
@@ -116,7 +145,7 @@ foundry model list
 # 2) Download the CPU models needed by sdk_v2 integration tests
 foundry model download qwen2.5-0.5b-instruct-generic-cpu
 foundry model download qwen3.5-0.8b-generic-cpu
-foundry model download deepseek-r1-distill-qwen-14b-generic-cpu
+foundry model download qwen3-0.6b-generic-cpu
 foundry model download openai-whisper-tiny-generic-cpu
 foundry model download qwen3-embedding-0.6b-generic-cpu
 foundry model download nemotron-speech-streaming-en-0.6b-generic-cpu
@@ -134,104 +163,12 @@ pwsh ./build_and_test_all.ps1
 The directory can have any name. What matters is that it already contains the
 model files expected by the tests you are running.
 
-### CI flow
+### Updating CI fixtures
 
-CI does not run `foundry model download ...`. Instead, pipelines fetch a fixed
-model set into `FOUNDRY_TEST_DATA_DIR` using:
-
-- `.pipelines/templates/fetch-models-from-artifacts-feed.yml`
-
-The legacy template name is retained to avoid changing its existing callers. The
-template downloads pinned Universal Packages from the project-scoped
-`AIFoundryLocal/AIFoundryLocal_PublicPackages` feed. The pipeline and feed are in
-the same Azure DevOps organization, so downloads use the pipeline identity and
-do not require an Azure service connection.
-
-Each package contains one model's `v<model-version>` directory. The template
-downloads it into the cache layout expected by the local model scanner:
-
-```text
-test-data-shared/
-└── Microsoft/
-    └── <model-alias>-<model-version>/
-        └── v<model-version>/
-            ├── genai_config.json
-            ├── inference_model.json
-            └── <model files>
-```
-
-### Updating the test models available in CI
-
-Models are published as separate Universal Packages so one model can be added or
-updated without republishing the entire test cache. Universal Package versions
-are immutable.
-
-To publish a model, first stage a complete cache alias directory. For example:
-
-```text
-C:\model-staging\qwen2.5-0.5b-instruct-generic-cpu-4\
-└── v4\
-    ├── genai_config.json
-    ├── inference_model.json
-    └── <model files>
-```
-
-The model leaf must contain `inference_model.json` with the versioned cache ID:
-
-```json
-{
-  "Name": "qwen2.5-0.5b-instruct-generic-cpu:4"
-}
-```
-
-Install the Azure DevOps CLI extension, authenticate with an identity that has
-Feed Publisher permission, and publish the alias directory:
-
-```powershell
-az extension add --name azure-devops
-az login
-
-$packageName = '<lowercase-package-name>'
-$packageVersion = '<major.minor.patch>'
-$modelDirectory = 'C:\model-staging\<cache-alias>-<model-version>'
-
-az artifacts universal publish `
-  --organization "https://dev.azure.com/aiinfra" `
-  --project "AIFoundryLocal" `
-  --scope project `
-  --feed "AIFoundryLocal_PublicPackages" `
-  --name $packageName `
-  --version $packageVersion `
-  --description "Foundry Local generic CPU test model cache" `
-  --path $modelDirectory
-```
-
-Publishing the alias directory uploads its contents, so `v4` is a top-level
-directory within the package. Do not publish the contents of `v4` directly;
-the version directory must remain present when `UniversalPackages@0` downloads
-the package into the target cache alias directory. Do not ZIP the directory.
-
-After publishing, add or update the corresponding `UniversalPackages@0` task in:
-
-- `.pipelines/templates/fetch-models-from-artifacts-feed.yml`
-
-Checklist:
-
-1. Use a stable lowercase package name for a model variant and pin an exact
-   semantic package version in the template; do not use `*`.
-2. Set `downloadDirectory` to
-   `${{ parameters.destinationPath }}/Microsoft/<cache-alias>-<model-version>`.
-3. For a new model version, stage the new `v<model-version>` directory, update
-   `inference_model.json`, publish a new package version, and update the cache
-   alias, package version, and download path in the template.
-4. To correct packaging without changing the model version, publish a new patch
-   package version (for example, `4.0.1`) and update only
-   `vstsPackageVersion`. The cache ID can remain at model version `4`.
-5. Keep at least one model per test task used across SDKs (chat, embeddings,
-  audio/ASR) so integration suites remain runnable.
-6. Validate by running `pwsh ./build_and_test_all.ps1` with
-  `FOUNDRY_TEST_DATA_DIR` set to a cache containing the same model set.
-7. Verify the package with a CI download before removing an older package entry.
+Update the exact catalog variant IDs in the
+[model-fixtures action](../.github/actions/model-fixtures/action.yml).
+Keep any SDK tests that target an exact variant in sync, and verify the
+affected suites with the same models in the local cache.
 
 ## Troubleshooting
 

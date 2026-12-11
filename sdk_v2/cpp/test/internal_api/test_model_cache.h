@@ -39,8 +39,7 @@ inline fs::path GetTestModelCacheDir() {
 }
 
 /// Returns true when running under a known CI provider.
-/// Mirrors the C# helper: TF_BUILD=True (Azure DevOps) or
-/// GITHUB_ACTIONS=true (GitHub Actions), case-insensitive.
+/// Matches CI environment flags case-insensitively, like the C# helper.
 inline bool IsRunningInCI() {
   return ToLower(SafeGetEnv("TF_BUILD")) == "true" ||
          ToLower(SafeGetEnv("GITHUB_ACTIONS")) == "true";

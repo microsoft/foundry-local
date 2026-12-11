@@ -634,8 +634,7 @@ else:
 # FRONT of /LIBPATH and /I respectively, so we use these env-var hooks to get
 # target-arch python's headers and import lib first in the search order.
 #
-# Set in CI by .pipelines/sdk_v2/templates/steps-build-python.yml when
-# targetArch=arm64; harmless when unset.
+# Set these paths when cross-compiling for ARM64.
 
 
 def _split_paths(env_value: str | None) -> list[str]:

@@ -7,11 +7,10 @@
 CI policy mirrors the C++ integration tests (see
 ``sdk_v2/cpp/test/sdk_api/shared_test_env.h``):
 
-- ``IS_CI`` is true when ``TF_BUILD=true`` (Azure DevOps) or
-  ``GITHUB_ACTIONS=true`` (GitHub Actions), case-insensitive.
+- ``IS_CI`` recognizes ``GITHUB_ACTIONS=true`` case-insensitively.
 - Tests that require a model **never download** in CI. They use a model
-  only when it is already present in the local model cache. When no
-  suitable model is cached, the test is skipped with a clear reason.
+  only when it is already present in the local model cache. Missing
+  fixtures fail when required and can be skipped otherwise.
 - Locally the same rule applies: pre-cache models with the Foundry
   Local CLI before running model-dependent tests.
 
@@ -40,6 +39,7 @@ def is_running_in_ci() -> bool:
 
 
 IS_CI: bool = is_running_in_ci()
+REQUIRE_CATALOG_FIXTURES = os.environ.get("FOUNDRY_REQUIRE_CATALOG_FIXTURES") == "true"
 
 # Required model cache path for sdk_v2 Python tests.
 FOUNDRY_TEST_DATA_DIR: str | None = os.environ.get("FOUNDRY_TEST_DATA_DIR") or None
@@ -232,11 +232,15 @@ def _model_fixture_or_skip(manager, task: str, role: str, *, load: bool, name_su
             f"In CI: pre-stage one in FOUNDRY_TEST_DATA_DIR. "
             f"Locally: run 'foundry model download <alias>' first."
         )
+        if REQUIRE_CATALOG_FIXTURES:
+            pytest.fail(reason)
         pytest.skip(reason)
     if load:
         try:
             model.load()
         except FoundryLocalException as e:
+            if REQUIRE_CATALOG_FIXTURES:
+                raise
             pytest.skip(f"Could not load {role} model {model.alias!r}: {e}")
     return model
 
@@ -254,6 +258,17 @@ def _register_staged_model(catalog, directory: str, model_id: str, task: str):
     with ModelInfoBuilder() as metadata:
         metadata.set_string_property("task", task)
         return catalog.register_model(package, model_id, metadata)
+
+
+def _get_required_catalog_model(manager, environment: str):
+    model_id = os.environ.get(environment)
+    if not model_id:
+        return None
+    model = manager.catalog.get_model_variant(model_id)
+    if model is None or not model.is_cached:
+        pytest.fail(f"Required catalog variant {model_id!r} is not cached.")
+    model.load()
+    return model
 
 
 # Pinned chat model for deterministic streaming/content assertions. Matches the
@@ -277,7 +292,11 @@ def chat_model(manager):
             pinned.load()
             return pinned
         except FoundryLocalException as e:
+            if REQUIRE_CATALOG_FIXTURES:
+                raise
             pytest.skip(f"Could not load pinned chat model {_PINNED_CHAT_MODEL_ID!r}: {e}")
+    if REQUIRE_CATALOG_FIXTURES:
+        pytest.fail(f"Required catalog variant {_PINNED_CHAT_MODEL_ID!r} is not cached.")
 
     return _model_fixture_or_skip(manager, "chat-completion", "chat", load=True)
 
@@ -292,6 +311,9 @@ def embedding_model(manager):
 def ranking_model(manager):
     """Smallest cached and explicitly loaded ranking model."""
     from foundry_local_sdk import CatalogType
+
+    if (model := _get_required_catalog_model(manager, "FOUNDRY_TEST_CLM_MODEL")) is not None:
+        return model
 
     catalog = manager.get_catalog(CatalogType.LOCAL)
     model = _find_smallest_cached_model_for_task(
@@ -314,6 +336,9 @@ def ranking_model(manager):
 def decision_model(manager):
     """Smallest cached and explicitly loaded decision model."""
     from foundry_local_sdk import CatalogType
+
+    if (model := _get_required_catalog_model(manager, "FOUNDRY_TEST_KEV_MODEL")) is not None:
+        return model
 
     catalog = manager.get_catalog(CatalogType.LOCAL)
     model = _find_smallest_cached_model_for_task(

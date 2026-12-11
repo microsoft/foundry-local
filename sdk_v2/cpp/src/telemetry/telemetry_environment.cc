@@ -21,7 +21,7 @@ namespace {
 // list there changes — telemetry behavior in CI must match across stacks.
 constexpr std::array<const char*, 13> kCiEnvironmentVariableNames = {
     "CI",                                  // Generic CI flag used by many providers
-    "TF_BUILD",                            // Azure Pipelines
+    "TF_BUILD",
     "GITHUB_ACTIONS",                      // GitHub Actions
     "GITLAB_CI",                           // GitLab CI
     "CIRCLECI",                            // CircleCI
@@ -32,7 +32,7 @@ constexpr std::array<const char*, 13> kCiEnvironmentVariableNames = {
     "TEAMCITY_VERSION",                    // TeamCity
     "APPVEYOR",                            // AppVeyor
     "BITBUCKET_BUILD_NUMBER",              // Bitbucket Pipelines
-    "SYSTEM_TEAMFOUNDATIONCOLLECTIONURI",  // Azure DevOps
+    "SYSTEM_TEAMFOUNDATIONCOLLECTIONURI",
 };
 
 bool EqualsIgnoreCase(std::string_view a, std::string_view b) {

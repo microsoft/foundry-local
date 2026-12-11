@@ -17,7 +17,7 @@ internal sealed class NonGenerativeIntegrationTests
     [Test]
     public async Task RankingModel_ExplicitLifecycleRoundTrips()
     {
-        var model = await GetRequiredModelAsync("clm-v0.1-8b-mixed-generic-cpu:2");
+        var model = await GetRequiredModelAsync("FOUNDRY_TEST_CLM_MODEL", "clm-v0.1-8b-mixed-generic-cpu:2");
         await model.LoadAsync();
         await Assert.That(await model.IsLoadedAsync()).IsTrue();
         try
@@ -50,7 +50,7 @@ internal sealed class NonGenerativeIntegrationTests
     [Test]
     public async Task DecisionModel_ExplicitLifecycleRoundTrips()
     {
-        var model = await GetRequiredModelAsync("kev-0.8b-mixed-generic-cpu:2");
+        var model = await GetRequiredModelAsync("FOUNDRY_TEST_KEV_MODEL", "kev-0.8b-mixed-generic-cpu:2");
         await model.LoadAsync();
         await Assert.That(await model.IsLoadedAsync()).IsTrue();
         try
@@ -102,8 +102,21 @@ internal sealed class NonGenerativeIntegrationTests
         await Assert.That(() => new DecisionSession(model)).Throws<FoundryLocalException>();
     }
 
-    private static async Task<IModel> GetRequiredModelAsync(string modelId)
+    private static async Task<IModel> GetRequiredModelAsync(string environment, string modelId)
     {
+        var catalogId = Environment.GetEnvironmentVariable(environment);
+        if (!string.IsNullOrEmpty(catalogId))
+        {
+            var publicCatalog = await FoundryLocalManager.Instance.GetCatalogAsync();
+            var cached = await publicCatalog.GetModelVariantAsync(catalogId);
+            if (cached == null || !await cached.IsCachedAsync())
+            {
+                throw new InvalidOperationException($"Required catalog variant '{catalogId}' is not cached.");
+            }
+
+            return cached;
+        }
+
         var catalog = await FoundryLocalManager.Instance.GetCatalogAsync(CatalogType.Local);
         var model = await catalog.GetModelVariantAsync(modelId);
         if (model != null)

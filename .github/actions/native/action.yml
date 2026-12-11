@@ -1,0 +1,24 @@
+name: Download native runtime
+description: Extract the native runtime from the current CI run
+inputs:
+  rid:
+    description: Runtime identifier of the native build
+    required: true
+outputs:
+  path:
+    description: Directory containing the native runtime
+    value: ${{ steps.extract.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: native-${{ inputs.rid }}
+        path: ${{ runner.temp }}
+    - id: extract
+      shell: pwsh
+      run: |
+        $path = (New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/native").FullName
+        tar -xf "$env:RUNNER_TEMP/native.tar" -C $path
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        "path=$path" >> $env:GITHUB_OUTPUT

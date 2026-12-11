@@ -1,8 +1,6 @@
 """Package version.
 
-The version is single-sourced from ``pyproject.toml``'s ``[project] version``,
-which the release pipeline stamps from ``version-info/pyVersion.txt``. Nothing
-here needs updating on a version bump.
+The version is single-sourced from ``pyproject.toml``'s ``[project] version``.
 
 For an installed wheel we read the metadata recorded at build time. When running
 straight from a source checkout (no dist-info, e.g. ``PYTHONPATH=src``) we fall

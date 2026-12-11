@@ -262,9 +262,8 @@ fn download_and_extract(
             // Integrity guard: a "successful" download must actually yield the
             // expected native binary (the archive opened as a valid zip and the
             // expected file landed on disk). Cryptographic SHA-512 verification
-            // against the feed's published packageHash is feed-specific — the
-            // registration layout differs between nuget.org and the Azure DevOps
-            // feed — and is left as future hardening.
+            // against the published packageHash is not performed because package
+            // registration layouts differ across feeds.
             Ok(files) => {
                 let stage_result = http_extract::stage_files(&files, out_dir);
                 http_extract::cleanup_dir(&staging_dir);

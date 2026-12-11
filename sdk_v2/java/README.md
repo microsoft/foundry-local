@@ -31,20 +31,7 @@ The build produces:
 - `target/foundry-local-sdk-0.1.0-preview.2-SNAPSHOT.jar`
 - `target/foundry-local-sdk-0.1.0-preview.2-SNAPSHOT-sources.jar`
 
-`verify` also runs SpotBugs and fails on actionable findings. The packaging
-pipeline compiles a clean Maven consumer against the staged POM and JAR.
-
-All five platform build/test jobs and the Maven bundle job share
-`.pipelines/templates/steps-bootstrap-maven.yml`. It downloads the pinned
-`maven-zip` 3.9.9 Universal Package from `Lotus` and verifies the Maven archive's
-SHA-512 checksum. The bootstrap also creates a job-local Maven settings file
-that mirrors all dependency and plugin repositories through the org-scoped
-`Lotus` Maven feed. The pipeline's Build Service identity needs feed Reader
-permission for cached packages, or Feed and Upstream Reader (Collaborator) to
-save packages from upstream.
-All build/test, packaging, and packaged-consumer Maven invocations use this
-settings file and receive the job token through their environment; the
-settings file references the token without storing it.
+`mvn verify` also runs SpotBugs and fails on actionable findings.
 
 Override `revision` when producing an immutable release:
 

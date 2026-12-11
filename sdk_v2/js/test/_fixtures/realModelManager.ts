@@ -6,7 +6,7 @@
 // env var is not set, tests must skip via `describe.skipIf(!haveTestModelCache)`
 // rather than fail.
 //
-// CI policy: if running under CI (TF_BUILD or CI env var) AND the selected
+// CI policy: if running under CI and the selected
 // model is not already on-disk in the cache, tests skip instead of triggering
 // a multi-gigabyte download. Local devs implicitly opt into downloads simply
 // by setting FOUNDRY_TEST_DATA_DIR.
@@ -169,8 +169,8 @@ async function registerStagedModel(
     { task: "automatic-speech-recognition", modelId: "openai-whisper-tiny-generic-cpu:4" },
     { task: "automatic-speech-recognition", modelId: "nemotron-speech-streaming-en-0.6b-generic-cpu:3" },
     { task: "embeddings", modelId: "qwen3-embedding-0.6b-generic-cpu:1" },
-    { task: "ranking", modelId: "clm-v0.1-8b-mixed-generic-cpu:2" },
-    { task: "decision", modelId: "kev-0.8b-mixed-generic-cpu:2" },
+    { task: "ranking", modelId: process.env.FOUNDRY_TEST_CLM_MODEL ?? "clm-v0.1-8b-mixed-generic-cpu:2" },
+    { task: "decision", modelId: process.env.FOUNDRY_TEST_KEV_MODEL ?? "kev-0.8b-mixed-generic-cpu:2" },
   ].filter((entry) => entry.task === task);
   const packageInfo = packages.find((entry) => entry.modelId.startsWith(namePreference)) ?? packages[0];
   if (packageInfo === undefined) return undefined;

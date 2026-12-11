@@ -147,9 +147,14 @@ TEST(NonGenerativeSdkTest, RequiredKevPackageRunsFromSharedCache) {
   const auto test_data = fl::test::SafeGetEnv("FOUNDRY_TEST_DATA_DIR");
   ASSERT_FALSE(test_data.empty())
       << "FOUNDRY_TEST_DATA_DIR is required for this real-model test";
-  const auto package =
-      std::filesystem::path(test_data) / "Microsoft" /
-      "kev-0.8b-mixed-generic-cpu-2" / "v2";
+  const auto catalog_id = fl::test::SafeGetEnv("FOUNDRY_TEST_KEV_MODEL");
+  const auto model_id = catalog_id.empty() ? "kev-0.8b-mixed-generic-cpu:2" : catalog_id;
+  auto directory = model_id;
+  const auto separator = directory.rfind(':');
+  ASSERT_NE(separator, std::string::npos) << "Expected a versioned model ID: " << model_id;
+  directory[separator] = '-';
+  const auto package = std::filesystem::path(test_data) / "Microsoft" / directory /
+                       ("v" + model_id.substr(separator + 1));
   if (!std::filesystem::is_directory(package)) {
     FAIL() << "required KEV package is missing: " << package;
   }
@@ -168,8 +173,7 @@ TEST(NonGenerativeSdkTest, RequiredKevPackageRunsFromSharedCache) {
     foundry_local::ModelInfo metadata;
     metadata.SetStringProperty(FOUNDRY_LOCAL_MODEL_PROP_TASK_STR,
                                "decision");
-    auto model = catalog.RegisterModel(
-        package.string(), "kev-0.8b-mixed-generic-cpu:2", metadata);
+    auto model = catalog.RegisterModel(package.string(), model_id, metadata);
     model->Load();
     EXPECT_TRUE(model->IsLoaded());
     {
@@ -200,9 +204,14 @@ TEST(NonGenerativeSdkTest, RequiredClmPackageRunsFromSharedCache) {
   const auto test_data = fl::test::SafeGetEnv("FOUNDRY_TEST_DATA_DIR");
   ASSERT_FALSE(test_data.empty())
       << "FOUNDRY_TEST_DATA_DIR is required for this real-model test";
-  const auto package =
-      std::filesystem::path(test_data) / "Microsoft" /
-      "clm-v0.1-8b-mixed-generic-cpu-2" / "v2";
+  const auto catalog_id = fl::test::SafeGetEnv("FOUNDRY_TEST_CLM_MODEL");
+  const auto model_id = catalog_id.empty() ? "clm-v0.1-8b-mixed-generic-cpu:2" : catalog_id;
+  auto directory = model_id;
+  const auto separator = directory.rfind(':');
+  ASSERT_NE(separator, std::string::npos) << "Expected a versioned model ID: " << model_id;
+  directory[separator] = '-';
+  const auto package = std::filesystem::path(test_data) / "Microsoft" / directory /
+                       ("v" + model_id.substr(separator + 1));
   if (!std::filesystem::is_directory(package))
     FAIL() << "required CLM package is missing: " << package;
 
@@ -220,8 +229,7 @@ TEST(NonGenerativeSdkTest, RequiredClmPackageRunsFromSharedCache) {
     foundry_local::ModelInfo metadata;
     metadata.SetStringProperty(FOUNDRY_LOCAL_MODEL_PROP_TASK_STR,
                                "ranking");
-    auto model = catalog.RegisterModel(
-        package.string(), "clm-v0.1-8b-mixed-generic-cpu:2", metadata);
+    auto model = catalog.RegisterModel(package.string(), model_id, metadata);
     model->Load();
     EXPECT_TRUE(model->IsLoaded());
     {

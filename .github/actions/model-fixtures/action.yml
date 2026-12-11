@@ -1,0 +1,80 @@
+name: Provision catalog model fixtures
+description: Stage pinned public model variants once in this job's SDK cache
+inputs:
+  native-dir:
+    description: Directory containing the native runtime and dependency probe
+    required: true
+  native-tests:
+    description: Also stage the native suite's BYOM, reasoning, and vision models
+    default: 'false'
+  vision:
+    description: Stage the vision model for C# integration tests
+    default: 'false'
+  predictive:
+    description: Also stage the required ranking and decision models
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      env:
+        NATIVE_DIR: ${{ inputs.native-dir }}
+        NATIVE_TESTS: ${{ inputs.native-tests }}
+        VISION: ${{ inputs.vision }}
+        PREDICTIVE: ${{ inputs.predictive }}
+      run: |
+        $probe = 'sdk-dependency-probe'
+        if ($IsWindows) {
+          $probe += '.exe'
+          $library = 'foundry_local.dll'
+        } elseif ($IsMacOS) {
+          $library = 'libfoundry_local.dylib'
+          $env:DYLD_LIBRARY_PATH = $env:NATIVE_DIR
+          $env:ORT_LIB_PATH = Join-Path $env:NATIVE_DIR 'libonnxruntime.1.dylib'
+        } else {
+          $library = 'libfoundry_local.so'
+          $env:LD_LIBRARY_PATH = $env:NATIVE_DIR
+          $env:ORT_LIB_PATH = Join-Path $env:NATIVE_DIR 'libonnxruntime.so.1'
+          if (!(Test-Path -LiteralPath $env:ORT_LIB_PATH)) {
+            $env:ORT_LIB_PATH = Join-Path $env:NATIVE_DIR 'libonnxruntime.so'
+          }
+        }
+
+        $homeDir = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "model-fixtures-$([guid]::NewGuid())")).FullName
+        $embedding = 'qwen3-embedding-0.6b-generic-cpu:1'
+        $models = @(
+          'qwen2.5-0.5b-instruct-generic-cpu:4'
+          'openai-whisper-tiny-generic-cpu:4'
+          'nemotron-speech-streaming-en-0.6b-generic-cpu:3'
+          $embedding
+        )
+        if ($env:NATIVE_TESTS -eq 'true' -or $env:VISION -eq 'true') { $models += 'qwen3.5-0.8b-generic-cpu:2' }
+        if ($env:NATIVE_TESTS -eq 'true') {
+          $models += 'qwen3-0.6b-generic-cpu:4', 'qwen2.5-coder-0.5b-instruct-generic-cpu:3'
+        }
+        $clm = 'clm-v0.1-8b-generic-cpu:2'
+        $kev = 'kev-0.8b-generic-cpu:2'
+        if ($env:PREDICTIVE -eq 'true') { $models += $clm, $kev }
+
+        $cache = Join-Path $homeDir models
+        '### Catalog model fixtures', '', '| Variant | Status |', '| --- | --- |' >> $env:GITHUB_STEP_SUMMARY
+        foreach ($id in $models) {
+          Write-Host "::group::Stage $id"
+          try {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              & (Join-Path $env:NATIVE_DIR $probe) (Join-Path $env:NATIVE_DIR $library) $homeDir --ensure-model $id
+              if ($LASTEXITCODE -eq 0) { break }
+              if ($attempt -eq 3) { throw "Could not stage required catalog variant $id" }
+              Start-Sleep -Seconds (5 * $attempt)
+            }
+            ('| `{0}` | Ready |' -f $id) >> $env:GITHUB_STEP_SUMMARY
+          } finally {
+            Write-Host '::endgroup::'
+          }
+        }
+        "FOUNDRY_TEST_DATA_DIR=$cache", 'FOUNDRY_REQUIRE_CATALOG_FIXTURES=true' >> $env:GITHUB_ENV
+        if ($env:NATIVE_TESTS -eq 'true') { "FOUNDRY_TEST_EMBEDDING_MODEL=$embedding" >> $env:GITHUB_ENV }
+        if ($env:PREDICTIVE -eq 'true') {
+          "FOUNDRY_TEST_CLM_MODEL=$clm", "FOUNDRY_TEST_KEV_MODEL=$kev",
+            'FOUNDRY_REQUIRE_NON_GENERATIVE_MODELS=true' >> $env:GITHUB_ENV
+        }
