@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -64,7 +65,12 @@ class HostLifetime {
     bool stopping_http_ = false;
   };
 
-  explicit HostLifetime(TimePoint startup_deadline);
+  using Clock = std::function<TimePoint()>;
+
+  // Callers that only hold the controller (such as HTTP admission) sample time via Now(), so every observation shares
+  // the clock that produced startup_deadline. Mixing clocks lets the larger-valued one pin the clamped latest
+  // observation, so deadlines driven by the other clock never expire.
+  explicit HostLifetime(TimePoint startup_deadline, Clock clock = {});
   ~HostLifetime();
 
   HostLifetime(const HostLifetime&) = delete;
@@ -90,10 +96,14 @@ class HostLifetime {
   // Untimed guard destruction starts grace at the next observation, never before work actually completes.
   [[nodiscard]] Snapshot Poll(TimePoint now);
 
+  // Current time from the controller's clock; defaults to std::chrono::steady_clock.
+  [[nodiscard]] TimePoint Now() const;
+
  private:
   WorkGuard TryAdmitWork(std::optional<OwnerId> owner, TimePoint now, bool stopping_http = false);
 
   const std::shared_ptr<SharedState> state_;
+  const Clock clock_;
 };
 
 }  // namespace fl::hosting

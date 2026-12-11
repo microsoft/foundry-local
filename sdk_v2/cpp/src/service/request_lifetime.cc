@@ -20,7 +20,7 @@ class SharedHostHandler final : public HttpRequestHandler {
       : handler_(std::move(handler)), lifetime_(std::move(lifetime)) {}
 
   std::shared_ptr<OutgoingResponse> handle(const std::shared_ptr<IncomingRequest>& request) override {
-    auto admission = lifetime_->TryAdmitHttpWork(std::chrono::steady_clock::now());
+    auto admission = lifetime_->TryAdmitHttpWork(lifetime_->Now());
     if (!admission) {
       return ErrorResponse(Status::CODE_503, "Shared host has no active sponsoring SDK manager or is stopping HTTP");
     }

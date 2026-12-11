@@ -82,7 +82,7 @@ Json ManagerDispatcher::Execute(SdkConnection::IncomingCall& call, std::optional
     }
     case Operation::WebServiceStop: {
       std::lock_guard lock(web_mutex_);
-      auto stop = owner ? lifetime_.TryAdmitWebServiceStop(*owner, std::chrono::steady_clock::now())
+      auto stop = owner ? lifetime_.TryAdmitWebServiceStop(*owner, lifetime_.Now())
                         : HostLifetime::WorkGuard{};
       if (!stop) {
         FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "shared web service is busy with other owners or HTTP work");

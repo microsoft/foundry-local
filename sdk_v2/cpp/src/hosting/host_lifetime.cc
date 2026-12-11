@@ -43,7 +43,9 @@ struct HostLifetime::SharedState {
   TimePoint latest_observation = TimePoint::min();
 };
 
-HostLifetime::HostLifetime(TimePoint startup_deadline) : state_(std::make_shared<SharedState>(startup_deadline)) {}
+HostLifetime::HostLifetime(TimePoint startup_deadline, Clock clock)
+    : state_(std::make_shared<SharedState>(startup_deadline)),
+      clock_(clock ? std::move(clock) : Clock([] { return std::chrono::steady_clock::now(); })) {}
 
 HostLifetime::~HostLifetime() = default;
 
@@ -135,6 +137,8 @@ HostLifetime::Snapshot HostLifetime::Poll(TimePoint now) {
       .deadline = state_->deadline,
   };
 }
+
+HostLifetime::TimePoint HostLifetime::Now() const { return clock_(); }
 
 HostLifetime::WorkGuard::WorkGuard(std::shared_ptr<SharedState> state, std::optional<OwnerId> owner,
                                    bool stopping_http) noexcept
