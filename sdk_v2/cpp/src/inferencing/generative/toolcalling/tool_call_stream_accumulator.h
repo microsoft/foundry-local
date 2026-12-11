@@ -49,17 +49,21 @@ class ToolCallStreamAccumulator {
     std::string error;
   };
 
+  enum class PayloadFraming { kJson, kQwenXmlOrJson };
+
   ToolCallStreamAccumulator(std::string start_marker, std::string end_marker,
                             std::string tools_json = {},
                             std::string reasoning_end_marker = {},
                             ToolCallPayloadParser payload_parser = {},
-                            bool canonical_json_payload = false)
+                            bool canonical_json_payload = false,
+                            PayloadFraming framing = PayloadFraming::kJson)
       : start_marker_(std::move(start_marker)),
         end_marker_(std::move(end_marker)),
         tools_json_(std::move(tools_json)),
         reasoning_end_marker_(std::move(reasoning_end_marker)),
         payload_parser_(std::move(payload_parser)),
-        canonical_json_payload_(canonical_json_payload) {}
+        canonical_json_payload_(canonical_json_payload),
+        framing_(framing) {}
 
   /// Feed a chunk into the accumulator. Returns ordered visible-text and completed-tool-call events.
   Output Push(const std::string& chunk) {
@@ -95,6 +99,13 @@ class ToolCallStreamAccumulator {
       Drain(out, /*flushing=*/false);
     }
 
+    return out;
+  }
+
+  /// Publish non-boundary text while still tracking Markdown fences across token fragments.
+  Output PushLiteral(std::string text) {
+    Output out;
+    EmitVisible(out, std::move(text));
     return out;
   }
 
@@ -183,21 +194,25 @@ class ToolCallStreamAccumulator {
   bool HasCompleteTokenOwnedEnvelope() const noexcept { return owned_after_payload_; }
 
   /// Check published boundary identity before byte buffering can erase token provenance.
-  Output ObserveTokenBoundaries(std::string_view chunk, bool owns_start, bool owns_end,
-                                bool json_string_payload = true) {
+  Output ObserveTokenBoundaries(std::string_view chunk, bool owns_start, bool owns_end) {
     Output out;
     if (selected_payload_malformed_) {
       return out;
     }
 
     if (!owned_inside_payload_ && owns_start) {
+      if (markdown_fence_tracker_.InsideFence()) {
+        return out;
+      }
       owned_inside_payload_ = true;
       owned_after_payload_ = false;
+      owned_body_ = InitialBodyFraming();
+      owned_json_string_ = {};
       owned_boundary_prefix_.clear();
       return out;
     }
 
-    if (owned_inside_payload_ && (!json_string_payload || !owned_inside_string_) && owns_end) {
+    if (owned_inside_payload_ && !owned_json_string_.inside && owns_end) {
       owned_inside_payload_ = false;
       owned_after_payload_ = true;
       owned_boundary_prefix_.clear();
@@ -206,25 +221,16 @@ class ToolCallStreamAccumulator {
 
     for (const auto byte : chunk) {
       if (owned_inside_payload_) {
-        if (json_string_payload && owned_inside_string_) {
-          if (owned_escaped_) {
-            owned_escaped_ = false;
-          } else if (byte == '\\') {
-            owned_escaped_ = true;
-          } else if (byte == '"') {
-            owned_inside_string_ = false;
-          }
-          continue;
+        if (owned_body_ == BodyFraming::kUndetermined && kWhitespace.find(byte) == std::string_view::npos) {
+          owned_body_ = DetectBodyFraming(byte);
         }
-
-        if (json_string_payload && byte == '"') {
-          owned_inside_string_ = true;
+        if (owned_body_ == BodyFraming::kJson && owned_json_string_.Consume(byte)) {
           owned_boundary_prefix_.clear();
           continue;
         }
       } else if (!owned_after_payload_) {
         break;
-      } else if (owned_boundary_prefix_.empty() && std::string_view(" \t\r\n").find(byte) != std::string_view::npos) {
+      } else if (owned_boundary_prefix_.empty() && kWhitespace.find(byte) != std::string_view::npos) {
         continue;
       }
 
@@ -247,12 +253,44 @@ class ToolCallStreamAccumulator {
   }
 
  private:
+  enum class BodyFraming { kUndetermined, kJson, kXml };
+
+  struct JsonStringState {
+    bool inside = false;
+    bool escaped = false;
+
+    bool Consume(char byte) {
+      if (inside) {
+        if (escaped) {
+          escaped = false;
+        } else if (byte == '\\') {
+          escaped = true;
+        } else if (byte == '"') {
+          inside = false;
+        }
+        return true;
+      }
+
+      inside = byte == '"';
+      return inside;
+    }
+  };
+
+  static constexpr std::string_view kWhitespace = " \t\r\n";
   static constexpr size_t kSelectedPayloadBufferLimit = 64 * 1024;
   bool owned_inside_payload_ = false;
   bool owned_after_payload_ = false;
-  bool owned_inside_string_ = false;
-  bool owned_escaped_ = false;
+  BodyFraming owned_body_ = BodyFraming::kJson;
+  JsonStringState owned_json_string_;
   std::string owned_boundary_prefix_;
+
+  BodyFraming InitialBodyFraming() const noexcept {
+    return framing_ == PayloadFraming::kQwenXmlOrJson ? BodyFraming::kUndetermined : BodyFraming::kJson;
+  }
+
+  static BodyFraming DetectBodyFraming(char first_byte) noexcept {
+    return first_byte == '{' ? BodyFraming::kJson : BodyFraming::kXml;
+  }
 
   size_t SelectedPayloadBufferLimit() const noexcept {
     return canonical_json_payload_ ? ToolCallPlan::kMaxBatchBytes : kSelectedPayloadBufferLimit;
@@ -434,7 +472,17 @@ class ToolCallStreamAccumulator {
 
     while (selected_payload_scan_position_ < tool_call_buffer_.size()) {
       if (selected_payload_boundary_state_ == SelectedPayloadBoundaryState::kSearchingForEnd) {
-        if (canonical_json_payload_) {
+        if (selected_body_ == BodyFraming::kUndetermined) {
+          const auto start = tool_call_buffer_.find_first_not_of(kWhitespace, selected_payload_scan_position_);
+          if (start == std::string::npos) {
+            selected_payload_scan_position_ = tool_call_buffer_.size();
+            return false;
+          }
+
+          selected_body_ = DetectBodyFraming(tool_call_buffer_[start]);
+          selected_payload_scan_position_ = start;
+        }
+        if (canonical_json_payload_ && selected_body_ == BodyFraming::kJson) {
           if (!AdvanceJsonPayloadBoundaryScan()) {
             return false;
           }
@@ -478,6 +526,7 @@ class ToolCallStreamAccumulator {
       if (selected_payload_start_match_size_ == start_marker_.size()) {
         selected_payload_boundary_state_ = SelectedPayloadBoundaryState::kSearchingForEnd;
         selected_payload_start_match_size_ = 0;
+        selected_body_ = InitialBodyFraming();
       }
     }
 
@@ -487,17 +536,7 @@ class ToolCallStreamAccumulator {
   bool AdvanceJsonPayloadBoundaryScan() {
     while (selected_payload_scan_position_ < tool_call_buffer_.size()) {
       const auto byte = tool_call_buffer_[selected_payload_scan_position_];
-      if (selected_json_inside_string_) {
-        if (selected_json_escaped_) {
-          selected_json_escaped_ = false;
-        } else if (byte == '\\') {
-          selected_json_escaped_ = true;
-        } else if (byte == '"') {
-          selected_json_inside_string_ = false;
-        }
-      } else if (byte == '"') {
-        selected_json_inside_string_ = true;
-      } else if (byte == end_marker_.front()) {
+      if (!selected_json_string_.Consume(byte) && byte == end_marker_.front()) {
         const auto tail = std::string_view(tool_call_buffer_).substr(selected_payload_scan_position_);
         if (tail.starts_with(end_marker_)) {
           selected_payload_scan_position_ += end_marker_.size();
@@ -569,9 +608,9 @@ class ToolCallStreamAccumulator {
     selected_payload_boundary_state_ = SelectedPayloadBoundaryState::kSearchingForEnd;
     selected_payload_scan_position_ = start_marker_.size();
     selected_payload_start_match_size_ = 0;
+    selected_body_ = InitialBodyFraming();
     selected_payload_lookahead_position_ = 0;
-    selected_json_inside_string_ = false;
-    selected_json_escaped_ = false;
+    selected_json_string_ = {};
   }
 
   bool EmitParsedBlock(Output& out, const std::string& block) const {
@@ -817,8 +856,9 @@ class ToolCallStreamAccumulator {
   std::string reasoning_end_marker_;
   ToolCallPayloadParser payload_parser_;
   bool canonical_json_payload_ = false;
-  bool selected_json_inside_string_ = false;
-  bool selected_json_escaped_ = false;
+  PayloadFraming framing_;
+  BodyFraming selected_body_ = BodyFraming::kJson;
+  JsonStringState selected_json_string_;
   std::string buffer_;            // pending bytes from Push() that haven't yet been routed
   std::string tool_call_buffer_;  // accumulated bytes of the in-progress tool-call block (incl. start marker)
   bool inside_tool_call_ = false;

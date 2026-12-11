@@ -88,9 +88,11 @@ struct ToolCallContext {
   bool qualified_native_tool_calls = false;
   bool native_qwen_xml_tool_calls = false;
   bool native_tagged_json_tool_calls = false;
+  std::vector<std::string> native_json_only_tools;
   bool native_tool_history = false;
   std::shared_ptr<const ToolCallPlan> tool_plan;
   std::optional<std::string> tool_body_grammar;
+  bool native_json_retry = false;
   std::string automatic_retry_instruction;
   bool fenced_tool_call_output = false;
 
@@ -181,9 +183,17 @@ struct ToolCallContext {
   }
 
   bool UsesAssistantTextFraming() const {
-    return !harmony && tool_plan && text_output && tool_output &&
-           !native_qwen_xml_tool_calls && !native_tagged_json_tool_calls &&
+    return !harmony && tool_plan && text_output && tool_output && !UsesNativeQwenToolCalls() &&
            !HasAnyExplicitGuidance() && !ActiveRawEnvelope();
+  }
+
+  bool UsesNativeQwenToolCalls() const {
+    return native_qwen_xml_tool_calls || native_tagged_json_tool_calls;
+  }
+
+  bool HasDistinctToolBoundaryTokens() const {
+    return tool_call_start_token_id && tool_call_end_token_id && *tool_call_start_token_id >= 0 &&
+           *tool_call_end_token_id >= 0 && tool_call_start_token_id != tool_call_end_token_id;
   }
 
   /// Whether any tools were provided in the request.
@@ -203,6 +213,7 @@ struct ToolCallContext {
            qualified_native_tool_calls == other.qualified_native_tool_calls &&
            native_qwen_xml_tool_calls == other.native_qwen_xml_tool_calls &&
            native_tagged_json_tool_calls == other.native_tagged_json_tool_calls &&
+           native_json_only_tools == other.native_json_only_tools &&
            tool_body_grammar == other.tool_body_grammar &&
            automatic_retry_instruction == other.automatic_retry_instruction &&
            fenced_tool_call_output == other.fenced_tool_call_output;

@@ -38,6 +38,10 @@ bool CanDecodeQwenXmlToolSchemas(
     const std::string& tools_json,
     const std::unordered_map<std::string, ToolKind>& tool_kinds);
 
+/// Sorted names that require the lossless JSON dialect in an otherwise native XML offer.
+std::vector<std::string> QwenXmlIncompatibleTools(
+    const std::string& tools_json, const std::unordered_map<std::string, ToolKind>& tool_kinds);
+
 /// Creates the parser for Qwen templates that emit a JSON object inside <tool_call> markers.
 /// A single unmatched trailing object close is repaired because released Qwen models may emit it;
 /// the repaired call still requires an exact declared tool and complete schema validation.

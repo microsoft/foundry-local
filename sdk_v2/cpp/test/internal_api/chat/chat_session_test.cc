@@ -2419,31 +2419,27 @@ TEST_F(QwenNativeProductionIntegrationTest, NativeSchemaRefusalSelectsSupportedF
       const bool native = CanDecodeQwenXmlToolSchemas(tools, {{"lookup", ToolKind::kFunction}});
       const auto guidance = model->GetChatEngine() ? model->GetChatEngine()->SupportsGuidance()
                                                    : std::optional<bool>{true};
+      const bool tagged_fallback = !native && guidance != true;
       int dispatched = 0;
       ChatSession session(
           catalog, *model, *logger_, telemetry_, {},
           [&](const auto& messages, const auto& options, auto& instance, const auto& context, bool retry) {
             ++dispatched;
             EXPECT_EQ(dispatched, 1);
-            EXPECT_EQ(context.guidance_disabled, native);
+            EXPECT_EQ(context.guidance_disabled, native || tagged_fallback);
             EXPECT_FALSE(context.native_tagged_json_tool_calls);
-            EXPECT_EQ(context.native_qwen_xml_tool_calls, native);
+            EXPECT_EQ(context.native_qwen_xml_tool_calls, native || tagged_fallback);
             EXPECT_FALSE(context.HasAnyExplicitGuidance());
-            const auto wire = native
-                                  ? "<tool_call>\n<function=lookup>\n<parameter=city>\nParis\n"
-                                    "</parameter>\n</function>\n</tool_call>"
+            const auto wire =
+                native ? "<tool_call>\n<function=lookup>\n<parameter=city>\nParis\n"
+                         "</parameter>\n</function>\n</tool_call>"
+                : tagged_fallback ? R"(<tool_call>{"name":"lookup","arguments":{"city":"Paris"}}</tool_call>)"
                                   : R"(<tool_call>[{"name":"lookup","parameters":{"city":"Paris"}}]</tool_call>)";
             return OutputFactory(wire)(messages, options, instance, context, retry);
           });
       session.AddToolDefinition({"lookup", "Lookup a city.", schema, ToolKind::kFunction});
       auto request = MakeStatefulRequest("Look up Paris.");
       Response response;
-      if (!native && guidance != true) {
-        EXPECT_THROW(session.ProcessRequest(request, response), fl::Exception);
-        EXPECT_EQ(dispatched, 0);
-        EXPECT_TRUE(Calls(response).empty());
-        continue;
-      }
       session.ProcessRequest(request, response);
       ASSERT_EQ(Calls(response).size(), 1u);
       EXPECT_EQ(Calls(response)[0]->arguments, R"({"city":"Paris"})");
@@ -2452,7 +2448,7 @@ TEST_F(QwenNativeProductionIntegrationTest, NativeSchemaRefusalSelectsSupportedF
   }
 }
 
-TEST_F(QwenNativeProductionIntegrationTest, BoundedNativeRecoveryPreservesPrefixWithoutRequestingGuidance) {
+TEST_F(QwenNativeProductionIntegrationTest, BoundedNativeRecoveryPreservesPrefixAndUsesAvailableGuidance) {
   for (auto* model : qualified_models_) {
     auto catalog = MakeCatalogModel(true);
     int attempts = 0;
@@ -2461,7 +2457,8 @@ TEST_F(QwenNativeProductionIntegrationTest, BoundedNativeRecoveryPreservesPrefix
         [&](const auto& messages, const auto& options, auto& instance, const auto& context, bool retry) {
           const int attempt = attempts++;
           EXPECT_LT(attempt, 2);
-          EXPECT_TRUE(context.guidance_disabled);
+          EXPECT_EQ(ResolveTurnGuidanceOptions(context, /*prompt_opens_reasoning=*/false).has_value(),
+                    attempt == 1 && context.backend_supports_guidance != false);
           EXPECT_FALSE(context.HasAnyExplicitGuidance());
           EXPECT_EQ(context.native_qwen_xml_tool_calls, attempt == 0);
           EXPECT_EQ(context.native_tagged_json_tool_calls, attempt == 1);
