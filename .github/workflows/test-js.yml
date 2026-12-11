@@ -18,7 +18,7 @@ jobs:
     defaults:
       run:
         shell: pwsh
-        working-directory: sdk_v2/js
+        working-directory: sdk/js
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,4 +90,4 @@ jobs:
           sdk: javascript
           title: JavaScript
           rid: ${{ inputs.rid }}
-          path: sdk_v2/js/TestResults
+          path: sdk/js/TestResults

@@ -1,4 +1,4 @@
-# Python streaming response shape (sdk_v2/python)
+# Python streaming response shape (sdk/python)
 
 `Session.process_streaming_request(request)` returns a `StreamingResponse`,
 not an `Iterator[Item]`. Mirrors the JS SDK's `StreamingResponse extends

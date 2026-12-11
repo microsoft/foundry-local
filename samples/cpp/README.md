@@ -27,7 +27,7 @@ routes inference through HTTP.
 - CMake 3.20 or newer
 - A C++20 compiler
 - The [NuGet CLI](https://learn.microsoft.com/en-us/nuget/reference/nuget-exe-cli-reference)
-- The platform prerequisites listed in [`sdk_v2/cpp/README.md`](../../sdk_v2/cpp/README.md)
+- The platform prerequisites listed in [`sdk/cpp/README.md`](../../sdk/cpp/README.md)
 - Optional: PortAudio development files for live microphone capture
 
 ## Build

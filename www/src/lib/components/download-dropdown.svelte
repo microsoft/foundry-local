@@ -188,7 +188,7 @@
 				{#snippet child({ props })}
 					<a
 						{...props}
-						href="https://github.com/microsoft/Foundry-Local/blob/main/sdk_v2/cpp/README.md#install-from-nuget"
+						href="https://github.com/microsoft/Foundry-Local/blob/main/sdk/cpp/README.md#install-from-nuget"
 						target="_blank"
 						rel="noopener noreferrer"
 						class="relative flex min-h-[44px] w-full items-center justify-between gap-2 rounded-sm px-2 py-2.5 text-sm"

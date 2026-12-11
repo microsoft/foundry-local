@@ -1,11 +1,11 @@
 ---
 description: Use when validating memory management of the C++ SDK with AddressSanitizer/UBSan, or when running run_sanitizer_tests.py.
-applyTo: sdk_v2/cpp/**
+applyTo: sdk/cpp/**
 ---
 
 # C++ SDK memory validation (ASan + UBSan)
 
-Opt-in path for validating that code under `sdk_v2/cpp/src` manages memory
+Opt-in path for validating that code under `sdk/cpp/src` manages memory
 correctly. Runs the C++ test binaries with AddressSanitizer + Undefined
 Behavior Sanitizer instrumentation. **Linux / WSL only**, and **not part of
 CI** — this is an occasional manual validation pass.
@@ -27,7 +27,7 @@ It is **not** a CI gate. It is **not** automatic. Run it deliberately.
   any other platform.
 - A clang or gcc toolchain with ASan + UBSan support (default Ubuntu
   toolchains are fine; clang gives slightly nicer reports).
-- `python sdk_v2/cpp/build.py --configure --build` already works on the
+- `python sdk/cpp/build.py --configure --build` already works on the
   machine. ASan reuses the same toolchain and dependencies.
 
 ## One-command invocation
@@ -35,14 +35,14 @@ It is **not** a CI gate. It is **not** automatic. Run it deliberately.
 Fast pass — unit tests only, no model loading (~seconds after build):
 
 ```bash
-python sdk_v2/cpp/scripts/run_sanitizer_tests.py --unit-only
+python sdk/cpp/scripts/run_sanitizer_tests.py --unit-only
 ```
 
 Full integration run, scoped to a single fixture (recommended — the full
 integration suite is slow because of model loading):
 
 ```bash
-python sdk_v2/cpp/scripts/run_sanitizer_tests.py \
+python sdk/cpp/scripts/run_sanitizer_tests.py \
     --gtest_filter "ChatSessionFixture.*"
 ```
 
@@ -57,7 +57,7 @@ need to remember the CMake flag.
 
 - Live output is streamed to the console.
 - A complete tee'd copy lands at
-  `sdk_v2/cpp/build/Linux/<config>/sanitizer_report.txt`.
+  `sdk/cpp/build/Linux/<config>/sanitizer_report.txt`.
 - The script prints a final summary with three counts:
   - **AddressSanitizer errors** — heap/stack corruption, use-after-free,
     double-free, etc. **Always investigate.**
@@ -73,7 +73,7 @@ need to remember the CMake flag.
 
 When a leak comes from ORT / ORT-GenAI / another third-party library and
 you've confirmed it isn't us, add an entry to
-[sdk_v2/cpp/test/asan/lsan.supp](../../sdk_v2/cpp/test/asan/lsan.supp):
+[sdk/cpp/test/asan/lsan.supp](../../sdk/cpp/test/asan/lsan.supp):
 
 ```text
 leak:onnxruntime::Environment
@@ -86,7 +86,7 @@ symbol that matches the noisy frame — avoid suppressing a whole library
 (`leak:libonnxruntime.so`) unless you have to.
 
 For ASan-specific suppressions (very rare) edit
-[sdk_v2/cpp/test/asan/asan.supp](../../sdk_v2/cpp/test/asan/asan.supp).
+[sdk/cpp/test/asan/asan.supp](../../sdk/cpp/test/asan/asan.supp).
 Memory-corruption errors should almost never be suppressed — fix instead.
 
 ## Non-goals
@@ -97,5 +97,5 @@ Memory-corruption errors should almost never be suppressed — fix instead.
 - **Does not catch concurrency races.** ThreadSanitizer is incompatible
   with ASan and is a separate effort that is not currently wired up.
 - **Does not replace the regular test suite.** Run normal
-  `python sdk_v2/cpp/build.py --build --test` for functional correctness;
+  `python sdk/cpp/build.py --build --test` for functional correctness;
   use this script only for memory validation.

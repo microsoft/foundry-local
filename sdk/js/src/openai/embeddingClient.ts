@@ -1,86 +1,104 @@
-import { CoreInterop } from '../detail/coreInterop.js';
+// `EmbeddingClient`, layered on `EmbeddingsSession` via the OpenAI-JSON pass-through pattern. Mirrors C#
+// `OpenAIEmbeddingClient`.
+
+import { Item, type Item as ItemT, type TextItem } from "../items.js";
+import type { Model } from "../model.js";
+import { Request } from "../request.js";
+import type { Response } from "../response.js";
+import { EmbeddingsSession, type StreamOptions } from "../session.js";
+
+// biome-ignore lint/suspicious/noExplicitAny: OpenAI request/response objects are user-shaped JSON.
+type Json = any;
 
 /**
- * Client for generating text embeddings with a loaded model.
- * Follows the OpenAI Embeddings API structure.
+ * @deprecated The OpenAI direct client is deprecated and will be removed at the end of 2026.
+ * Use EmbeddingsSession instead. OpenAI types remain supported for the web-server path.
  */
 export class EmbeddingClient {
-    private modelId: string;
-    private coreInterop: CoreInterop;
+  readonly #model: Model;
+  #disposed = false;
 
-    /**
-     * @internal
-     * Restricted to internal use because CoreInterop is an internal implementation detail.
-     * Users should create clients via the Model.createEmbeddingClient() factory method.
-     */
-    constructor(modelId: string, coreInterop: CoreInterop) {
-        this.modelId = modelId;
-        this.coreInterop = coreInterop;
+  /** @internal — construct via `model.createEmbeddingClient()`. */
+  constructor(model: Model) {
+    this.#model = model;
+  }
+
+  get modelId(): string {
+    return this.#model.id;
+  }
+
+  /** True once `dispose()` has been called on this client. */
+  get disposed(): boolean {
+    return this.#disposed;
+  }
+
+  /**
+   * Mark this client as disposed. Idempotent. After disposal, `generateEmbedding` / `generateEmbeddings`
+   * throw. Sessions are scoped to a single request, so there is no long-lived native resource to release here.
+   */
+  dispose(): void {
+    this.#disposed = true;
+  }
+
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+
+  /** Generate an embedding for a single input. */
+  async generateEmbedding(input: string, options?: StreamOptions): Promise<Json> {
+    if (typeof input !== "string" || input.length === 0) {
+      throw new Error("Embedding input must be a non-empty string.");
+    }
+    return this.#dispatch(input, options);
+  }
+
+  /** Generate embeddings for an array of inputs (batch). */
+  async generateEmbeddings(inputs: string[], options?: StreamOptions): Promise<Json> {
+    if (!inputs || !Array.isArray(inputs) || inputs.length === 0) {
+      throw new Error("Embedding inputs must be a non-empty array of strings.");
+    }
+    for (const s of inputs) {
+      if (typeof s !== "string" || s.length === 0) {
+        throw new Error("Every embedding input must be a non-empty string.");
+      }
+    }
+    return this.#dispatch(inputs, options);
+  }
+
+  async #dispatch(input: string | string[], options?: StreamOptions): Promise<Json> {
+    if (this.#disposed) {
+      throw new Error("EmbeddingClient: already disposed");
+    }
+    const request = new Request();
+    request.addItem(Item.text(JSON.stringify({ model: this.modelId, input }), "openai-json"));
+
+    const session = new EmbeddingsSession(this.#model);
+    let response: Response;
+    try {
+      response = await session.processRequest(request, options);
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") throw err;
+      throw new Error(
+        `Embedding generation failed for model '${this.modelId}': ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    } finally {
+      session.dispose();
     }
 
-    /**
-     * Validates that the input text is a non-empty string.
-     * @internal
-     */
-    private validateInput(input: string): void {
-        if (typeof input !== 'string' || input.trim() === '') {
-            throw new Error('Input must be a non-empty string.');
-        }
+    const text = findOpenAiJsonText(response.output);
+    if (text === undefined) {
+      throw new Error(`Embedding generation for model '${this.modelId}' returned no openai-json text item.`);
     }
+    return JSON.parse(text);
+  }
+}
 
-    /**
-     * Validates that the inputs array is non-empty and all elements are non-empty strings.
-     * @internal
-     */
-    private validateInputs(inputs: string[]): void {
-        if (!inputs || !Array.isArray(inputs) || inputs.length === 0) {
-            throw new Error('Inputs must be a non-empty array of strings.');
-        }
-        for (const input of inputs) {
-            this.validateInput(input);
-        }
+function findOpenAiJsonText(output: ReadonlyArray<ItemT>): string | undefined {
+  for (const item of output) {
+    if (item.type === "text" && (item as TextItem).textType === "openai-json") {
+      return (item as TextItem).text;
     }
-
-    /**
-     * Sends an embedding request and parses the response.
-     * @internal
-     */
-    private executeRequest(input: string | string[]): any {
-        const request = {
-            model: this.modelId,
-            input,
-        };
-
-        try {
-            const response = this.coreInterop.executeCommand('embeddings', {
-                Params: { OpenAICreateRequest: JSON.stringify(request) }
-            });
-            return JSON.parse(response);
-        } catch (error: any) {
-            throw new Error(
-                `Embedding generation failed for model '${this.modelId}': ${error instanceof Error ? error.message : String(error)}`,
-                { cause: error }
-            );
-        }
-    }
-
-    /**
-     * Generates embeddings for the given input text.
-     * @param input - The text to generate embeddings for.
-     * @returns The embedding response containing the embedding vector.
-     */
-    public async generateEmbedding(input: string): Promise<any> {
-        this.validateInput(input);
-        return this.executeRequest(input);
-    }
-
-    /**
-     * Generates embeddings for multiple input texts in a single request.
-     * @param inputs - The texts to generate embeddings for.
-     * @returns The embedding response containing one embedding vector per input.
-     */
-    public async generateEmbeddings(inputs: string[]): Promise<any> {
-        this.validateInputs(inputs);
-        return this.executeRequest(inputs);
-    }
+  }
+  return undefined;
 }

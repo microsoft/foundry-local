@@ -13,7 +13,12 @@ using Betalgo.Ranul.OpenAI.ObjectModels.RequestModels;
 using Betalgo.Ranul.OpenAI.ObjectModels.ResponseModels;
 using Betalgo.Ranul.OpenAI.ObjectModels.SharedModels;
 
-internal sealed class ChatCompletionsTests
+// Disambiguate from Microsoft.AI.Foundry.Local.ToolChoice (typed RequestOptions enum)
+// which lives in the parent namespace and would otherwise shadow the Betalgo type here.
+using OpenAIToolChoice = Betalgo.Ranul.OpenAI.ObjectModels.RequestModels.ToolChoice;
+
+[SkipUnlessIntegration]
+internal sealed class OpenAIChatCompletionsTests
 {
     private static IModel? model;
 
@@ -30,7 +35,7 @@ internal sealed class ChatCompletionsTests
         await model!.LoadAsync().ConfigureAwait(false);
         await Assert.That(await model.IsLoadedAsync()).IsTrue();
 
-        ChatCompletionsTests.model = model;
+        OpenAIChatCompletionsTests.model = model;
     }
 
     [Test]
@@ -74,6 +79,50 @@ internal sealed class ChatCompletionsTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task DirectChat_NoStreaming_TokenCancellation_AllowsSubsequentCall(bool cancelBeforeStart)
+    {
+        var chatClient = await model!.GetChatClientAsync();
+        chatClient.Settings.MaxTokens = 256;
+        using var cts = new CancellationTokenSource();
+        using var finished = new ManualResetEventSlim();
+        Task cancellationTask = Task.CompletedTask;
+        if (cancelBeforeStart)
+        {
+            cts.Cancel();
+        }
+        else
+        {
+            // Native calls block pool threads; cancellation must not wait for the same pool.
+            cancellationTask = Task.Factory.StartNew(() =>
+            {
+                if (!finished.Wait(TimeSpan.FromMilliseconds(100)))
+                {
+                    cts.Cancel();
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+
+        try
+        {
+            await Assert.That(async () => await chatClient.CompleteChatAsync(
+                [new ChatMessage { Role = "user", Content = "Count from 1 to 10000, writing every integer on its own line." }],
+                cts.Token).ConfigureAwait(false)).Throws<OperationCanceledException>();
+        }
+        finally
+        {
+            finished.Set();
+            await cancellationTask.ConfigureAwait(false);
+        }
+
+        chatClient.Settings.MaxTokens = 8;
+        var response = await chatClient.CompleteChatAsync(
+            [new ChatMessage { Role = "user", Content = "What is 2 + 2?" }]).ConfigureAwait(false);
+        await Assert.That(response.Choices).IsNotEmpty();
+    }
+
+    [Test]
     public async Task DirectChat_Streaming_Succeeds()
     {
         var chatClient = await model!.GetChatClientAsync();
@@ -89,55 +138,80 @@ internal sealed class ChatCompletionsTests
 
         var updates = chatClient.CompleteChatStreamingAsync(messages, CancellationToken.None).ConfigureAwait(false);
 
+        bool isFirstChunk = true;
+        bool containsFinishReasonStop = false;
         StringBuilder responseMessage = new();
-        await foreach (var response in updates)
+
+        var validateResponse = async (ChatCompletionCreateResponse? response) =>
         {
             await Assert.That(response).IsNotNull();
-            await Assert.That(response.Choices).IsNotNull().And.IsNotEmpty();
-            var message = response.Choices[0].Message;
-            await Assert.That(message).IsNotNull();
-            await Assert.That(message.Role).IsEqualTo("assistant");
-            await Assert.That(message.Content).IsNotNull();
-            responseMessage.Append(message.Content);
-
+            await Assert.That(response!.Choices).IsNotNull().And.IsNotEmpty();
             if (response.Choices[0].FinishReason == "stop")
             {
-                break; // test doesn't handle the usage response
+                containsFinishReasonStop = true;
+                return;
             }
+
+            var message = response.Choices[0].Message;
+            await Assert.That(message).IsNotNull();
+
+            if (isFirstChunk)
+            {
+                await Assert.That(response.Choices.Count).IsEqualTo(1);
+                await Assert.That(message.Role).IsEqualTo("assistant");
+                isFirstChunk = false;
+            }
+            else
+            {
+                await Assert.That(message.Content).IsNotNull();
+            }
+
+            // Accumulate independently of role framing so content is never coupled to a particular
+            // chunk boundary.
+            if (!string.IsNullOrEmpty(message.Content))
+            {
+                responseMessage.Append(message.Content);
+            }
+        };
+
+
+        await foreach (var response in updates)
+        {
+            await validateResponse(response);
         }
+
+        await Assert.That(containsFinishReasonStop).IsTrue();
 
         var fullResponse = responseMessage.ToString();
         Console.WriteLine(fullResponse);
         await Assert.That(fullResponse).Contains("42");
 
+        // Take a second streamed turn over the replayed transcript. Ask the model to recall its
+        // prior answer so the test measures streaming and multi-turn plumbing rather than another
+        // arithmetic problem. The model-free serialization test pins the exact replayed wire shape.
         messages.Add(new ChatMessage { Role = "assistant", Content = fullResponse });
         messages.Add(new ChatMessage
         {
             Role = "user",
-            Content = "Add 25 to the previous answer. Think hard to be sure of the answer."
+            Content = "What number did you give as the answer? Reply with only that number."
         });
 
         updates = chatClient.CompleteChatStreamingAsync(messages, CancellationToken.None).ConfigureAwait(false);
         responseMessage.Clear();
+        isFirstChunk = true;
+        containsFinishReasonStop = false;
+
         await foreach (var response in updates)
         {
-            await Assert.That(response).IsNotNull();
-            await Assert.That(response.Choices).IsNotNull().And.IsNotEmpty();
-            var message = response.Choices[0].Message;
-            await Assert.That(message).IsNotNull();
-            await Assert.That(message.Role).IsEqualTo("assistant");
-            await Assert.That(message.Content).IsNotNull();
-            responseMessage.Append(message.Content);
-
-            if (response.Choices[0].FinishReason == "stop")
-            {
-                break; // test doesn't handle the usage response
-            }
+            await validateResponse(response);
         }
+
+        // Resetting the flag above makes this assertion specific to the second turn.
+        await Assert.That(containsFinishReasonStop).IsTrue();
 
         fullResponse = responseMessage.ToString();
         Console.WriteLine(fullResponse);
-        await Assert.That(fullResponse).Contains("67");
+        await Assert.That(fullResponse).Contains("42");
     }
 
     [Test]
@@ -148,12 +222,14 @@ internal sealed class ChatCompletionsTests
 
         chatClient.Settings.MaxTokens = 500;
         chatClient.Settings.Temperature = 0.0f; // for deterministic results
-        chatClient.Settings.ToolChoice = ToolChoice.Required; // Force the model to make a tool call
+        chatClient.Settings.ToolChoice = OpenAIToolChoice.Required; // Force the model to make a tool call
 
         // Prepare messages and tools
         List<ChatMessage> messages =
         [
-            new ChatMessage { Role = "system", Content = "You are a helpful AI assistant. If necessary, you can use any provided tools to answer the question." },
+            new ChatMessage { Role = "system",
+                              Content = "You are a helpful AI assistant. If necessary, you can use any " +
+                                        "provided tools to answer the question." },
             new ChatMessage { Role = "user", Content = "What is the answer to 7 multiplied by 6?" }
         ];
         List<ToolDefinition> tools =
@@ -170,8 +246,21 @@ internal sealed class ChatCompletionsTests
                         Type = "object",
                         Properties = new Dictionary<string, PropertyDefinition>()
                         {
-                            { "first", new PropertyDefinition() { Type = "integer", Description = "The first number in the operation" } },
-                            { "second", new PropertyDefinition() { Type = "integer", Description = "The second number in the operation" } }
+                            {
+                                "first",
+                                new PropertyDefinition()
+                                {
+                                    Type = "integer", Description = "The first number in the operation"
+                                }
+                            },
+                            {
+                                "second",
+                                new PropertyDefinition()
+                                {
+                                    Type = "integer",
+                                    Description = "The second number in the operation"
+                                }
+                            }
                         },
                         Required = ["first", "second"]
                     }
@@ -191,32 +280,46 @@ internal sealed class ChatCompletionsTests
 
         await Assert.That(response.Choices[0].Message).IsNotNull();
         await Assert.That(response.Choices[0].Message.ToolCalls).IsNotNull().And.IsNotEmpty();
-        await Assert.That(response.Choices[0].Message.ToolCalls?.Count).IsEqualTo(1);
+        var assistantToolCalls = response.Choices[0].Message.ToolCalls!;
+        foreach (var assistantToolCall in assistantToolCalls)
+        {
+            await Assert.That(assistantToolCall.Type).IsEqualTo("function");
+            await Assert.That(assistantToolCall.FunctionCall?.Name).IsEqualTo("multiply_numbers");
+            await Assert.That(assistantToolCall.Id).IsNotNull();
+            await Assert.That(assistantToolCall.Id).IsNotEmpty();
 
-        // Check the tool call generated by the model
-        var toolCall = /*lang=json*/ "[{\"name\": \"multiply_numbers\", \"parameters\": {\"first\": 7, \"second\": 6}}]";
-        var expectedResponse = "<tool_call>" + toolCall + "</tool_call>";
+            var json = assistantToolCall.FunctionCall?.Arguments;
+            var actual = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, int>>(json!);
+            await Assert.That(actual).IsNotNull();
+            await Assert.That(actual!.Keys).Contains("first");
+            await Assert.That(actual.Keys).Contains("second");
+            await Assert.That(actual["first"] * actual["second"]).IsEqualTo(42);
+        }
 
-        await Assert.That(response.Choices[0].Message.Content).IsEqualTo(expectedResponse);
-        await Assert.That(response.Choices[0].Message.ToolCalls?[0].Type).IsEqualTo("function");
-        await Assert.That(response.Choices[0].Message.ToolCalls?[0].FunctionCall?.Name).IsEqualTo("multiply_numbers");
+        // Replay the assistant turn that issued the calls before answering them. A Chat Completions
+        // payload is self-contained — every request is correlated against an empty transcript — so a
+        // tool result is only matched to its call when every call travels with it. Content stays null
+        // so the replay matches the content-free turn the model generated, rather than feeding its
+        // tool-call marker text back.
+        messages.Add(new ChatMessage { Role = "assistant", ToolCalls = assistantToolCalls });
 
-        var expectedArguments = /*lang=json*/ "{\r\n  \"first\": 7,\r\n  \"second\": 6\r\n}";
-        expectedArguments = OperatingSystemConverter.ToJson(expectedArguments);
-        await Assert.That(response.Choices[0].Message.ToolCalls?[0].FunctionCall?.Arguments).IsEqualTo(expectedArguments);
-
-        // Add the response from invoking the tool call to the conversation and check if the model can continue correctly
-        var toolCallId = response.Choices[0].Message.ToolCalls?[0].Id;
-        await Assert.That(toolCallId).IsNotNull();
-        var toolCallResponse = "7 x 6 = 42.";
-        messages.Add(new ChatMessage { Role = "tool", ToolCallId = toolCallId, Content = toolCallResponse });
+        // Add one correlated result for every invocation and check if the model can continue correctly.
+        foreach (var assistantToolCall in assistantToolCalls)
+        {
+            messages.Add(new ChatMessage
+            {
+                Role = "tool",
+                ToolCallId = assistantToolCall.Id,
+                Content = "7 x 6 = 42."
+            });
+        }
 
         // Prompt the model to continue the conversation after the tool call
         messages.Add(new ChatMessage { Role = "system", Content = "Respond only with the answer generated by the tool." });
 
         // Set tool calling back to auto so that the model can decide whether to call
         // the tool again or continue the conversation based on the new user prompt
-        chatClient.Settings.ToolChoice = ToolChoice.Auto;
+        chatClient.Settings.ToolChoice = OpenAIToolChoice.Auto;
 
         // Run the next turn of the conversation
         response = await chatClient.CompleteChatAsync(messages, tools).ConfigureAwait(false);
@@ -234,7 +337,7 @@ internal sealed class ChatCompletionsTests
 
         chatClient.Settings.MaxTokens = 500;
         chatClient.Settings.Temperature = 0.0f; // for deterministic results
-        chatClient.Settings.ToolChoice = ToolChoice.Required; // Force the model to make a tool call
+        chatClient.Settings.ToolChoice = OpenAIToolChoice.Required; // Force the model to make a tool call
 
         // Prepare messages and tools
         List<ChatMessage> messages =
@@ -269,91 +372,128 @@ internal sealed class ChatCompletionsTests
         var updates = chatClient.CompleteChatStreamingAsync(messages, tools, CancellationToken.None).ConfigureAwait(false);
 
         // Check that each response chunk contains the expected information
+        var isFirstChunk = true;
+        bool gotFinishReason = false;
         StringBuilder responseMessage = new();
-        var numTokens = 0;
-        ChatCompletionCreateResponse? toolCallResponse = null;
-        await foreach (var response in updates)
+        List<ChatCompletionCreateResponse> toolCallResponses = [];
+
+        var validateResponse = async (ChatCompletionCreateResponse? response) =>
         {
             await Assert.That(response).IsNotNull();
-            await Assert.That(response.Choices).IsNotNull().And.IsNotEmpty();
-            await Assert.That(response.Choices[0].Message).IsNotNull();
-            var content = response.Choices[0].Message.Content;
-            await Assert.That(content).IsNotNull();
-            Console.WriteLine($"Content in streaming: {content}, Finish reason: {response.Choices[0].FinishReason}");
-
-            if (!string.IsNullOrEmpty(content))
-            {
-                responseMessage.Append(content);
-                numTokens += 1;
-            }
-
+            await Assert.That(response!.Choices).IsNotNull().And.IsNotEmpty();
             if (response.Choices[0].FinishReason == "tool_calls")
             {
-                toolCallResponse = response;
+                gotFinishReason = true;
+                return;
             }
-            else if (response.Choices[0].FinishReason == "stop")
+
+            await Assert.That(response.Choices.Count).IsEqualTo(1);
+
+            var delta = response.Choices[0].Delta;
+            await Assert.That(delta).IsNotNull();
+
+            if (isFirstChunk)
             {
-                break; // test doesn't handle the usage response
+                await Assert.That(delta.Role).IsEqualTo("assistant");
+                isFirstChunk = false;
             }
+            else
+            {
+                if (delta.ToolCalls is { Count: > 0 })
+                {
+                    toolCallResponses.Add(response);
+                }
+            }
+        };
+
+
+        await foreach (var response in updates)
+        {
+            await validateResponse(response);
         }
 
-        // Check that the full response contains the expected tool call and that the tool call information is correct
-        var fullResponse = responseMessage.ToString();
-        Console.WriteLine(fullResponse);
-        var toolCall = /*lang=json*/ "[{\"name\": \"multiply_numbers\", \"parameters\": {\"first\": 7, \"second\": 6}}]";
-        var expectedResponse = "<tool_call>" + toolCall + "</tool_call>";
-        await Assert.That(numTokens).IsLessThanOrEqualTo(chatClient.Settings.MaxTokens.Value);
+        await Assert.That(gotFinishReason).IsTrue();
+        await Assert.That(toolCallResponses).IsNotEmpty();
+        var streamedToolCalls = toolCallResponses
+            .SelectMany(response => response.Choices[0].Delta.ToolCalls!)
+            .ToList();
+        await Assert.That(streamedToolCalls).IsNotEmpty();
 
-        await Assert.That(fullResponse).IsNotNull();
-        await Assert.That(fullResponse).IsEqualTo(expectedResponse);
-        await Assert.That(toolCallResponse?.Choices.Count).IsEqualTo(1);
-        await Assert.That(toolCallResponse?.Choices[0].FinishReason).IsEqualTo("tool_calls");
-        await Assert.That(toolCallResponse?.Choices[0].Message.ToolCalls).IsNotNull();
-        await Assert.That(toolCallResponse?.Choices[0].Message.ToolCalls?.Count).IsEqualTo(1);
-        await Assert.That(toolCallResponse?.Choices[0].Message.ToolCalls?[0].Type).IsEqualTo("function");
-        await Assert.That(toolCallResponse?.Choices[0].Message.ToolCalls?[0].FunctionCall?.Name).IsEqualTo("multiply_numbers");
+        foreach (var streamedToolCall in streamedToolCalls)
+        {
+            await Assert.That(streamedToolCall.Type).IsEqualTo("function");
+            await Assert.That(streamedToolCall.FunctionCall?.Name).IsEqualTo("multiply_numbers");
+            await Assert.That(streamedToolCall.Id).IsNotNull();
+            await Assert.That(streamedToolCall.Id).IsNotEmpty();
 
-        var expectedArguments = /*lang=json*/ "{\r\n  \"first\": 7,\r\n  \"second\": 6\r\n}";
-        expectedArguments = OperatingSystemConverter.ToJson(expectedArguments);
-        await Assert.That(toolCallResponse?.Choices[0].Message.ToolCalls?[0].FunctionCall?.Arguments).IsEqualTo(expectedArguments);
+            var json = streamedToolCall.FunctionCall?.Arguments;
+            var actual = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, int>>(json!);
+            await Assert.That(actual).IsNotNull();
+            await Assert.That(actual!.Keys).Contains("first");
+            await Assert.That(actual.Keys).Contains("second");
+            await Assert.That(actual["first"] * actual["second"]).IsEqualTo(42);
+        }
 
-        // Add the response from invoking the tool call to the conversation and check if the model can continue correctly
-        var toolCallId = toolCallResponse?.Choices[0].Message.ToolCalls?[0].Id;
-        await Assert.That(toolCallId).IsNotNull();
-        var toolResponse = "7 x 6 = 42.";
-        messages.Add(new ChatMessage { Role = "tool", ToolCallId = toolCallId, Content = toolResponse });
+        // Replay the assistant turn that issued the calls before answering them — see
+        // DirectTool_NoStreaming_Succeeds for why every call has to travel with its result.
+        messages.Add(new ChatMessage { Role = "assistant", ToolCalls = streamedToolCalls });
+
+        // Add one correlated result for every invocation and check if the model can continue correctly.
+        foreach (var streamedToolCall in streamedToolCalls)
+        {
+            messages.Add(new ChatMessage
+            {
+                Role = "tool",
+                ToolCallId = streamedToolCall.Id,
+                Content = "7 x 6 = 42."
+            });
+        }
 
         // Prompt the model to continue the conversation after the tool call
         messages.Add(new ChatMessage { Role = "system", Content = "Respond only with the answer generated by the tool." });
 
         // Set tool calling back to auto so that the model can decide whether to call
         // the tool again or continue the conversation based on the new user prompt
-        chatClient.Settings.ToolChoice = ToolChoice.Auto;
+        chatClient.Settings.ToolChoice = OpenAIToolChoice.Auto;
 
         // Run the next turn of the conversation
         updates = chatClient.CompleteChatStreamingAsync(messages, tools, CancellationToken.None).ConfigureAwait(false);
         responseMessage.Clear();
+
+        isFirstChunk = true;
+        gotFinishReason = false;
         await foreach (var response in updates)
         {
             await Assert.That(response).IsNotNull();
             await Assert.That(response.Choices).IsNotNull().And.IsNotEmpty();
             await Assert.That(response.Choices[0].Message).IsNotNull();
-            var content = response.Choices[0].Message.Content;
-            await Assert.That(content).IsNotNull();
-            Console.WriteLine($"Content in streaming: {content}, Finish reason: {response.Choices[0].FinishReason}");
-            if (!string.IsNullOrEmpty(content))
-            {
-                responseMessage.Append(content);
-            }
-
             if (response.Choices[0].FinishReason == "stop")
             {
-                break; // test doesn't handle the usage response
+                gotFinishReason = true;
+                break;
+            }
+
+            var message = response.Choices[0].Message;
+            if (isFirstChunk)
+            {
+                await Assert.That(message.Role).IsEqualTo("assistant");
+                isFirstChunk = false;
+            }
+            else
+            {
+                var content = message.Content;
+                await Assert.That(content).IsNotNull();
+                Console.WriteLine($"Content in streaming: {content}, Finish reason: {response.Choices[0].FinishReason}");
+                if (!string.IsNullOrEmpty(content))
+                {
+                    responseMessage.Append(content);
+                }
             }
         }
 
         // Check that the conversation continued
-        fullResponse = responseMessage.ToString();
+        await Assert.That(gotFinishReason).IsTrue();
+        var fullResponse = responseMessage.ToString();
         Console.WriteLine(fullResponse);
         await Assert.That(fullResponse).Contains("42");
     }

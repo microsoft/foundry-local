@@ -24,7 +24,7 @@ public AudioSettings Settings { get; }
 
 #### Property Value
 
-[AudioSettings](./microsoft.ai.foundry.local.openaiaudioclient.audiosettings.md)<br>
+[OpenAIAudioClient.AudioSettings](../../src/OpenAI/AudioClient.cs)<br>
 
 ## Methods
 
@@ -83,5 +83,5 @@ public LiveAudioTranscriptionSession CreateLiveTranscriptionSession()
 
 #### Returns
 
-[LiveAudioTranscriptionSession](./microsoft.ai.foundry.local.openai.liveaudiotranscriptionsession.md)<br>
+[LiveAudioTranscriptionSession](../../src/OpenAI/LiveAudioTranscriptionClient.cs)<br>
 A streaming session that must be disposed when done.

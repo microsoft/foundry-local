@@ -1,174 +1,155 @@
-import { describe, it } from 'mocha';
-import { expect } from 'chai';
-import { getTestManager, TEST_MODEL_ALIAS } from './testUtils.js';
-import { Model } from '../src/detail/model.js';
-import { ModelVariant } from '../src/detail/modelVariant.js';
-import { DeviceType, type ModelInfo } from '../src/types.js';
+// Model tests for the JS SDK. Cache-only fixture, same pattern as
+// `catalog.test.ts`. Focuses on the read-only `Model` surface: `getInfo`,
+// `isCached`, `isLoaded`, `getPath`, and lifetime invariants.
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-describe('Model Tests', () => {
-    it('should verify cached models from test-data-shared', async function() {
-        const manager = getTestManager();
-        const catalog = manager.catalog;
-        const cachedModels = await catalog.getCachedModels();
-        
-        expect(cachedModels).to.be.an('array');
-        expect(cachedModels.length).to.be.greaterThan(0);
-        
-        // Check for qwen model
-        const qwenModel = cachedModels.find(m => m.alias === 'qwen2.5-0.5b');
-        expect(qwenModel, 'qwen2.5-0.5b should be cached').to.not.be.undefined;
-        expect(qwenModel?.isCached).to.be.true;
-        
-        // Check for whisper model
-        const whisperModel = cachedModels.find(m => m.alias === 'whisper-tiny');
-        expect(whisperModel, 'whisper-tiny should be cached').to.not.be.undefined;
-        expect(whisperModel?.isCached).to.be.true;
-    });
+import type { Catalog } from "../src/catalog.js";
+import { FlErrorCode } from "../src/detail/errors.js";
+import { Model } from "../src/model.js";
 
-    it('should load and unload model', async function() {
-        this.timeout(10000);
-        const manager = getTestManager();
-        const catalog = manager.catalog;
-        
-        // Ensure cache is populated first
-        const cachedModels = await catalog.getCachedModels();
-        expect(cachedModels.length).to.be.greaterThan(0);
+import {
+  type CacheOnlyManagerFixture,
+  haveNativePrereqs,
+  nativePrereqsDiagnostic,
+  setupCacheOnlyManager,
+  teardownCacheOnlyManager,
+} from "./_fixtures/cacheOnlyManager.js";
 
-        const cachedVariant = cachedModels.find(m => m.alias === TEST_MODEL_ALIAS);
-        expect(cachedVariant).to.not.be.undefined;
+const describeIfBuilt = haveNativePrereqs ? describe : describe.skip;
 
-        const model = await catalog.getModel(TEST_MODEL_ALIAS);
-        
-        expect(model).to.not.be.undefined;
-        if (!model || !cachedVariant) return;
+if (!haveNativePrereqs) {
+  // eslint-disable-next-line no-console
+  console.warn(`[Model tests] SKIPPED — ${nativePrereqsDiagnostic}`);
+}
 
-        // Select the cached variant by finding it in the model's variants
-        const matchingVariant = model.variants.find(v => v.id === cachedVariant.id);
-        expect(matchingVariant).to.not.be.undefined;
-        if (matchingVariant) {
-            model.selectVariant(matchingVariant);
-        }
+describeIfBuilt("Model (cache-only)", () => {
+  let fixture: CacheOnlyManagerFixture;
+  let catalog: Catalog;
+  let model: Model;
 
-        // Ensure it's not loaded initially (or unload if it is)
-        if (await model.isLoaded()) {
-            await model.unload();
-        }
-        expect(await model.isLoaded()).to.be.false;
+  beforeAll(async () => {
+    fixture = setupCacheOnlyManager({ appName: "foundry-local-js-sdk-model-tests" });
+    catalog = fixture.manager.catalog;
+    model = (await catalog.getModel("phi-4-mini-instruct")) as Model;
+  });
 
-        await model.load();
-        expect(await model.isLoaded()).to.be.true;
+  afterAll(() => {
+    teardownCacheOnlyManager(fixture);
+  });
 
-        await model.unload();
-        expect(await model.isLoaded()).to.be.false;
-    });
+  it("info returns a plain object with all required fields populated", () => {
+    const info = model.info;
+    expect(info.id).toBe("phi-4-mini-instruct-generic-cpu:2");
+    expect(info.name).toBe("phi-4-mini-instruct-generic-cpu");
+    expect(info.version).toBe(2);
+    expect(info.alias).toBe("phi-4-mini-instruct");
+    expect(info.uri).toMatch(/azureml:\/\//);
+    expect(["CPU", "GPU", "NPU", "Invalid"]).toContain(info.deviceType);
+    expect(typeof info.createdAtUnix).toBe("number");
+    expect(typeof info.isTestModel).toBe("boolean");
+  });
 
-    it('download should use streaming interop when only an AbortSignal is provided', async function() {
-        const calls: unknown[][] = [];
-        const controller = new AbortController();
-        const fakeCoreInterop = {
-            executeCommandAsync: () => {
-                throw new Error('download should not use executeCommandAsync when a signal is provided');
-            },
-            executeCommandStreaming: (...args: unknown[]) => {
-                calls.push(args);
-                return Promise.resolve('');
-            }
-        };
-        const modelInfo: ModelInfo = {
-            id: 'test-model-cpu:1',
-            name: 'test-model-cpu',
-            version: 1,
-            alias: TEST_MODEL_ALIAS,
-            providerType: 'AzureFoundry',
-            uri: 'azureml://registries/azureml/models/test-model-cpu/versions/1',
-            modelType: 'ONNX',
-            cached: false,
-            createdAtUnix: 0,
-            runtime: {
-                deviceType: DeviceType.CPU,
-                executionProvider: 'CPUExecutionProvider'
-            }
-        };
-        const variant = new ModelVariant(modelInfo, fakeCoreInterop as any, {} as any);
-        const model = new Model(variant);
+  it("info populates optional fields that were present in the cache JSON", () => {
+    const info = model.info;
+    expect(info.task).toBe("chat-completion");
+    expect(info.publisher).toBe("Microsoft");
+    expect(info.displayName).toBe("Phi-4 Mini Instruct");
+    expect(info.modelType).toBe("ONNX");
+  });
 
-        await model.download(controller.signal);
-        expect(calls.length).to.equal(1);
-        expect(calls[0][0]).to.equal('download_model');
-        expect(calls[0][3]).to.equal(controller.signal);
-    });
+  it("info fills compatibility fields with sane defaults", () => {
+    const info = model.info;
+    expect(info.providerType).toBe("FoundryLocal");
+    expect(typeof info.cached).toBe("boolean");
+    expect(info.runtime).toBeDefined();
+    expect(info.runtime?.deviceType).toBe(info.deviceType);
+    expect(typeof info.runtime?.executionProvider).toBe("string");
+    expect(info.modelSettings ?? null).toBeNull();
+    expect(info.promptTemplate ?? null).toBeNull();
+  });
 
-    it('download should preserve undefined progress callback with AbortSignal overload', async function() {
-        const calls: unknown[][] = [];
-        const controller = new AbortController();
-        const fakeCoreInterop = {
-            executeCommandAsync: () => {
-                throw new Error('download should not use executeCommandAsync when a signal is provided');
-            },
-            executeCommandStreaming: (...args: unknown[]) => {
-                calls.push(args);
-                return Promise.resolve('');
-            }
-        };
-        const modelInfo: ModelInfo = {
-            id: 'test-model-cpu:1',
-            name: 'test-model-cpu',
-            version: 1,
-            alias: TEST_MODEL_ALIAS,
-            providerType: 'AzureFoundry',
-            uri: 'azureml://registries/azureml/models/test-model-cpu/versions/1',
-            modelType: 'ONNX',
-            cached: false,
-            createdAtUnix: 0,
-            runtime: {
-                deviceType: DeviceType.CPU,
-                executionProvider: 'CPUExecutionProvider'
-            }
-        };
-        const variant = new ModelVariant(modelInfo, fakeCoreInterop as any, {} as any);
-        const model = new Model(variant);
+  it("info reads fresh from native each time (native is the source of truth)", () => {
+    // Each read returns a new point-in-time snapshot.
+    // This keeps reported metadata correct after selectVariant / download / cache changes.
+    const a = model.info;
+    const b = model.info;
+    expect(a).not.toBe(b);
+    expect(a).toEqual(b);
+  });
 
-        await model.download(undefined, controller.signal);
-        expect(calls.length).to.equal(1);
-        expect(calls[0][0]).to.equal('download_model');
-        expect(calls[0][3]).to.equal(controller.signal);
-    });
+  it("isCached returns a boolean", () => {
+    expect(typeof model.isCached).toBe("boolean");
+  });
 
-    it('download should parse a numeric progress chunk', async function() {
-        const progress: number[] = [];
-        const fakeCoreInterop = {
-            executeCommandAsync: () => {
-                throw new Error('download should use streaming interop when progress is provided');
-            },
-            executeCommandStreaming: async (
-                _command: string,
-                _request: unknown,
-                callback: (chunk: string) => void
-            ) => {
-                callback('12.5');
-                return '';
-            }
-        };
-        const modelInfo: ModelInfo = {
-            id: 'test-model-cpu:1',
-            name: 'test-model-cpu',
-            version: 1,
-            alias: TEST_MODEL_ALIAS,
-            providerType: 'AzureFoundry',
-            uri: 'azureml://registries/azureml/models/test-model-cpu/versions/1',
-            modelType: 'ONNX',
-            cached: false,
-            createdAtUnix: 0,
-            runtime: {
-                deviceType: DeviceType.CPU,
-                executionProvider: 'CPUExecutionProvider'
-            }
-        };
-        const variant = new ModelVariant(modelInfo, fakeCoreInterop as any, {} as any);
-        const model = new Model(variant);
+  it("isLoaded returns false (model is not actually loaded)", async () => {
+    expect(await model.isLoaded()).toBe(false);
+  });
 
-        await model.download(progress.push.bind(progress));
+  it("path returns a string", () => {
+    expect(typeof model.path).toBe("string");
+  });
 
-        expect(progress).to.deep.equal([12.5]);
-    });
+  it("download() maps timer-driven cancellation at a native progress checkpoint to AbortError", async () => {
+    const controller = new AbortController();
+    const abortTimer = setTimeout(() => controller.abort(), 0);
+
+    try {
+      await expect(model.download(controller.signal)).rejects.toMatchObject({
+        name: "AbortError",
+        code: FlErrorCode.OperationCancelled,
+      });
+    } finally {
+      clearTimeout(abortTimer);
+    }
+    expect(model.isCached).toBe(false);
+  });
+
+  it("download() rejects with the same error thrown by the progress callback", async () => {
+    const callbackError = new Error("progress callback failed");
+
+    await expect(
+      model.download(() => {
+        throw callbackError;
+      }),
+    ).rejects.toBe(callbackError);
+    expect(model.isCached).toBe(false);
+  });
+
+  it("download() propagates signal registration errors before creating native progress resources", async () => {
+    const registrationError = new Error("signal registration failed");
+    const signal = {
+      aborted: false,
+      addEventListener: () => {
+        throw registrationError;
+      },
+      removeEventListener: () => {},
+    } as unknown as AbortSignal;
+
+    await expect(model.download(() => {}, signal)).rejects.toBe(registrationError);
+    expect(model.isCached).toBe(false);
+  });
+
+  it("download() rejects a pre-aborted AbortSignal before native submission", async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(model.download(undefined, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(model.isCached).toBe(false);
+  });
+
+  it("id and alias match info", () => {
+    expect(model.id).toBe(model.info.id);
+    expect(model.alias).toBe(model.info.alias);
+  });
+
+  it("the Model survives after the local Catalog reference is dropped", async () => {
+    let local: Catalog | undefined = fixture.manager.catalog;
+    const m = (await local.getModel("phi-4-mini-instruct")) as Model;
+    expect(m).toBeInstanceOf(Model);
+    local = undefined;
+    if (typeof globalThis.gc === "function") {
+      globalThis.gc();
+    }
+    expect(m.info.alias).toBe("phi-4-mini-instruct");
+  });
 });

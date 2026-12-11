@@ -12,20 +12,26 @@ using Microsoft.AI.Foundry.Local.Detail;
 using Microsoft.AI.Foundry.Local.OpenAI;
 using Microsoft.Extensions.Logging;
 
+
 /// <summary>
 /// Embedding Client that uses the OpenAI API.
 /// Implemented using Betalgo.Ranul.OpenAI SDK types.
 /// </summary>
+[System.Obsolete(
+    "OpenAIEmbeddingClient is deprecated and will be removed at the end of 2026. " +
+    "Use EmbeddingsSession instead. OpenAI types remain supported for the web-server path.",
+    error: false)]
 public class OpenAIEmbeddingClient
 {
     private readonly string _modelId;
+    private readonly Model _model;
+    private readonly ILogger _logger;
 
-    private readonly ICoreInterop _coreInterop = FoundryLocalManager.Instance.CoreInterop;
-    private readonly ILogger _logger = FoundryLocalManager.Instance.Logger;
-
-    internal OpenAIEmbeddingClient(string modelId)
+    internal OpenAIEmbeddingClient(string modelId, Model model)
     {
         _modelId = modelId;
+        _model = model;
+        _logger = FoundryLocalManager.Instance.Logger;
     }
 
     /// <summary>
@@ -37,7 +43,7 @@ public class OpenAIEmbeddingClient
     public async Task<EmbeddingCreateResponse> GenerateEmbeddingAsync(string input,
                                                                       CancellationToken? ct = null)
     {
-        return await Utils.CallWithExceptionHandling(
+        return await Utils.CallWithExceptionHandlingAsync(
             () => GenerateEmbeddingImplAsync(input, ct),
             "Error during embedding generation.", _logger).ConfigureAwait(false);
     }
@@ -51,7 +57,7 @@ public class OpenAIEmbeddingClient
     public async Task<EmbeddingCreateResponse> GenerateEmbeddingsAsync(IEnumerable<string> inputs,
                                                                        CancellationToken? ct = null)
     {
-        return await Utils.CallWithExceptionHandling(
+        return await Utils.CallWithExceptionHandlingAsync(
             () => GenerateEmbeddingsImplAsync(inputs, ct),
             "Error during batch embedding generation.", _logger).ConfigureAwait(false);
     }
@@ -67,11 +73,7 @@ public class OpenAIEmbeddingClient
         var embeddingRequest = EmbeddingCreateRequestExtended.FromUserInput(_modelId, input);
         var embeddingRequestJson = embeddingRequest.ToJson();
 
-        var request = new CoreInteropRequest { Params = new() { { "OpenAICreateRequest", embeddingRequestJson } } };
-        var response = await _coreInterop.ExecuteCommandAsync("embeddings", request,
-                                                                ct ?? CancellationToken.None).ConfigureAwait(false);
-
-        return response.ToEmbeddingResponse(_logger);
+        return await ProcessEmbeddingRequestAsync(embeddingRequestJson, ct).ConfigureAwait(false);
     }
 
     private async Task<EmbeddingCreateResponse> GenerateEmbeddingsImplAsync(IEnumerable<string> inputs,
@@ -93,10 +95,17 @@ public class OpenAIEmbeddingClient
         var embeddingRequest = EmbeddingCreateRequestExtended.FromUserInput(_modelId, inputs);
         var embeddingRequestJson = embeddingRequest.ToJson();
 
-        var request = new CoreInteropRequest { Params = new() { { "OpenAICreateRequest", embeddingRequestJson } } };
-        var response = await _coreInterop.ExecuteCommandAsync("embeddings", request,
-                                                                ct ?? CancellationToken.None).ConfigureAwait(false);
+        return await ProcessEmbeddingRequestAsync(embeddingRequestJson, ct).ConfigureAwait(false);
+    }
 
-        return response.ToEmbeddingResponse(_logger);
+    private Task<EmbeddingCreateResponse> ProcessEmbeddingRequestAsync(string requestJson,
+                                                                       CancellationToken? ct)
+    {
+        return NativeRequestRunner.RunAsync(
+            _model,
+            requestJson,
+            json => json.ToEmbeddingResponse(_logger),
+            _logger,
+            ct);
     }
 }

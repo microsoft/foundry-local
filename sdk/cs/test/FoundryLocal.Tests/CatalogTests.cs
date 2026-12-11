@@ -5,117 +5,293 @@
 // --------------------------------------------------------------------------------------------------------------------
 
 namespace Microsoft.AI.Foundry.Local.Tests;
-using System.Collections.Generic;
+using System;
+using System.IO;
 using System.Linq;
-using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 
-using Microsoft.AI.Foundry.Local.Detail;
-using Microsoft.Extensions.Logging.Abstractions;
-
-using Moq;
-
+[SkipUnlessIntegration]
 internal sealed class CatalogTests
 {
     [Test]
+    public async Task GetCatalogAsync_DefaultsToPublicAndCachesByType()
+    {
+        var manager = FoundryLocalManager.Instance;
+
+        var defaultCatalog = await manager.GetCatalogAsync();
+        var publicCatalog = await manager.GetCatalogAsync(CatalogType.Public);
+        var localCatalog = await manager.GetCatalogAsync(CatalogType.Local);
+        var repeatedLocalCatalog = await manager.GetCatalogAsync(CatalogType.Local);
+
+        await Assert.That(ReferenceEquals(defaultCatalog, publicCatalog)).IsTrue();
+        await Assert.That(ReferenceEquals(localCatalog, repeatedLocalCatalog)).IsTrue();
+        await Assert.That(ReferenceEquals(publicCatalog, localCatalog)).IsFalse();
+        await Assert.That(localCatalog.Name).IsNotNullOrWhitespace();
+    }
+
+    [Test]
+    public async Task LocalCatalog_RegisterAndUnregister_PreservesMetadataAssetsAndModelHandle()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"foundry-local-cs-byom-{Guid.NewGuid():N}");
+        var modelPath = Path.Combine(root, "model");
+        Directory.CreateDirectory(modelPath);
+        File.WriteAllText(
+            Path.Combine(modelPath, "genai_config.json"),
+            "{\"model\":{\"type\":\"phi3\",\"context_length\":4096}}");
+
+        var modelName = $"cs-byom-{Guid.NewGuid():N}";
+        var modelId = $"{modelName}:7";
+        var metadata = new ModelInfoBuilder()
+            .SetStringProperty(ModelInfoPropertyKeys.Task, "chat-completion")
+            .SetStringProperty(ModelInfoPropertyKeys.DisplayName, "C# BYOM test model")
+            .SetIntProperty(ModelInfoPropertyKeys.FileSizeMb, 17)
+            .SetIntProperty(ModelInfoPropertyKeys.ContextLength, 4096)
+            .SetStringProperty(ModelInfoPropertyKeys.InputModalities, "text,image")
+                .SetStringProperty("custom_metadata", "preserved")
+                .SetIntProperty("custom_count", 42);
+
+        var catalog = await FoundryLocalManager.Instance.GetCatalogAsync(CatalogType.Local);
+        IModel? registered = null;
+        try
+        {
+            var registrationTask = catalog.RegisterModelAsync(modelPath, modelId, metadata);
+            metadata.SetStringProperty(ModelInfoPropertyKeys.InputModalities, "mutated")
+                    .SetIntProperty(ModelInfoPropertyKeys.ContextLength, 8192);
+            registered = await registrationTask;
+
+            await Assert.That(registered.Id).IsEqualTo(modelId);
+            await Assert.That(registered.Alias).IsEqualTo(modelName);
+            await Assert.That(registered.Info.Task).IsEqualTo("chat-completion");
+            await Assert.That(registered.Info.DisplayName).IsEqualTo("C# BYOM test model");
+            await Assert.That(registered.Info.FileSizeMb).IsEqualTo(17);
+            await Assert.That(registered.Info.ContextLength).IsEqualTo(4096);
+            await Assert.That(registered.Info.InputModalities).IsEqualTo("text,image");
+            await Assert.That(registered.GetStringProperty("custom_metadata")).IsEqualTo("preserved");
+            await Assert.That(registered.GetIntProperty("custom_count")).IsEqualTo(42);
+
+            var lookup = await catalog.GetModelVariantAsync(modelId);
+            await Assert.That(lookup).IsNotNull();
+            await Assert.That(lookup!.Info.Id).IsEqualTo(modelId);
+            await Assert.That(lookup.GetStringProperty("custom_metadata")).IsEqualTo("preserved");
+            await Assert.That(lookup.GetIntProperty("custom_count")).IsEqualTo(42);
+
+            await catalog.UnregisterModelAsync(modelId);
+
+            await Assert.That(await catalog.GetModelVariantAsync(modelId)).IsNull();
+            await Assert.That(File.Exists(Path.Combine(modelPath, "genai_config.json"))).IsTrue();
+
+            // Native model handles are manager-owned and remain safe after unregister.
+            await Assert.That(registered.Info.Id).IsEqualTo(modelId);
+            await Assert.That(lookup.Info.Id).IsEqualTo(modelId);
+        }
+        finally
+        {
+            if (await catalog.GetModelVariantAsync(modelId) != null)
+            {
+                await catalog.UnregisterModelAsync(modelId);
+            }
+
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task CodingModel_UsesChatSession()
+    {
+        var catalog = await FoundryLocalManager.Instance.GetCatalogAsync(CatalogType.Local);
+        var source = Path.Combine(Utils.GetRepoRoot(), "sdk", "cpp", "test", "testdata", "tiny-paged-attention");
+        var modelId = $"cs-coding-{Guid.NewGuid():N}:1";
+        var metadata = new ModelInfoBuilder().SetStringProperty(ModelInfoPropertyKeys.Task, "coding");
+        var model = await catalog.RegisterModelAsync(source, modelId, metadata);
+        try
+        {
+            await Assert.That(model.Info.Task).IsEqualTo("coding");
+            await model.LoadAsync();
+            await Assert.That(() => new AudioSession(model)).Throws<ArgumentException>();
+            await Assert.That(() => new EmbeddingsSession(model)).Throws<ArgumentException>();
+            using var session = new ChatSession(model);
+            using var request = new Request();
+            request.AddItem(MessageItem.User("Write a function."));
+            request.SetOptions(new RequestOptions { Search = new SearchOptions { MaxOutputTokens = 4, Temperature = 0 } });
+            using var response = await session.ProcessRequestAsync(request);
+            await Assert.That(response.ItemCount).IsGreaterThan(0);
+            await Assert.That(session.TurnCount).IsEqualTo(1UL);
+        }
+        finally
+        {
+            if (await model.IsLoadedAsync())
+            {
+                await model.UnloadAsync();
+            }
+
+            await catalog.UnregisterModelAsync(modelId);
+        }
+    }
+
+    [Test]
+    public async Task ByomStrings_RejectEmbeddedNulBeforeNativeDispatch()
+    {
+        var metadata = new ModelInfoBuilder();
+        await Assert.That(() => metadata.SetStringProperty("bad\0key", "value")).Throws<ArgumentException>();
+        await Assert.That(() => metadata.SetStringProperty("key", "bad\0value")).Throws<ArgumentException>();
+        await Assert.That(() => metadata.SetIntProperty("bad\0key", 1)).Throws<ArgumentException>();
+
+        var catalog = await FoundryLocalManager.Instance.GetCatalogAsync(CatalogType.Local);
+        await Assert.That(async () => await catalog.RegisterModelAsync("path\0suffix", "model:1", metadata))
+            .Throws<ArgumentException>();
+        await Assert.That(async () => await catalog.RegisterModelAsync("path", "model:1\0suffix", metadata))
+            .Throws<ArgumentException>();
+        await Assert.That(async () => await catalog.GetModelAsync("alias\0suffix")).Throws<ArgumentException>();
+        await Assert.That(async () => await catalog.GetModelVariantAsync("model:1\0suffix"))
+            .Throws<ArgumentException>();
+        await Assert.That(async () => await catalog.GetModelVersionsAsync("alias", "name\0suffix"))
+            .Throws<ArgumentException>();
+        await Assert.That(async () => await catalog.UnregisterModelAsync("model:1\0suffix"))
+            .Throws<ArgumentException>();
+    }
+
+    [Test]
     public async Task GetLatestVersion_Works()
     {
-        // Create test data with 3 entries for a model with different versions
-        // Sorted by version (descending), so version 3 is first (latest)
-        var testModelInfos = new List<ModelInfo>
+        var catalog = await FoundryLocalManager.Instance.GetCatalogAsync();
+
+        // Use a dedicated alias so this test does not change the selected variant of a
+        // model used by another parallel test.
+        var modelWithVersions = await catalog.GetModelAsync("qwen2.5-coder-0.5b");
+        if (modelWithVersions == null)
         {
-            new()
-            {
-                Id = "test-model:3",
-                Name = "test-model",
-                Version = 3,
-                Alias = "test-alias",
-                DisplayName = "Test Model",
-                ProviderType = "test",
-                Uri = "test://model/3",
-                ModelType = "ONNX",
-                Runtime = new Runtime { DeviceType = DeviceType.CPU, ExecutionProvider = "CPUExecutionProvider" },
-                Cached = false
-            },
-            new()
-            {
-                Id = "test-model:2",
-                Name = "test-model",
-                Version = 2,
-                Alias = "test-alias",
-                DisplayName = "Test Model",
-                ProviderType = "test",
-                Uri = "test://model/2",
-                ModelType = "ONNX",
-                Runtime = new Runtime { DeviceType = DeviceType.CPU, ExecutionProvider = "CPUExecutionProvider" },
-                Cached = false
-            },
-            new()
-            {
-                Id = "test-model:1",
-                Name = "test-model",
-                Version = 1,
-                Alias = "test-alias",
-                DisplayName = "Test Model",
-                ProviderType = "test",
-                Uri = "test://model/1",
-                ModelType = "ONNX",
-                Runtime = new Runtime { DeviceType = DeviceType.CPU, ExecutionProvider = "CPUExecutionProvider" },
-                Cached = false
-            }
-        };
+            Skip.Test("The qwen2.5-coder-0.5b model is not available in the catalog.");
+            return;
+        }
 
-        // Serialize the test data
-        var modelListJson = JsonSerializer.Serialize(testModelInfos, JsonSerializationContext.Default.ListModelInfo);
+        var versions = modelWithVersions.Variants
+            .GroupBy(v => v.Info.Name)
+            .FirstOrDefault(group => group.Count() > 1)?
+            .ToList() ?? [];
+        if (versions.Count < 2)
+        {
+            Skip.Test("The qwen2.5-coder-0.5b model has no historical versions in the catalog.");
+            return;
+        }
 
-        // Create mock ICoreInterop
-        var mockCoreInterop = new Mock<ICoreInterop>();
+        await Assert.That(versions.Count).IsGreaterThanOrEqualTo(2);
 
-        // Mock get_catalog_name
-        mockCoreInterop.Setup(x => x.ExecuteCommand("get_catalog_name", It.IsAny<CoreInteropRequest?>()))
-            .Returns(new ICoreInterop.Response { Data = "TestCatalog", Error = null });
+        // Variants are sorted by version descending within a device/name group.
+        var latestVariant = versions[0];
+        var otherVariant = versions[^1];
+        var originalVariant = modelWithVersions.Variants.First(v => v.Id == modelWithVersions.Id);
 
-        // Mock get_model_list
-        mockCoreInterop.Setup(x => x.ExecuteCommandAsync("get_model_list", It.IsAny<CoreInteropRequest?>(), It.IsAny<CancellationToken?>()))
-            .ReturnsAsync(new ICoreInterop.Response { Data = modelListJson, Error = null });
-
-        // Create mock IModelLoadManager
-        var mockLoadManager = new Mock<IModelLoadManager>();
-
-        // Create Catalog instance directly (internals are visible to test project)
-        var catalog = await Catalog.CreateAsync(mockLoadManager.Object, mockCoreInterop.Object,
-                                                NullLogger<Catalog>.Instance, null);
-
-        // Get the model
-        var model = await catalog.GetModelAsync("test-alias");
-        await Assert.That(model).IsNotNull();
-
-        // Verify we have 3 variants
-        await Assert.That(model!.Variants).HasCount().EqualTo(3);
-
-        // Get the variants - they should be sorted by version (descending)
-        var variants = model.Variants.ToList();
-        var latestVariant = variants[0]; // version 3
-        var middleVariant = variants[1]; // version 2
-        var oldestVariant = variants[2]; // version 1
-
-        await Assert.That(latestVariant.Id).IsEqualTo("test-model:3");
-        await Assert.That(middleVariant.Id).IsEqualTo("test-model:2");
-        await Assert.That(oldestVariant.Id).IsEqualTo("test-model:1");
-
-        // Test GetLatestVersionAsync with all 3 variants - should always return the first (version 3)
         var result1 = await catalog.GetLatestVersionAsync(latestVariant);
-        await Assert.That(result1.Id).IsEqualTo("test-model:3");
+        await Assert.That(result1.Id).IsEqualTo(latestVariant.Id);
 
-        var result2 = await catalog.GetLatestVersionAsync(middleVariant);
-        await Assert.That(result2.Id).IsEqualTo("test-model:3");
+        var result2 = await catalog.GetLatestVersionAsync(otherVariant);
+        await Assert.That(result2.Id).IsEqualTo(latestVariant.Id);
 
-        var result3 = await catalog.GetLatestVersionAsync(oldestVariant);
-        await Assert.That(result3.Id).IsEqualTo("test-model:3");
+        try
+        {
+            // Test with Model input — when latest is selected, should get matching model back.
+            modelWithVersions.SelectVariant(latestVariant);
+            var result3 = await catalog.GetLatestVersionAsync(modelWithVersions);
+            await Assert.That(result3.Id).IsEqualTo(latestVariant.Id);
+        }
+        finally
+        {
+            modelWithVersions.SelectVariant(originalVariant);
+        }
+    }
 
-        // Test with Model input - when latest is selected, should get Model not ModelVariant back 
-        model.SelectVariant(latestVariant);
-        var result4 = await catalog.GetLatestVersionAsync(model);
-        await Assert.That(result4).IsEqualTo(model);
+    [Test]
+    public async Task GetModelVersionsAsync_ReturnsVersions_AndCapsResults()
+    {
+        var catalog = await FoundryLocalManager.Instance.GetCatalogAsync();
+
+        var models = await catalog.ListModelsAsync();
+        var modelWithVariants = models.FirstOrDefault(m => m.Variants.Count > 1);
+
+        if (modelWithVariants == null)
+        {
+            Skip.Test("No multi-version model in the catalog.");
+            return;
+        }
+
+        var versions = await catalog.GetModelVersionsAsync(modelWithVariants.Alias);
+        await Assert.That(versions).IsNotNull();
+        await Assert.That(versions.Count).IsGreaterThanOrEqualTo(2);
+
+        var capped = await catalog.GetModelVersionsAsync(modelWithVariants.Alias, maxVersions: 1);
+
+        // maxVersions caps the number of versions returned *per model name*, not the total
+        // result count. An alias with several distinct model names can therefore return one
+        // entry per name, so assert the cap per name rather than on the overall count.
+        var perName = capped.GroupBy(v => v.Info.Name);
+        foreach (var group in perName)
+        {
+            await Assert.That(group.Count()).IsLessThanOrEqualTo(1);
+        }
+    }
+
+    [Test]
+    public async Task ListModelsAsync_HonorsCancelledToken()
+    {
+        var catalog = await FoundryLocalManager.Instance.GetCatalogAsync();
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.That(async () => await catalog.ListModelsAsync(cts.Token).ConfigureAwait(false))
+            .Throws<OperationCanceledException>();
+    }
+
+    [Test]
+    public async Task SelectVariant_RefreshesReportedMetadata()
+    {
+        var catalog = await FoundryLocalManager.Instance.GetCatalogAsync();
+
+        // This alias is intentionally distinct from the aliases used by the latest-version
+        // and end-to-end tests so their model selections remain independent in parallel runs.
+        var modelWithVariants = await catalog.GetModelAsync("qwen3.5-0.8b");
+        if (modelWithVariants == null)
+        {
+            Skip.Test("The qwen3.5-0.8b model is not available in the catalog.");
+            return;
+        }
+
+        var variants = modelWithVariants.Variants.ToList();
+        if (variants.Count < 2)
+        {
+            Skip.Test("The qwen3.5-0.8b model has fewer than two variants in the catalog.");
+            return;
+        }
+
+        // Derive the original variant from the currently-selected Info rather than
+        // assuming variants[0]: native selection prefers the first cached variant.
+        var infoBefore = modelWithVariants.Info;
+        var defaultVariant = variants.First(v => v.Id == infoBefore.Id);
+        var otherVariant = variants.First(v => v.Id != infoBefore.Id);
+
+        try
+        {
+            modelWithVariants.SelectVariant(otherVariant);
+
+            // Native is the source of truth: every read must reflect the selected variant.
+            await Assert.That(modelWithVariants.Id).IsEqualTo(otherVariant.Id);
+            await Assert.That(modelWithVariants.Alias).IsEqualTo(otherVariant.Alias);
+
+            var infoAfter = modelWithVariants.Info;
+            await Assert.That(infoAfter.Id).IsEqualTo(otherVariant.Id);
+            await Assert.That(infoAfter.Name).IsEqualTo(otherVariant.Info.Name);
+            await Assert.That(infoAfter.Version).IsEqualTo(otherVariant.Info.Version);
+
+            // The earlier snapshot is an independent point-in-time value.
+            await Assert.That(infoBefore.Id).IsEqualTo(defaultVariant.Id);
+        }
+        finally
+        {
+            modelWithVariants.SelectVariant(defaultVariant);
+        }
+
+        // Selecting back refreshes again.
+        await Assert.That(modelWithVariants.Info.Id).IsEqualTo(defaultVariant.Id);
     }
 }

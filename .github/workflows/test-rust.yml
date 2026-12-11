@@ -18,7 +18,7 @@ jobs:
     defaults:
       run:
         shell: pwsh
-        working-directory: sdk_v2/rust
+        working-directory: sdk/rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -147,5 +147,5 @@ jobs:
           sdk: rust
           title: Rust
           rid: ${{ inputs.rid }}
-          path: sdk_v2/rust/TestResults
+          path: sdk/rust/TestResults
           format: logs

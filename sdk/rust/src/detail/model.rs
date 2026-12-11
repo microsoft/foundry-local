@@ -1,21 +1,28 @@
-//! Public model type backed by an internal enum.
+//! Public [`Model`] type backed by catalog-owned native handles.
 //!
-//! Users interact solely with [`Model`].  The internal representation
-//! distinguishes between a single variant and a group of variants sharing
-//! the same alias, but callers never need to know which kind they hold.
+//! A `Model` is either a single variant or a group of
+//! variants sharing an alias. Selection is tracked Rust-side (an index) and all
+//! operations delegate to the selected variant's native handle, so
+//! [`Model::info`] / [`Model::id`] always reflect the current selection.
 
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
-use super::core_interop::CoreInterop;
-use super::model_variant::ModelVariant;
+use super::api::Api;
+use super::info::build_model_info;
+use super::native::NativeModel;
+use super::task::spawn_blocking;
 use crate::error::{FoundryLocalError, Result};
-use crate::openai::AudioClient;
-use crate::openai::ChatClient;
-use crate::openai::EmbeddingClient;
 use crate::types::ModelInfo;
+
+/// One specific variant: its native handle plus the cached, immutable metadata.
+#[derive(Clone)]
+pub(crate) struct VariantData {
+    native: NativeModel,
+    info: ModelInfo,
+}
 
 /// The public model type.
 ///
@@ -23,11 +30,6 @@ use crate::types::ModelInfo;
 /// [`Catalog::get_model`](crate::Catalog::get_model)) or a single variant (as
 /// returned by [`Catalog::get_model_variant`](crate::Catalog::get_model_variant)
 /// or [`Model::variants`]).
-///
-/// When a `Model` groups multiple variants, operations are forwarded to
-/// the currently selected variant.  Use [`variants`](Model::variants) to
-/// inspect the available variants and [`select_variant`](Model::select_variant)
-/// to change the selection.
 pub struct Model {
     inner: ModelKind,
 }
@@ -69,22 +71,19 @@ impl<'a> DownloadBuilder<'a> {
 
     /// Run the configured download.
     pub async fn run(self) -> Result<()> {
-        self.model
-            .selected_variant()
-            .download_with_options(self.progress, self.cancel_flag)
-            .await
+        let native = self.model.selected_variant().native.clone();
+        let progress = self.progress;
+        let cancel_flag = self.cancel_flag;
+        spawn_blocking(move || native.download(progress, cancel_flag)).await
     }
 }
-
-#[allow(clippy::large_enum_variant)]
 enum ModelKind {
     /// A single model variant (from `get_model_variant` or `variants()`).
-    ModelVariant(ModelVariant),
+    Variant(Arc<VariantData>),
     /// A group of variants sharing the same alias (from `get_model`).
-    Model {
+    Group {
         alias: String,
-        core: Arc<CoreInterop>,
-        variants: Vec<ModelVariant>,
+        variants: Vec<Arc<VariantData>>,
         selected: AtomicUsize,
     },
 }
@@ -93,15 +92,13 @@ impl Clone for Model {
     fn clone(&self) -> Self {
         Self {
             inner: match &self.inner {
-                ModelKind::ModelVariant(v) => ModelKind::ModelVariant(v.clone()),
-                ModelKind::Model {
+                ModelKind::Variant(v) => ModelKind::Variant(v.clone()),
+                ModelKind::Group {
                     alias,
-                    core,
                     variants,
                     selected,
-                } => ModelKind::Model {
+                } => ModelKind::Group {
                     alias: alias.clone(),
-                    core: Arc::clone(core),
                     variants: variants.clone(),
                     selected: AtomicUsize::new(selected.load(Relaxed)),
                 },
@@ -113,20 +110,19 @@ impl Clone for Model {
 impl fmt::Debug for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.inner {
-            ModelKind::ModelVariant(v) => f
+            ModelKind::Variant(v) => f
                 .debug_struct("Model::ModelVariant")
-                .field("id", &v.id())
-                .field("alias", &v.alias())
+                .field("id", &v.info.id)
+                .field("alias", &v.info.alias)
                 .finish(),
-            ModelKind::Model {
+            ModelKind::Group {
                 alias,
                 variants,
                 selected,
-                ..
             } => f
                 .debug_struct("Model::Model")
                 .field("alias", alias)
-                .field("id", &variants[selected.load(Relaxed)].id())
+                .field("id", &variants[selected.load(Relaxed)].info.id)
                 .field("variants_count", &variants.len())
                 .field("selected_index", &selected.load(Relaxed))
                 .finish(),
@@ -137,58 +133,65 @@ impl fmt::Debug for Model {
 // ── Construction (crate-internal) ────────────────────────────────────────────
 
 impl Model {
-    /// Create a `Model` wrapping a single variant.
-    pub(crate) fn from_variant(variant: ModelVariant) -> Self {
-        Self {
-            inner: ModelKind::ModelVariant(variant),
-        }
+    /// Wrap a single leaf variant.
+    pub(crate) fn from_variant(api: &Arc<Api>, native: NativeModel) -> Result<Self> {
+        let info = build_model_info(api, &native)?;
+        Ok(Self {
+            inner: ModelKind::Variant(Arc::new(VariantData { native, info })),
+        })
     }
 
-    /// Create a `Model` grouping multiple variants under one alias.
-    pub(crate) fn from_group(alias: String, core: Arc<CoreInterop>) -> Self {
-        Self {
-            inner: ModelKind::Model {
+    /// Wrap an alias-group model, eagerly loading its variants.
+    pub(crate) fn from_group(api: &Arc<Api>, native: NativeModel) -> Result<Self> {
+        let group_info = build_model_info(api, &native)?;
+        let alias = group_info.alias.clone();
+
+        let mut variants = Vec::new();
+        for variant_native in native.get_variants()? {
+            let info = build_model_info(api, &variant_native)?;
+            variants.push(Arc::new(VariantData {
+                native: variant_native,
+                info,
+            }));
+        }
+
+        // A leaf masquerading as a group: fall back to a single-variant model.
+        if variants.is_empty() {
+            return Ok(Self {
+                inner: ModelKind::Variant(Arc::new(VariantData {
+                    native,
+                    info: group_info,
+                })),
+            });
+        }
+
+        // Prefer the first cached variant as the initial selection.
+        let selected = variants.iter().position(|v| v.info.cached).unwrap_or(0);
+
+        Ok(Self {
+            inner: ModelKind::Group {
                 alias,
-                core,
-                variants: Vec::new(),
-                selected: AtomicUsize::new(0),
+                variants,
+                selected: AtomicUsize::new(selected),
             },
-        }
-    }
-
-    /// Add a variant to a group.  Panics if called on a `ModelVariant` kind.
-    ///
-    /// If the new variant is cached and the current selection is not, the new
-    /// variant becomes the selected one.
-    pub(crate) fn add_variant(&mut self, variant: ModelVariant) {
-        match &mut self.inner {
-            ModelKind::Model {
-                variants, selected, ..
-            } => {
-                variants.push(variant);
-                let new_idx = variants.len() - 1;
-                let current = selected.load(Relaxed);
-                if variants[new_idx].info_ref().cached && !variants[current].info_ref().cached {
-                    selected.store(new_idx, Relaxed);
-                }
-            }
-            ModelKind::ModelVariant(_) => {
-                panic!("add_variant called on a single-variant Model");
-            }
-        }
+        })
     }
 }
 
 // ── Private helpers ──────────────────────────────────────────────────────────
 
 impl Model {
-    fn selected_variant(&self) -> &ModelVariant {
+    fn selected_variant(&self) -> &VariantData {
         match &self.inner {
-            ModelKind::ModelVariant(v) => v,
-            ModelKind::Model {
+            ModelKind::Variant(v) => v.as_ref(),
+            ModelKind::Group {
                 variants, selected, ..
-            } => &variants[selected.load(Relaxed)],
+            } => variants[selected.load(Relaxed)].as_ref(),
         }
+    }
+
+    pub(crate) fn selected_native(&self) -> &NativeModel {
+        &self.selected_variant().native
     }
 }
 
@@ -197,55 +200,72 @@ impl Model {
 impl Model {
     /// Unique identifier of the (selected) variant.
     pub fn id(&self) -> &str {
-        self.selected_variant().id()
+        &self.selected_variant().info.id
     }
 
     /// Alias shared by all variants of this model.
     pub fn alias(&self) -> &str {
         match &self.inner {
-            ModelKind::ModelVariant(v) => v.alias(),
-            ModelKind::Model { alias, .. } => alias,
+            ModelKind::Variant(v) => &v.info.alias,
+            ModelKind::Group { alias, .. } => alias,
         }
     }
 
     /// Full catalog metadata for the (selected) variant.
-    pub fn info(&self) -> &ModelInfo {
-        self.selected_variant().info()
+    ///
+    /// The native model is the source of truth. Each call returns a fresh
+    /// point-in-time snapshot so cache state remains correct after download or
+    /// removal.
+    pub fn info(&self) -> Result<ModelInfo> {
+        let variant = self.selected_variant();
+        build_model_info(&variant.native.api, &variant.native)
+    }
+
+    /// Read a string metadata property by key. Arbitrary registration keys are supported.
+    pub fn get_string_property(&self, key: &str) -> Result<Option<String>> {
+        self.selected_native().get_string_property(key)
+    }
+
+    /// Read an integer metadata property by key, returning `default_value` when it is absent.
+    pub fn get_int_property(&self, key: &str, default_value: i64) -> Result<i64> {
+        self.selected_native().get_int_property(key, default_value)
     }
 
     /// Maximum context length (in tokens), or `None` if unknown.
     pub fn context_length(&self) -> Option<u64> {
-        self.selected_variant().info().context_length
+        self.selected_variant().info.context_length
     }
 
     /// Comma-separated input modalities (e.g. `"text,image"`), or `None`.
     pub fn input_modalities(&self) -> Option<&str> {
-        self.selected_variant().info().input_modalities.as_deref()
+        self.selected_variant().info.input_modalities.as_deref()
     }
 
     /// Comma-separated output modalities (e.g. `"text"`), or `None`.
     pub fn output_modalities(&self) -> Option<&str> {
-        self.selected_variant().info().output_modalities.as_deref()
+        self.selected_variant().info.output_modalities.as_deref()
     }
 
     /// Capability tags (e.g. `"reasoning"`), or `None`.
     pub fn capabilities(&self) -> Option<&str> {
-        self.selected_variant().info().capabilities.as_deref()
+        self.selected_variant().info.capabilities.as_deref()
     }
 
     /// Whether the model supports tool/function calling, or `None`.
     pub fn supports_tool_calling(&self) -> Option<bool> {
-        self.selected_variant().info().supports_tool_calling
+        self.selected_variant().info.supports_tool_calling
     }
 
     /// Whether the (selected) variant is cached on disk.
     pub async fn is_cached(&self) -> Result<bool> {
-        self.selected_variant().is_cached().await
+        let native = self.selected_native().clone();
+        spawn_blocking(move || native.is_cached()).await
     }
 
     /// Whether the (selected) variant is loaded into memory.
     pub async fn is_loaded(&self) -> Result<bool> {
-        self.selected_variant().is_loaded().await
+        let native = self.selected_native().clone();
+        spawn_blocking(move || native.is_loaded()).await
     }
 
     /// Download the (selected) variant.  If `progress` is provided it
@@ -254,7 +274,10 @@ impl Model {
     where
         F: FnMut(f64) + Send + 'static,
     {
-        self.selected_variant().download(progress).await
+        let native = self.selected_native().clone();
+        let progress: Option<DownloadProgressCallback> =
+            progress.map(|f| Box::new(f) as DownloadProgressCallback);
+        spawn_blocking(move || native.download(progress, None)).await
     }
 
     /// Configure and run a model download with a builder.
@@ -267,37 +290,70 @@ impl Model {
 
     /// Return the local file-system path of the (selected) variant.
     pub async fn path(&self) -> Result<PathBuf> {
-        self.selected_variant().path().await
+        let native = self.selected_native().clone();
+        let id = self.id().to_owned();
+        let path = spawn_blocking(move || native.path()).await?;
+        match path {
+            Some(p) => Ok(PathBuf::from(p)),
+            None => Err(FoundryLocalError::ModelOperation {
+                reason: format!("Error getting path for model {id}. Has it been downloaded?"),
+            }),
+        }
     }
 
     /// Load the (selected) variant into memory.
     pub async fn load(&self) -> Result<()> {
-        self.selected_variant().load().await
+        let native = self.selected_native().clone();
+        spawn_blocking(move || native.load()).await
     }
 
     /// Unload the (selected) variant from memory.
-    pub async fn unload(&self) -> Result<String> {
-        self.selected_variant().unload().await
+    ///
+    /// Drop all sessions created from this model, including session clones,
+    /// before unloading it.
+    pub async fn unload(&self) -> Result<()> {
+        let native = self.selected_native().clone();
+        spawn_blocking(move || native.unload()).await
     }
 
     /// Remove the (selected) variant from the local cache.
-    pub async fn remove_from_cache(&self) -> Result<String> {
-        self.selected_variant().remove_from_cache().await
+    pub async fn remove_from_cache(&self) -> Result<()> {
+        let native = self.selected_native().clone();
+        spawn_blocking(move || native.remove_from_cache()).await
     }
 
-    /// Create a [`ChatClient`] bound to the (selected) variant.
-    pub fn create_chat_client(&self) -> ChatClient {
-        self.selected_variant().create_chat_client()
+    /// Create a [`ChatClient`](crate::openai::ChatClient) bound to the (selected) variant.
+    #[deprecated(
+        since = "2.0.0",
+        note = "The OpenAI direct clients are deprecated; use `ChatSession::new(&model)` instead."
+    )]
+    #[allow(deprecated)]
+    pub fn create_chat_client(&self) -> crate::openai::ChatClient {
+        let v = self.selected_variant();
+        crate::openai::ChatClient::new(&v.info.id, v.native.clone())
     }
 
-    /// Create an [`AudioClient`] bound to the (selected) variant.
-    pub fn create_audio_client(&self) -> AudioClient {
-        self.selected_variant().create_audio_client()
+    /// Create an [`AudioClient`](crate::openai::AudioClient) bound to the (selected) variant.
+    #[deprecated(
+        since = "2.0.0",
+        note = "The OpenAI direct clients are deprecated; use `AudioSession::new(&model)` instead."
+    )]
+    #[allow(deprecated)]
+    pub fn create_audio_client(&self) -> crate::openai::AudioClient {
+        let v = self.selected_variant();
+        crate::openai::AudioClient::new(&v.info.id, v.native.clone())
     }
 
-    /// Create an [`EmbeddingClient`] bound to the (selected) variant.
-    pub fn create_embedding_client(&self) -> EmbeddingClient {
-        self.selected_variant().create_embedding_client()
+    /// Create an [`EmbeddingClient`](crate::openai::EmbeddingClient) bound to the (selected) variant.
+    #[deprecated(
+        since = "2.0.0",
+        note = "The OpenAI direct clients are deprecated; use `EmbeddingsSession::new(&model)` \
+                instead."
+    )]
+    #[allow(deprecated)]
+    pub fn create_embedding_client(&self) -> crate::openai::EmbeddingClient {
+        let v = self.selected_variant();
+        crate::openai::EmbeddingClient::new(&v.info.id, v.native.clone())
     }
 
     /// Available variants of this model.
@@ -307,12 +363,18 @@ impl Model {
     /// this returns a single-element list containing itself.
     pub fn variants(&self) -> Vec<Arc<Model>> {
         match &self.inner {
-            ModelKind::ModelVariant(v) => {
-                vec![Arc::new(Model::from_variant(v.clone()))]
+            ModelKind::Variant(v) => {
+                vec![Arc::new(Model {
+                    inner: ModelKind::Variant(v.clone()),
+                })]
             }
-            ModelKind::Model { variants, .. } => variants
+            ModelKind::Group { variants, .. } => variants
                 .iter()
-                .map(|v| Arc::new(Model::from_variant(v.clone())))
+                .map(|v| {
+                    Arc::new(Model {
+                        inner: ModelKind::Variant(v.clone()),
+                    })
+                })
                 .collect(),
         }
     }
@@ -345,30 +407,30 @@ impl Model {
     /// with all variants available.
     pub fn select_variant_by_id(&self, id: &str) -> Result<()> {
         match &self.inner {
-            ModelKind::ModelVariant(v) => Err(FoundryLocalError::ModelOperation {
+            ModelKind::Variant(v) => Err(FoundryLocalError::ModelOperation {
                 reason: format!(
-                    "select_variant is not supported on a single variant. \
+                    "Selecting a variant is not supported on a single-variant model. \
                      Call Catalog::get_model(\"{}\") to get a model with all variants available.",
-                    v.alias()
+                    v.info.alias
                 ),
             }),
-            ModelKind::Model {
+            ModelKind::Group {
                 variants,
                 selected,
                 alias,
-                ..
-            } => match variants.iter().position(|v| v.id() == id) {
+            } => match variants.iter().position(|v| v.info.id == id) {
                 Some(pos) => {
                     selected.store(pos, Relaxed);
                     Ok(())
                 }
                 None => {
-                    let available: Vec<&str> = variants.iter().map(|v| v.id()).collect();
+                    let available: Vec<&str> =
+                        variants.iter().map(|v| v.info.id.as_str()).collect();
                     Err(FoundryLocalError::ModelOperation {
-                            reason: format!(
-                                "Variant '{id}' not found for model '{alias}'. Available: {available:?}",
-                            ),
-                        })
+                        reason: format!(
+                            "Variant '{id}' not found for model '{alias}'. Available: {available:?}",
+                        ),
+                    })
                 }
             },
         }

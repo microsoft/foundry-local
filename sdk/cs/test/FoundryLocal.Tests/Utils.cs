@@ -8,18 +8,48 @@ namespace Microsoft.AI.Foundry.Local.Tests;
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 
 using Microsoft.AI.Foundry.Local.Detail;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
-using Moq;
+#pragma warning disable CS0618 // Test helpers exercise PromptTemplate/ModelSettings which are obsolete but still supported.
 
 internal static class Utils
 {
+    /// <summary>
+    /// Resolves a path under the test project's <c>testdata/</c> output directory.
+    /// </summary>
+    internal static string TestDataPath(string filename) =>
+        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "testdata", filename));
+
+    internal static async Task AssertTranscriptSemanticallyMatches(
+        string transcript,
+        IReadOnlyCollection<string> requiredTranscriptPhrases)
+    {
+        var normalized = NormalizeTranscript(transcript);
+        foreach (var phrase in requiredTranscriptPhrases)
+        {
+            await Assert.That(normalized).Contains(phrase);
+        }
+    }
+
+    internal static string NormalizeTranscript(string value)
+    {
+        var normalized = new StringBuilder(value.Length);
+        foreach (var c in value.ToLowerInvariant())
+        {
+            // Remove punctuation/special chars and normalize whitespace for stable ASR checks.
+            normalized.Append(char.IsLetterOrDigit(c) || char.IsWhiteSpace(c) ? c : ' ');
+        }
+
+        return string.Join(" ", normalized.ToString().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries));
+    }
+
     internal struct TestCatalogInfo
     {
         internal readonly List<ModelInfo> TestCatalog { get; }
@@ -35,8 +65,16 @@ internal static class Utils
 
     internal static readonly TestCatalogInfo TestCatalog = new(true);
 
-    [Before(Assembly)]
-    public static void AssemblyInit(AssemblyHookContext _)
+    /// <summary>
+    /// True when the integration test infrastructure initialized successfully — i.e. the
+    /// shared model cache directory exists AND <see cref="FoundryLocalManager.CreateAsync"/>
+    /// completed without throwing. Tests that depend on a live manager must gate themselves
+    /// with <see cref="SkipUnlessIntegrationAttribute"/> so they skip gracefully when this
+    /// is false (build-output-only runs, sanitizer jobs, packaging-only CI, etc).
+    /// </summary>
+    internal static bool IntegrationTestsAvailable { get; private set; }
+
+    static Utils()
     {
         using var loggerFactory = LoggerFactory.Create(builder =>
         {
@@ -45,158 +83,224 @@ internal static class Utils
                 .SetMinimumLevel(LogLevel.Debug);
         });
 
-        ILogger logger = loggerFactory.CreateLogger("FoundryLocal.Tests");
+        ILogger logger = loggerFactory.CreateLogger("FoundryLocalSdkTest");
 
-        // Read configuration from appsettings.Test.json
-        logger.LogDebug("Reading configuration from appsettings.Test.json");
-        var configuration = new ConfigurationBuilder()
-            .SetBasePath(Directory.GetCurrentDirectory())
-            .AddJsonFile("appsettings.Test.json", optional: true, reloadOnChange: false)
-            .Build();
-
-        var testModelCacheDirName = configuration["TestModelCacheDirName"] ?? "test-data-shared";
-        string testDataSharedPath;
-        if (Path.IsPathRooted(testModelCacheDirName) ||
-            testModelCacheDirName.Contains(Path.DirectorySeparatorChar) ||
-            testModelCacheDirName.Contains(Path.AltDirectorySeparatorChar))
+        // FOUNDRY_TEST_DATA_DIR is required for model-dependent tests.
+        var envCacheDir = Environment.GetEnvironmentVariable("FOUNDRY_TEST_DATA_DIR");
+        if (string.IsNullOrWhiteSpace(envCacheDir))
         {
-            // It's a relative or complete filepath, resolve from current directory
-            testDataSharedPath = Path.GetFullPath(testModelCacheDirName);
-        }
-        else
-        {
-            // It's just a directory name, combine with repo root parent
-            testDataSharedPath = Path.GetFullPath(Path.Combine(GetRepoRoot(), "..", testModelCacheDirName));
+            logger.LogWarning(
+                "FOUNDRY_TEST_DATA_DIR is not set. Integration tests will be skipped.");
+            Console.Error.WriteLine(
+                "[Utils::Utils] FOUNDRY_TEST_DATA_DIR is not set. Integration tests will be skipped.");
+            return;
         }
 
-        logger.LogInformation("Using test model cache directory: {TestDataSharedPath}", testDataSharedPath);
+        string testDataSharedPath = Path.GetFullPath(envCacheDir);
+        logger.LogInformation(
+            "Using test model cache directory: {TestDataSharedPath}",
+            testDataSharedPath);
 
         if (!Directory.Exists(testDataSharedPath))
         {
-            throw new InvalidOperationException(
-                $"Test model cache directory does not exist: {testDataSharedPath}. "
-                + "See LOCAL_MODEL_TESTING.md for setup instructions.");
+            logger.LogWarning(
+                "Test model cache directory does not exist: {TestDataSharedPath}. Integration tests will be skipped. See LOCAL_MODEL_TESTING.md.",
+                testDataSharedPath);
+            Console.Error.WriteLine(
+                $"[Utils::Utils] Test model cache directory does not exist: {testDataSharedPath}. Integration tests will be skipped.");
+            return;
         }
 
+        // Echo to stdout as well so CI test-output capture (which doesn't always
+        // forward the ILogger console sink from an assembly-hook context) records
+        // exactly which path we resolved. Critical when diagnosing initialization
+        // failures from CI logs only.
+        Console.WriteLine($"[Utils::Utils] FOUNDRY_TEST_DATA_DIR env: '{envCacheDir}'");
+        Console.WriteLine($"[Utils::Utils] Resolved test model cache: '{testDataSharedPath}'");
+
+        var config = new Configuration
+        {
+            AppName = "FoundryLocalSdkTest",
+            LogLevel = Local.LogLevel.Debug,
+            Web = new Configuration.WebService
+            {
+                Urls = "http://127.0.0.1:0"
+            },
+            ModelCacheDir = testDataSharedPath,
+            LogsDir = Path.Combine(GetRepoRoot(), "sdk", "cs", "logs"),
+            // Leave as default. Currently that's a static catalog.
+            //CatalogUrls = new List<(string Url, string? Filter)>
+            //{
+            //    ("https://ai.azure.com/api/eastus/ux/v1.0", null)
+            //}
+        };
+
+        // Initialize the singleton instance.
+        // Wrapped in Task.Run so the async work runs on a thread-pool thread with no captured
+        // SynchronizationContext. Calling GetAwaiter().GetResult() directly here would deadlock
+        // if any test runner or hosting context installs a single-threaded sync context (the
+        // continuation would wait for this thread, which is blocked waiting for the result).
         try
         {
-            var config = new Configuration
-            {
-                AppName = "FoundryLocalSdkTest",
-                LogLevel = Local.LogLevel.Debug,
-                Web = new Configuration.WebService
-                {
-                    Urls = "http://127.0.0.1:0"
-                },
-                ModelCacheDir = testDataSharedPath,
-                LogsDir = Path.Combine(GetRepoRoot(), "sdk", "cs", "logs")
-            };
+            Task.Run(() => FoundryLocalManager.CreateAsync(config, logger)).GetAwaiter().GetResult();
+            IntegrationTestsAvailable = true;
 
-            // Initialize the singleton instance.
-            FoundryLocalManager.CreateAsync(config, logger).GetAwaiter().GetResult();
-
-            // standalone instance for testing individual components that skips the 'initialize' command
-            CoreInterop = new CoreInterop(logger);
+            // Dump catalog information for debugging
+            DumpCatalogInfo(logger);
         }
         catch (Exception ex)
         {
-            throw new InvalidOperationException(
-                "Failed to initialize integration test infrastructure. "
-                + "See LOCAL_MODEL_TESTING.md for setup instructions.",
-                ex);
+            // Surface the full exception detail to stdout/stderr so CI captures it. The
+            // BeforeAssemblyException wrapper only echoes the top-level message, which on
+            // FoundryLocalException is just "Error during initialization" — useless without
+            // the inner native error / stack.
+            Console.Error.WriteLine($"[Utils::Utils] FoundryLocalManager.CreateAsync failed: {ex}");
+            logger.LogWarning(ex, "FoundryLocalManager.CreateAsync failed; integration tests will be skipped.");
+
+            // DllNotFoundException (HRESULT 0x8007007E) is ambiguous — it fires when
+            // foundry_local itself is missing OR when any of its transitive deps is missing.
+            // Dump the test output dir so we can see which it is from CI logs.
+            DumpNativeBinaryLayout(logger);
+
+            // Don't rethrow: a manager-init failure must not abort the whole assembly.
+            // IntegrationTestsAvailable stays false; integration tests skip via
+            // [SkipUnlessIntegration]; pure unit tests still run.
         }
     }
 
-
-#if NET5_0_OR_GREATER
-    internal static readonly bool IsWindows = OperatingSystem.IsWindows();
-    internal static readonly bool IsLinux = OperatingSystem.IsLinux();
-    internal static readonly bool IsMacOS = OperatingSystem.IsMacOS();
-#else
-    internal static readonly bool IsWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
-    internal static readonly bool IsLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
-    internal static readonly bool IsMacOS = RuntimeInformation.IsOSPlatform(OSPlatform.OSX);
-#endif
-
-    internal static ICoreInterop CoreInterop { get; private set; } = default!;
-
-    internal static Mock<ILogger> CreateCapturingLoggerMock(List<string> sink)
+    [Before(Assembly)]
+    public static void AssemblyInit(AssemblyHookContext _)
     {
-        var mock = new Mock<ILogger>();
-        mock.Setup(x => x.Log(
-                It.IsAny<LogLevel>(),
-                It.IsAny<EventId>(),
-                It.IsAny<It.IsAnyType>(),
-                It.IsAny<Exception?>(),
-                (Func<It.IsAnyType, Exception?, string>)It.IsAny<object>()))
-            .Callback((LogLevel level, EventId id, object state, Exception? ex, Delegate formatter) =>
-            {
-                var message = formatter.DynamicInvoke(state, ex) as string;
-                sink.Add($"{level}: {message}");
-            });
-
-        return mock;
-    }
-
-    internal sealed record InteropCommandInterceptInfo
-    {
-        public string CommandName { get; init; } = default!;
-        public string? CommandInput { get; init; }
-        public string ResponseData { get; init; } = default!;
-        public string? ResponseError { get; init; }
-    }
-
-    internal static Mock<ICoreInterop> CreateCoreInteropWithIntercept(ICoreInterop coreInterop,
-                                                                      List<InteropCommandInterceptInfo> intercepts)
-    {
-        var mock = new Mock<ICoreInterop>();
-        var interceptNames = new HashSet<string>(StringComparer.InvariantCulture);
-
-        foreach (var intercept in intercepts)
+        // this is to ensure the static ctor is called
+        // there's also a path via SkipUnlessIntegrationAttribute that inits it for some tests not all
+        Console.WriteLine("AssemblyInit: IntegrationTestsAvailable = " + IntegrationTestsAvailable);
+        if (!IntegrationTestsAvailable && Environment.GetEnvironmentVariable("FOUNDRY_REQUIRE_CATALOG_FIXTURES") == "true")
         {
-            if (!interceptNames.Add(intercept.CommandName))
+            throw new InvalidOperationException("The provisioned SDK integration test manager failed to initialize.");
+        }
+    }
+
+    /// <summary>
+    /// Dumps catalog information showing all model aliases and their variants with ID and task.
+    /// Useful for debugging to see what models are available in the test environment.
+    /// </summary>
+    private static void DumpCatalogInfo(ILogger logger)
+    {
+        try
+        {
+            var manager = FoundryLocalManager.Instance;
+            var catalog = manager.GetCatalogAsync().GetAwaiter().GetResult();
+            var models = catalog.ListModelsAsync().GetAwaiter().GetResult();
+
+            logger.LogInformation("=== Model Catalog Information ===");
+            logger.LogInformation($"Total models: {models.Count}");
+            Console.WriteLine($"[Utils] Model Catalog: {models.Count} models available");
+
+            // Group models by alias
+            var modelsByAlias = models.GroupBy(m => m.Alias ?? m.Id)
+                                     .OrderBy(g => g.Key);
+
+            foreach (var group in modelsByAlias)
             {
-                throw new ArgumentException($"Duplicate intercept for command {intercept.CommandName}");
+                logger.LogInformation($"\nAlias: {group.Key}");
+                Console.WriteLine($"[Utils]   Alias: {group.Key}");
+
+                foreach (var variant in group.OrderBy(m => m.Id))
+                {
+                    logger.LogInformation($"  - ID: {variant.Id}");
+                    logger.LogInformation($"    Task: {variant.Info.Task}");
+                    logger.LogInformation($"    Device: {variant.Info.Runtime?.DeviceType}, EP: {variant.Info.Runtime?.ExecutionProvider}");
+
+                    Console.WriteLine($"[Utils]     - ID: {variant.Id}");
+                    Console.WriteLine($"[Utils]       Task: {variant.Info.Task}");
+                    Console.WriteLine($"[Utils]       Device: {variant.Info.Runtime?.DeviceType}, EP: {variant.Info.Runtime?.ExecutionProvider}");
+                }
             }
 
-            mock.Setup(x => x.ExecuteCommand(It.Is<string>(s => s == intercept.CommandName), It.IsAny<CoreInteropRequest?>()))
-                .Returns(new ICoreInterop.Response
-                {
-                    Data = intercept.ResponseData,
-                    Error = intercept.ResponseError
-                });
-
-            mock.Setup(x => x.ExecuteCommandAsync(It.Is<string>(s => s == intercept.CommandName),
-                                                  It.IsAny<CoreInteropRequest?>(),
-                                                  It.IsAny<CancellationToken?>()))
-                .ReturnsAsync(new ICoreInterop.Response
-                {
-                    Data = intercept.ResponseData,
-                    Error = intercept.ResponseError
-                });
+            logger.LogInformation("=== End Model Catalog ===");
+            Console.WriteLine("[Utils] === End Model Catalog ===");
         }
-
-        mock.Setup(x => x.ExecuteCommand(It.Is<string>(s => !interceptNames.Contains(s)),
-                                         It.IsAny<CoreInteropRequest?>()))
-            .Returns((string commandName, CoreInteropRequest? commandInput) =>
-                        coreInterop.ExecuteCommand(commandName, commandInput));
-
-        mock.Setup(x => x.ExecuteCommandAsync(It.Is<string>(s => !interceptNames.Contains(s)),
-                                              It.IsAny<CoreInteropRequest?>(),
-                                              It.IsAny<CancellationToken?>()))
-            .Returns((string commandName, CoreInteropRequest? commandInput, CancellationToken? ct) =>
-                coreInterop.ExecuteCommandAsync(commandName, commandInput, ct));
-
-        return mock;
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to dump catalog information");
+            Console.Error.WriteLine($"[Utils] Failed to dump catalog info: {ex.Message}");
+        }
     }
 
+    /// <summary>
+    /// Diagnostic helper: log the layout of native binaries around AppContext.BaseDirectory
+    /// so a DllNotFoundException in CI tells us exactly what's present vs. missing.
+    /// </summary>
+    private static void DumpNativeBinaryLayout(ILogger logger)
+    {
+        try
+        {
+            var baseDir = AppContext.BaseDirectory;
+            Console.Error.WriteLine($"[AssemblyInit] AppContext.BaseDirectory: {baseDir}");
+
+            void DumpDir(string label, string dir)
+            {
+                if (!Directory.Exists(dir))
+                {
+                    Console.Error.WriteLine($"[AssemblyInit] {label}: <missing> ({dir})");
+                    return;
+                }
+
+                Console.Error.WriteLine($"[AssemblyInit] {label}: {dir}");
+                var files = Directory.EnumerateFiles(dir, "*.*", SearchOption.TopDirectoryOnly)
+                                     .Where(f => f.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                                                 f.EndsWith(".so", StringComparison.OrdinalIgnoreCase) ||
+                                                 f.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase) ||
+                                                 f.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase))
+                                     .OrderBy(f => f);
+                foreach (var f in files)
+                {
+                    Console.Error.WriteLine($"  {Path.GetFileName(f)}");
+                }
+            }
+
+            DumpDir("baseDir native files", baseDir);
+
+            var os = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "win" :
+                     RuntimeInformation.IsOSPlatform(OSPlatform.Linux) ? "linux" :
+                     RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "osx" : "unknown";
+            var arch = RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant();
+            DumpDir($"runtimes/{os}-{arch}/native", Path.Combine(baseDir, "runtimes", $"{os}-{arch}", "native"));
+
+            var cfgPath = Path.Combine(baseDir, "foundry_local.native.cfg");
+            if (File.Exists(cfgPath))
+            {
+                Console.Error.WriteLine($"[AssemblyInit] foundry_local.native.cfg contents: {File.ReadAllText(cfgPath).Trim()}");
+            }
+            else
+            {
+                Console.Error.WriteLine($"[AssemblyInit] foundry_local.native.cfg: <not present>");
+            }
+        }
+        catch (Exception dumpEx)
+        {
+            Console.Error.WriteLine($"[AssemblyInit] DumpNativeBinaryLayout failed: {dumpEx}");
+        }
+    }
+
+    internal static bool IsRunningInCI()
+    {
+        var azureDevOps = Environment.GetEnvironmentVariable("TF_BUILD");
+        var githubActions = Environment.GetEnvironmentVariable("GITHUB_ACTIONS");
+        var ci = Environment.GetEnvironmentVariable("CI");
+        var isCI = string.Equals(azureDevOps, "True", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(githubActions, "true", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ci, "true", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ci, "1", StringComparison.OrdinalIgnoreCase);
+
+        return isCI;
+    }
 
     private static List<ModelInfo> BuildTestCatalog(bool includeCuda = true)
     {
-        // Mirrors MOCK_CATALOG_DATA ordering and fields (Python tests)
         var common = new
         {
-            ProviderType = "AzureFoundry",
+            ProviderType = "FoundryLocal",
             Version = 1,
             ModelType = "ONNX",
             PromptTemplate = (PromptTemplate?)null,
@@ -446,41 +550,22 @@ internal static class Utils
     private static string GetSourceFilePath([CallerFilePath] string path = "") => path;
 
     // Gets the root directory of the foundry-local-sdk repository by finding the .git directory.
-    private static string GetRepoRoot()
+    // In a regular checkout `.git` is a directory; in a git worktree it's a file pointing to
+    // the main repo's worktrees/ entry — accept either form.
+    internal static string GetRepoRoot()
     {
         var sourceFile = GetSourceFilePath();
         var dir = new DirectoryInfo(Path.GetDirectoryName(sourceFile)!);
 
         while (dir != null)
         {
-            if (Directory.Exists(Path.Combine(dir.FullName, ".git")))
+            var gitPath = Path.Combine(dir.FullName, ".git");
+            if (Directory.Exists(gitPath) || File.Exists(gitPath))
                 return dir.FullName;
 
             dir = dir.Parent;
         }
 
         throw new InvalidOperationException("Could not find git repository root from test file location");
-    }
-
-    /// <summary>
-    /// Patches max_length in a cached model's genai_config.json to a small value.
-    /// ORT GenAI allocates a KV cache sized by max_length; the default (32768) can cause
-    /// OOM when multiple models are loaded. Embedding models only need a single forward pass
-    /// so a small max_length is sufficient.
-    /// </summary>
-    internal static void PatchModelMaxLength(string modelDirName, string variantSubDir, int newMaxLength = 512)
-    {
-        var repoRoot = new DirectoryInfo(GetRepoRoot());
-        var configPath = Path.Combine(repoRoot.Parent!.FullName, "test-data-shared",
-            modelDirName, variantSubDir, "genai_config.json");
-
-        if (!File.Exists(configPath)) return;
-
-        var json = File.ReadAllText(configPath);
-        if (json.Contains("\"max_length\": 32768"))
-        {
-            json = json.Replace("\"max_length\": 32768", $"\"max_length\": {newMaxLength}");
-            File.WriteAllText(configPath, json);
-        }
     }
 }

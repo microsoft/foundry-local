@@ -1,6 +1,6 @@
 ---
 description: "Use when changing tool schemas, structured generation, tool-call parsing, recovery, or coding-agent qualification."
-applyTo: "sdk_v2/cpp/src/inferencing/generative/{chat,toolcalling}/**"
+applyTo: "sdk/cpp/src/inferencing/generative/{chat,toolcalling}/**"
 ---
 # Structured tool calling
 
@@ -33,4 +33,4 @@ applyTo: "sdk_v2/cpp/src/inferencing/generative/{chat,toolcalling}/**"
   Process the complete event batch before expiry decisions and preserve cancellation of queued requests.
 - Tiny Engine tests prove native grammar/control behavior, not trained-model argument fidelity. Qualification also
   requires `test/manual/tool_call_gate.py` and the real Copilot CLI gate in `native`, `minlength`, and `oneof` profiles,
-  including exact adversarial source bytes and recovery from real tool/test failures. See `sdk_v2/cpp/README.md`.
+  including exact adversarial source bytes and recovery from real tool/test failures. See `sdk/cpp/README.md`.

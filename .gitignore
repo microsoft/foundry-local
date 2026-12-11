@@ -9,7 +9,7 @@ obj/
 
 # build, distribute, and bins
 build/
-!sdk_v2/cpp/nuget/build/
+!sdk/cpp/nuget/build/
 build_*/
 .build_debug/*
 .build_release/*
@@ -26,10 +26,8 @@ __pycache__/
 node_modules/
 packages/
 package-lock.json
-# sdk_v2/js commits its lockfile to give CI deterministic, faster restores
-# via `npm ci`. v1/samples/www intentionally float, so the global rule above
-# stays in place and this negation re-includes only the v2 SDK lockfile.
-!/sdk_v2/js/package-lock.json
+# Commit the SDK lockfile for deterministic CI restores via `npm ci`.
+!/sdk/js/package-lock.json
 prebuilds/
 
 # Rust build targets
@@ -45,10 +43,7 @@ logs/
 # Local NuGet packages built from source
 local-packages/
 
-# JS SDK downloaded native core binaries
-sdk/js/foundry-local-core/
-
-# sdk_v2/js pack-prebuilds.mjs stages deps_versions.json into sdk_v2/js/
+# sdk/js pack-prebuilds.mjs stages deps_versions.json into sdk/js/
 # at publish time so the tarball can carry it. The repo source of truth
-# stays at sdk_v2/deps_versions.json; the copy is generated.
-/sdk_v2/js/deps_versions.json
+# stays at sdk/deps_versions.json; the copy is generated.
+/sdk/js/deps_versions.json

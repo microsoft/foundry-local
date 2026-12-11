@@ -1,107 +1,65 @@
-/**
- * Configuration options for the Foundry Local SDK.
- * Use a plain object with these properties to configure the SDK.
- */
+// Configuration shape for FoundryLocalManager.
+
 export interface FoundryLocalConfig {
-    /**
-     * **REQUIRED** The name of the application using the SDK.
-     * Used for identifying the application in logs and telemetry.
-     */
-    appName: string;
+  /** **REQUIRED** Application name. Used to namespace SDK data on disk. */
+  appName: string;
 
-    /**
-     * The directory where application data should be stored.
-     * Optional. Defaults to `{user_home}/.{appName}`.
-     */
-    appDataDir?: string;
+  /** Application data directory. */
+  appDataDir?: string;
 
-    /**
-     * The directory where models are downloaded and cached.
-     * Optional. Defaults to `{appDataDir}/cache/models`.
-     */
-    modelCacheDir?: string;
+  /** Override the on-disk model cache directory. */
+  modelCacheDir?: string;
 
-    /**
-     * The directory where log files are written.
-     * Optional. Defaults to `{appDataDir}/logs`.
-     */
-    logsDir?: string;
+  /** Directory for log files. */
+  logsDir?: string;
 
-    /**
-     * The logging level for the SDK.
-     * Optional. Valid values: 'trace', 'debug', 'info', 'warn', 'error', 'fatal'.
-     * Defaults to 'warn'.
-     */
-    logLevel?: 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal';
+  /** Logging level. */
+  logLevel?: "trace" | "debug" | "info" | "warn" | "error" | "fatal";
 
-    /**
-     * The URL(s) for the local web service to bind to.
-     * Optional. Multiple URLs can be separated by semicolons.
-     * Example: "http://127.0.0.1:8080"
-     */
-    webServiceUrls?: string;
+  /** Web service bind URL. */
+  webServiceUrls?: string;
 
-    /**
-     * The external URL if the web service is running in a separate process.
-     * Optional. This is used to connect to an existing service instance.
-     */
-    serviceEndpoint?: string;
+  /** External service URL (when the web service runs in a separate process). */
+  serviceEndpoint?: string;
 
-    /**
-     * The path to the directory containing the native Foundry Local Core libraries.
-     * Optional. This directory must contain `Microsoft.AI.Foundry.Local.Core`, `onnxruntime`, and `onnxruntime-genai` binaries.
-     * If not provided, the SDK attempts to discover them in standard locations.
-     */
-    libraryPath?: string;
+  /**
+   * Route execution through the packaged native shared host. Defaults to false.
+   * Discovery does not start it; execution starts or joins a compatible host. Disposal releases only this client.
+   * Cannot be combined with serviceEndpoint.
+   */
+  useSharedHost?: boolean;
 
-    /**
-     * Additional settings to pass to the core.
-     * Optional. Internal use only.
-     */
-    additionalSettings?: { [key: string]: string };
+  /** Disable non-essential telemetry. Foundry Local may still send a minimal ProcessInfo event. Defaults to false. */
+  disableNonessentialTelemetry?: boolean;
+
+  /**
+   * Directory containing the native Foundry Local library (`foundry_local.dll` on Windows, `libfoundry_local.so`
+   * on Linux, `libfoundry_local.dylib` on macOS). When set, the SDK pre-loads the library from this directory
+   * before the addon resolves its dependencies. Must be applied before the first manager construction — once the
+   * native addon is loaded, the path cannot be changed.
+   */
+  libraryPath?: string;
+
+  /** Bag of additional settings passed through to the core. */
+  additionalSettings?: { [key: string]: string };
 }
 
-// Log level mapping from JS-style to C#-style
-const LOG_LEVEL_MAP: { [key: string]: string } = {
-    'trace': 'Verbose',
-    'debug': 'Debug',
-    'info': 'Information',
-    'warn': 'Warning',
-    'error': 'Error',
-    'fatal': 'Fatal'
-};
-
-// Internal Configuration class (not exported)
-export class Configuration {
-    public params: { [key: string]: string };
-
-    constructor(config: FoundryLocalConfig) {
-        if (!config) {
-            throw new Error("Configuration must be provided.");
-        }
-
-        if (!config.appName || config.appName.trim() === "") {
-            throw new Error("appName must be set to a valid application name.");
-        }
-
-        this.params = {
-            'AppName': config.appName
-        };
-
-        if (config.appDataDir) this.params['AppDataDir'] = config.appDataDir;
-        if (config.modelCacheDir) this.params['ModelCacheDir'] = config.modelCacheDir;
-        if (config.logsDir) this.params['LogsDir'] = config.logsDir;
-        if (config.logLevel) this.params['LogLevel'] = LOG_LEVEL_MAP[config.logLevel] || config.logLevel;
-        if (config.webServiceUrls) this.params['WebServiceUrls'] = config.webServiceUrls;
-        if (config.serviceEndpoint) this.params['WebServiceExternalUrl'] = config.serviceEndpoint;
-        if (config.libraryPath) this.params['FoundryLocalCorePath'] = config.libraryPath;
-
-        // Flatten additional settings into params
-        if (config.additionalSettings) {
-            for (const key in config.additionalSettings) {
-                this.params[key] = config.additionalSettings[key];
-            }
-        }
-    }
-}
-
+/**
+ * The set of property names recognised on `FoundryLocalConfig`. Used by `FoundryLocalManager` to reject
+ * typos (e.g. `cachePath` instead of `modelCacheDir`) that would otherwise be silently ignored.
+ *
+ * Keep in sync with the `FoundryLocalConfig` interface above.
+ */
+export const FOUNDRY_LOCAL_CONFIG_KEYS: ReadonlySet<keyof FoundryLocalConfig> = new Set<keyof FoundryLocalConfig>([
+  "appName",
+  "appDataDir",
+  "modelCacheDir",
+  "logsDir",
+  "logLevel",
+  "webServiceUrls",
+  "serviceEndpoint",
+  "useSharedHost",
+  "disableNonessentialTelemetry",
+  "libraryPath",
+  "additionalSettings",
+]);

@@ -1,409 +1,248 @@
-import { CoreInterop } from '../detail/coreInterop.js';
-import { LiveAudioTranscriptionResponse, parseTranscriptionResult, tryParseCoreError } from './liveAudioTypes.js';
+// `LiveAudioTranscriptionSession`. Push PCM audio chunks via `append()` and consume transcription results via
+// `getStream()`. The native audio session streams raw text tokens through `Session.processStreamingRequest`; this
+// class wraps each token in a `LiveAudioTranscriptionResponse` and passes it through a
+// small Promise-based async buffer that `getStream()` yields from.
 
-/**
- * Audio format settings for a streaming session.
- * Must be configured before calling start().
- * Settings are frozen once the session starts.
- */
+import { ItemQueue } from "../item-queue.js";
+import { Item, type SpeechResultItem } from "../items.js";
+import type { Model } from "../model.js";
+import { Request } from "../request.js";
+import { AudioSession } from "../session.js";
+import type { LiveAudioTranscriptionResponse } from "./liveAudioTypes.js";
+
+type State = "Created" | "Started" | "Stopped" | "Disposed";
+
 export class LiveAudioTranscriptionOptions {
-    /** PCM sample rate in Hz. Default: 16000. */
-    sampleRate: number = 16000;
-    /** Number of audio channels. Default: 1 (mono). */
-    channels: number = 1;
-    /** Bits per sample. Default: 16. */
-    bitsPerSample: number = 16;
-    /** Optional BCP-47 language hint (e.g., "en", "zh"). */
-    language?: string;
-    /** Maximum number of audio chunks buffered in the internal push queue. Default: 100. */
-    pushQueueCapacity: number = 100;
-
-    /** @internal Create a frozen copy of these settings. */
-    snapshot(): LiveAudioTranscriptionOptions {
-        const copy = new LiveAudioTranscriptionOptions();
-        copy.sampleRate = this.sampleRate;
-        copy.channels = this.channels;
-        copy.bitsPerSample = this.bitsPerSample;
-        copy.language = this.language;
-        copy.pushQueueCapacity = this.pushQueueCapacity;
-        return Object.freeze(copy) as LiveAudioTranscriptionOptions;
-    }
+  sampleRate = 16000;
+  channels = 1;
+  bitsPerSample = 16;
+  language?: string;
+  pushQueueCapacity = 100;
 }
 
 /**
- * Internal async queue that acts like C#'s Channel<T>.
- * Supports a single consumer reading via async iteration and multiple producers writing.
- * @internal
+ * @deprecated The OpenAI direct client is deprecated and will be removed at the end of 2026.
+ * Use AudioSession streaming instead. OpenAI types remain supported for the web-server path.
  */
-class AsyncQueue<T> {
-    private queue: T[] = [];
-    private waitingResolve: ((value: IteratorResult<T>) => void) | null = null;
-    private completed = false;
-    private completionError: Error | null = null;
-    private maxCapacity: number;
-    private backpressureQueue: (() => void)[] = [];
+export class LiveAudioTranscriptionSession implements AsyncDisposable, Disposable {
+  readonly #model: Model;
+  public settings = new LiveAudioTranscriptionOptions();
 
-    constructor(maxCapacity: number = Infinity) {
-        this.maxCapacity = maxCapacity;
+  #state: State = "Created";
+  #queue: ItemQueue | undefined;
+  #session: AudioSession | undefined;
+  #request: Request | undefined;
+  #processingPromise: Promise<void> | undefined;
+
+  // Async buffer driving `getStream()`. A single pending resolver is woken whenever a response is enqueued or
+  // the stream completes.
+  #pending: LiveAudioTranscriptionResponse[] = [];
+  #waiter: (() => void) | null = null;
+  #streamDone = false;
+  #streamError: unknown = null;
+
+  /** @internal — construct via `audioClient.createLiveTranscriptionSession()`. */
+  constructor(model: Model) {
+    this.#model = model;
+  }
+
+  /** @internal Identifies the model the session is bound to. */
+  get modelId(): string {
+    return this.#model.id;
+  }
+
+  async start(): Promise<void> {
+    this.#throwIfDisposed();
+    if (this.#state === "Started") {
+      throw new Error(`Session can only be started when not running (was ${this.#state}).`);
     }
 
-    /** Push an item. If at capacity, waits until space is available. */
-    async write(item: T): Promise<void> {
-        if (this.completed) {
-            throw new Error('Cannot write to a completed queue.');
-        }
-
-        if (this.waitingResolve) {
-            const resolve = this.waitingResolve;
-            this.waitingResolve = null;
-            resolve({ value: item, done: false });
-            return;
-        }
-
-        while (this.queue.length >= this.maxCapacity) {
-            await new Promise<void>((resolve) => {
-                this.backpressureQueue.push(resolve);
-            });
-        }
-
-        if (this.completed) {
-            throw new Error('Cannot write to a completed queue.');
-        }
-
-        this.queue.push(item);
+    if (this.#state === "Stopped") {
+      // Prior run finished. Release old native handles before creating a new
+      // streaming pipeline for the next run.
+      this.#queue?.dispose();
+      this.#session?.dispose();
+      this.#queue = undefined;
+      this.#session = undefined;
+      this.#request = undefined;
+      this.#processingPromise = undefined;
     }
 
-    /** Push an item synchronously (no backpressure wait). Returns false if completed or at capacity. */
-    tryWrite(item: T): boolean {
-        if (this.completed) return false;
+    // Per-run stream state. Reset before wiring the new processing task.
+    this.#pending = [];
+    this.#waiter = null;
+    this.#streamDone = false;
+    this.#streamError = null;
 
-        if (this.waitingResolve) {
-            const resolve = this.waitingResolve;
-            this.waitingResolve = null;
-            resolve({ value: item, done: false });
-            return true;
-        }
+    const activeLanguage = this.settings.language;
+    const descriptor = Item.audioDescriptor("pcm", this.settings.sampleRate, this.settings.channels);
 
-        if (this.queue.length >= this.maxCapacity) {
-            return false;
-        }
-
-        this.queue.push(item);
-        return true;
+    this.#queue = new ItemQueue();
+    this.#session = new AudioSession(this.#model);
+    this.#request = new Request();
+    this.#request.addItem(descriptor);
+    this.#request.addItem(this.#queue);
+    if (activeLanguage !== undefined) {
+      this.#request.setOptions({ additionalOptions: { language: activeLanguage } });
     }
 
-    /** Signal that no more items will be written. */
-    complete(error?: Error): void {
-        if (this.completed) return;
-        this.completed = true;
-        this.completionError = error ?? null;
+    const session = this.#session;
+    const request = this.#request;
 
-        // Release all blocked writers
-        for (const resolve of this.backpressureQueue) {
-            resolve();
+    // Kick off streaming without awaiting. The native ProcessRequest runs on
+    // a libuv worker thread, so the JS thread is free to push chunks into
+    // the queue concurrently.
+    this.#processingPromise = (async () => {
+      try {
+        const stream = session.processStreamingRequest(request);
+        for await (const item of stream) {
+          if (item.type !== "speechSegment") continue;
+          if (item.text === "") continue;
+          // Per-token partial result from AudioSession. `is_final` here marks the last message in the stream
+          // (set by the final-Response drain below), not per-segment finality, so segment-level
+          // `kind === "final"` on intermediate items is intentionally not propagated.
+          this.#enqueueResponse({
+            is_final: false,
+            content: [{ text: item.text, transcript: item.text }],
+          });
         }
-        this.backpressureQueue = [];
+        // Final aggregate transcript — sourced from the terminal Response's speechResult item rather than
+        // locally concatenated tokens so we get the canonical model output (with whatever post-processing the
+        // native side applied) and stay consistent with non-streaming Response semantics.
+        const response = await stream.response;
+        const finalText =
+          response.output.find((it): it is SpeechResultItem => it.type === "speechResult")?.text ?? "";
+        if (finalText !== "") {
+          this.#enqueueResponse({
+            is_final: true,
+            content: [{ text: finalText, transcript: finalText }],
+          });
+        }
+        this.#completeStream();
+      } catch (err) {
+        this.#failStream(err);
+      }
+    })();
 
-        if (this.waitingResolve) {
-            const resolve = this.waitingResolve;
-            this.waitingResolve = null;
-            resolve({ value: undefined as any, done: true });
+    this.#state = "Started";
+  }
+
+  async append(pcmData: Uint8Array): Promise<void> {
+    this.#throwIfDisposed();
+    if (this.#state !== "Started") {
+      throw new Error(`Session must be Started to append audio (was ${this.#state}).`);
+    }
+    if (!(pcmData instanceof Uint8Array)) {
+      throw new TypeError("append(pcmData): expected a Uint8Array");
+    }
+    // Copy so the caller's buffer is not pinned for the lifetime of the queue.
+    const copy = new Uint8Array(pcmData.length);
+    copy.set(pcmData);
+    // queue exists because state === Started.
+    (this.#queue as ItemQueue).push(Item.bytes(copy));
+  }
+
+  async *getStream(): AsyncGenerator<LiveAudioTranscriptionResponse> {
+    this.#throwIfDisposed();
+    if (this.#state !== "Started") {
+      throw new Error(`Session must be Started to read stream (was ${this.#state}).`);
+    }
+    while (true) {
+      const next = this.#pending.shift();
+      if (next !== undefined) {
+        yield next;
+        continue;
+      }
+      if (this.#streamDone) {
+        if (this.#streamError !== null) {
+          throw this.#streamError;
         }
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        this.#waiter = resolve;
+      });
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.#throwIfDisposed();
+    if (this.#state !== "Started") {
+      // Created (never started) or already Stopped — no-op.
+      return;
+    }
+    // Signal end-of-input to the consumer side of the queue. The native
+    // ProcessRequest will drain remaining items and return.
+    this.#queue?.markFinished();
+    if (this.#processingPromise !== undefined) {
+      try {
+        await this.#processingPromise;
+      } catch {
+        // Errors surface to consumers via getStream(); swallow here.
+      }
+    }
+    this.#state = "Stopped";
+  }
+
+  async dispose(): Promise<void> {
+    if (this.#state === "Disposed") return;
+
+    if (this.#state === "Started") {
+      try {
+        await this.stop();
+      } catch {
+        // Keep dispose() best-effort and non-throwing. Stream errors already
+        // surface through getStream().
+      }
     }
 
-    get error(): Error | null {
-        return this.completionError;
+    this.#queue?.dispose();
+    this.#session?.dispose();
+    // Request has no dispose() — it's released by GC once the native
+    // streaming worker drops its pin.
+    this.#queue = undefined;
+    this.#session = undefined;
+    this.#request = undefined;
+    this.#state = "Disposed";
+  }
+
+  [Symbol.dispose](): void {
+    void this.dispose();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.dispose();
+  }
+
+  #throwIfDisposed(): void {
+    if (this.#state === "Disposed") {
+      throw new Error("LiveAudioTranscriptionSession: already disposed");
     }
+  }
 
-    /** Async iterator for consuming items. */
-    async *[Symbol.asyncIterator](): AsyncGenerator<T> {
-        while (true) {
-            if (this.backpressureQueue.length > 0 && this.queue.length < this.maxCapacity) {
-                const resolve = this.backpressureQueue.shift()!;
-                resolve();
-            }
+  #enqueueResponse(response: LiveAudioTranscriptionResponse): void {
+    this.#pending.push(response);
+    this.#wake();
+  }
 
-            if (this.queue.length > 0) {
-                yield this.queue.shift()!;
-                continue;
-            }
+  #completeStream(): void {
+    if (this.#streamDone) return;
+    this.#streamDone = true;
+    this.#wake();
+  }
 
-            if (this.completed) {
-                if (this.completionError) {
-                    throw this.completionError;
-                }
-                return;
-            }
+  #failStream(err: unknown): void {
+    if (this.#streamDone) return;
+    this.#streamError = err;
+    this.#streamDone = true;
+    this.#wake();
+  }
 
-            const result = await new Promise<IteratorResult<T>>((resolve) => {
-                this.waitingResolve = resolve;
-            });
-
-            if (result.done) {
-                if (this.completionError) {
-                    throw this.completionError;
-                }
-                return;
-            }
-
-            yield result.value;
-        }
+  #wake(): void {
+    const w = this.#waiter;
+    if (w !== null) {
+      this.#waiter = null;
+      w();
     }
-}
-
-/**
- * Client for real-time audio streaming ASR (Automatic Speech Recognition).
- * Audio data from a microphone (or other source) is pushed in as PCM chunks,
- * and transcription results are returned as an async iterable.
- *
- * Mirrors the C# LiveAudioTranscriptionSession.
- */
-export class LiveAudioTranscriptionSession {
-    private modelId: string;
-    private coreInterop: CoreInterop;
-
-    private sessionHandle: string | null = null;
-    private started = false;
-    private stopped = false;
-
-    private outputQueue: AsyncQueue<LiveAudioTranscriptionResponse> | null = null;
-    private pushQueue: AsyncQueue<Uint8Array> | null = null;
-    private pushLoopPromise: Promise<void> | null = null;
-    private activeSettings: LiveAudioTranscriptionOptions | null = null;
-    private sessionAbortController: AbortController | null = null;
-    private streamConsumed = false;
-
-    /**
-     * Configuration settings for the streaming session.
-     * Must be configured before calling start(). Settings are snapshotted at start();
-     * changes made after start() are ignored for the current session.
-     */
-    public settings = new LiveAudioTranscriptionOptions();
-
-    /**
-     * @internal
-     * Users should create sessions via AudioClient.createLiveTranscriptionSession().
-     */
-    constructor(modelId: string, coreInterop: CoreInterop) {
-        this.modelId = modelId;
-        this.coreInterop = coreInterop;
-    }
-
-    /**
-     * Start a real-time audio streaming session.
-     * Must be called before append() or getStream().
-     * Settings are frozen after this call.
-     */
-    public async start(): Promise<void> {
-        if (this.started) {
-            throw new Error('Streaming session already started. Call stop() first.');
-        }
-
-        this.activeSettings = this.settings.snapshot();
-        this.outputQueue = new AsyncQueue<LiveAudioTranscriptionResponse>();
-        this.pushQueue = new AsyncQueue<Uint8Array>(this.activeSettings.pushQueueCapacity);
-        this.streamConsumed = false;
-
-        const params: Record<string, string> = {
-            Model: this.modelId,
-            SampleRate: this.activeSettings.sampleRate.toString(),
-            Channels: this.activeSettings.channels.toString(),
-            BitsPerSample: this.activeSettings.bitsPerSample.toString(),
-        };
-
-        if (this.activeSettings.language) {
-            params['Language'] = this.activeSettings.language;
-        }
-
-        try {
-            const response = this.coreInterop.executeCommand("audio_stream_start", {
-                Params: params
-            });
-
-            this.sessionHandle = response;
-            if (!this.sessionHandle) {
-                throw new Error('Native core did not return a session handle.');
-            }
-        } catch (error) {
-            const err = new Error(
-                `Error starting audio stream session: ${error instanceof Error ? error.message : String(error)}`,
-                { cause: error }
-            );
-            this.outputQueue.complete(err);
-            throw err;
-        }
-
-        this.started = true;
-        this.stopped = false;
-
-        this.sessionAbortController = new AbortController();
-        this.pushLoopPromise = this.pushLoop();
-    }
-
-    /**
-     * Push a chunk of raw PCM audio data to the streaming session.
-     * Can be called from any context. Chunks are internally queued
-     * and serialized to native core one at a time.
-     *
-     * @param pcmData - Raw PCM audio bytes matching the configured format.
-     */
-    public async append(pcmData: Uint8Array): Promise<void> {
-        if (!this.started || this.stopped) {
-            throw new Error('No active streaming session. Call start() first.');
-        }
-
-        const copy = new Uint8Array(pcmData.length);
-        copy.set(pcmData);
-
-        await this.pushQueue!.write(copy);
-    }
-
-    /**
-     * Internal loop that drains the push queue and sends chunks to native core one at a time.
-     * Terminates the session on any native error.
-     * @internal
-     */
-    private async pushLoop(): Promise<void> {
-        try {
-            for await (const audioData of this.pushQueue!) {
-                if (this.sessionAbortController?.signal.aborted) {
-                    break;
-                }
-
-                try {
-                    const responseData = this.coreInterop.executeCommandWithBinary("audio_stream_push", {
-                        Params: {
-                            SessionHandle: this.sessionHandle!,
-                        }
-                    }, audioData);
-
-                    // Parse transcription result from push response and surface it
-                    if (responseData) {
-                        try {
-                            const result = parseTranscriptionResult(responseData);
-                            const text = result.content?.[0]?.text;
-                            if (text !== undefined && text !== null && text !== '') {
-                                this.outputQueue?.tryWrite(result);
-                            }
-                        } catch {
-                            // Non-fatal: log and continue if response isn't a transcription result
-                        }
-                    }
-                } catch (error) {
-                    const errorMsg = error instanceof Error ? error.message : String(error);
-                    const errorInfo = tryParseCoreError(errorMsg);
-
-                    const fatalError = new Error(
-                        `Push failed (code=${errorInfo?.code ?? 'UNKNOWN'}): ${errorMsg}`,
-                        { cause: error }
-                    );
-                    this.stopped = true;
-                    this.started = false;
-                    this.pushQueue?.complete(fatalError);
-                    this.outputQueue?.complete(fatalError);
-                    return;
-                }
-            }
-        } catch (error) {
-            if (this.sessionAbortController?.signal.aborted) {
-                return;
-            }
-            const err = error instanceof Error ? error : new Error(String(error));
-            this.outputQueue?.complete(new Error('Push loop terminated unexpectedly.', { cause: err }));
-        }
-    }
-
-    /**
-     * Get the async iterable of transcription results.
-     * Results arrive as the native ASR engine processes audio data.
-     *
-     * Usage:
-     * ```ts
-     * for await (const result of session.getStream()) {
-     *     console.log(result.content[0].text);
-     * }
-     * ```
-     */
-    public async *getStream(): AsyncGenerator<LiveAudioTranscriptionResponse> {
-        if (!this.outputQueue) {
-            throw new Error('No active streaming session. Call start() first.');
-        }
-        if (this.streamConsumed) {
-            throw new Error('getStream() can only be called once per session. The output stream has already been consumed.');
-        }
-        this.streamConsumed = true;
-
-        for await (const item of this.outputQueue) {
-            yield item;
-        }
-    }
-
-    /**
-     * Signal end-of-audio and stop the streaming session.
-     * Any remaining buffered audio in the push queue will be drained to native core first.
-     * Final results are delivered through getStream() before it completes.
-     */
-    public async stop(): Promise<void> {
-        if (!this.started || this.stopped) {
-            return;
-        }
-
-        this.stopped = true;
-
-        this.pushQueue?.complete();
-
-        if (this.pushLoopPromise) {
-            await this.pushLoopPromise;
-        }
-
-        this.sessionAbortController?.abort();
-
-        let stopError: Error | null = null;
-        try {
-            const responseData = this.coreInterop.executeCommand("audio_stream_stop", {
-                Params: { SessionHandle: this.sessionHandle! }
-            });
-
-            // Parse final transcription from stop response
-            if (responseData) {
-                try {
-                    const finalResult = parseTranscriptionResult(responseData);
-                    if (finalResult.content?.[0]?.text) {
-                        this.outputQueue?.tryWrite(finalResult);
-                    }
-                } catch {
-                    // Non-fatal
-                }
-            }
-        } catch (error) {
-            stopError = error instanceof Error ? error : new Error(String(error));
-        }
-
-        this.sessionHandle = null;
-        this.started = false;
-        this.sessionAbortController = null;
-
-        this.outputQueue?.complete();
-
-        if (stopError) {
-            throw new Error(
-                `Error stopping audio stream session: ${stopError.message}`,
-                { cause: stopError }
-            );
-        }
-    }
-
-    /**
-     * Dispose the client and stop any active session.
-     * Safe to call multiple times.
-     */
-    public async dispose(): Promise<void> {
-        try {
-            if (this.started && !this.stopped) {
-                await this.stop();
-            }
-        } catch {
-            // Swallow errors during best-effort cleanup to keep dispose() silent.
-        }
-    }
+  }
 }

@@ -1,11 +1,13 @@
 //! OpenAI-compatible audio transcription client.
+#![allow(deprecated)] // this module implements the deprecated OpenAI facade
 
 use std::path::Path;
-use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::detail::core_interop::CoreInterop;
+use crate::detail::native::NativeModel;
+use crate::detail::session::{run_openai_json_streaming, NativeSession};
+use crate::detail::task::spawn_blocking;
 use crate::error::{FoundryLocalError, Result};
 
 use super::json_stream::JsonStream;
@@ -90,14 +92,14 @@ impl AudioClientSettings {
     fn serialize(&self, model_id: &str, file_name: &str) -> Value {
         let mut map = serde_json::Map::new();
 
-        map.insert("Model".into(), json!(model_id));
-        map.insert("FileName".into(), json!(file_name));
+        map.insert("model".into(), json!(model_id));
+        map.insert("filename".into(), json!(file_name));
 
         if let Some(ref lang) = self.language {
-            map.insert("Language".into(), json!(lang));
+            map.insert("language".into(), json!(lang));
         }
         if let Some(temp) = self.temperature {
-            map.insert("Temperature".into(), json!(temp));
+            map.insert("temperature".into(), json!(temp));
         }
 
         Value::Object(map)
@@ -110,17 +112,22 @@ impl AudioClientSettings {
 pub type AudioTranscriptionStream = JsonStream<AudioTranscriptionResponse>;
 
 /// Client for OpenAI-compatible audio transcription backed by a local model.
+#[deprecated(
+    since = "2.0.0",
+    note = "The OpenAI direct clients are deprecated; use the Session API instead \
+            (`AudioSession::new(&model)`)."
+)]
 pub struct AudioClient {
     model_id: String,
-    core: Arc<CoreInterop>,
+    model: NativeModel,
     settings: AudioClientSettings,
 }
 
 impl AudioClient {
-    pub(crate) fn new(model_id: &str, core: Arc<CoreInterop>) -> Self {
+    pub(crate) fn new(model_id: &str, model: NativeModel) -> Self {
         Self {
             model_id: model_id.to_owned(),
-            core,
+            model,
             settings: AudioClientSettings::default(),
         }
     }
@@ -152,16 +159,11 @@ impl AudioClient {
         Self::validate_path(path_str)?;
 
         let request = self.settings.serialize(&self.model_id, path_str);
-        let params = json!({
-            "Params": {
-                "OpenAICreateRequest": serde_json::to_string(&request)?
-            }
-        });
+        let request_json = serde_json::to_string(&request)?;
+        let model = self.model.clone();
 
-        let raw = self
-            .core
-            .execute_command_async("audio_transcribe".into(), Some(params))
-            .await?;
+        let raw = crate::detail::session::run_openai_json(model, request_json).await?;
+
         let parsed: AudioTranscriptionResponse = serde_json::from_str(&raw)?;
         Ok(parsed)
     }
@@ -182,19 +184,12 @@ impl AudioClient {
         Self::validate_path(path_str)?;
 
         let request = self.settings.serialize(&self.model_id, path_str);
+        let request_json = serde_json::to_string(&request)?;
+        let model = self.model.clone();
 
-        let params = json!({
-            "Params": {
-                "OpenAICreateRequest": serde_json::to_string(&request)?
-            }
-        });
-
-        let rx = self
-            .core
-            .execute_command_streaming_channel("audio_transcribe".into(), Some(params))
-            .await?;
-
-        Ok(AudioTranscriptionStream::new(rx))
+        let session = spawn_blocking(move || NativeSession::create(&model)).await?;
+        let (rx, cancel_guard) = run_openai_json_streaming(session, request_json, Box::new(Some))?;
+        Ok(AudioTranscriptionStream::new(rx, cancel_guard))
     }
 
     /// Create a [`LiveAudioTranscriptionSession`] for real-time audio
@@ -202,8 +197,14 @@ impl AudioClient {
     ///
     /// Configure the session's [`settings`](LiveAudioTranscriptionSession::settings)
     /// before calling [`start`](LiveAudioTranscriptionSession::start).
+    #[deprecated(
+        since = "2.0.0",
+        note = "The OpenAI direct clients are deprecated; use `AudioSession::new(&model)` \
+                with streaming instead."
+    )]
+    #[allow(deprecated)]
     pub fn create_live_transcription_session(&self) -> LiveAudioTranscriptionSession {
-        LiveAudioTranscriptionSession::new(&self.model_id, Arc::clone(&self.core))
+        LiveAudioTranscriptionSession::new(&self.model_id, self.model.clone())
     }
 
     fn validate_path(path: &str) -> Result<()> {

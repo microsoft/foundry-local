@@ -1,348 +1,272 @@
-import { Configuration, FoundryLocalConfig } from './configuration.js';
-import { CoreInterop } from './detail/coreInterop.js';
-import { ModelLoadManager } from './detail/modelLoadManager.js';
-import { Catalog } from './catalog.js';
-import { ResponsesClient } from './openai/responsesClient.js';
-import { EpInfo, EpDownloadResult } from './types.js';
+// Singleton enforcement: the underlying `foundry_local::Manager` is a process singleton — the C++ wrapper throws
+// if a second one is created. We do NOT duplicate that check in JS; the user-facing failure mode is a tagged
+// `FoundryLocalError` from the native addon. `create()` and `createAsync()` are factory wrappers around the
+// constructor — the native layer is the source of truth for instance identity.
 
-function isAbortSignal(value: unknown): value is AbortSignal {
-    return typeof value === 'object'
-        && value !== null
-        && 'aborted' in value
-        && typeof (value as AbortSignal).aborted === 'boolean';
+import { readFileSync } from "node:fs";
+
+import { type Catalog, wrapNativeCatalog } from "./catalog.js";
+import { FOUNDRY_LOCAL_CONFIG_KEYS, type FoundryLocalConfig } from "./configuration.js";
+import { type NativeManager, configureNativeLoader, getAddon, getPreloadedLibraryPath } from "./detail/native.js";
+
+import { CatalogType, type EpDownloadResult, type EpInfo } from "./types.js";
+
+function readSdkVersion(): string {
+  const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+    version?: unknown;
+  };
+  if (typeof packageJson.version !== "string" || packageJson.version.length === 0) {
+    throw new Error("package.json version is missing.");
+  }
+  return packageJson.version;
 }
 
-/**
- * The main entry point for the Foundry Local SDK.
- * Manages the initialization of the core system and provides access to the Catalog and ModelLoadManager.
- */
+const SDK_VERSION = readSdkVersion();
+
+// A native Manager holds process-global native resources. Dispose the live
+// Manager on process exit so native teardown happens at a deterministic point
+// rather than being left entirely to environment finalizers. `beforeExit`
+// covers a natural event-loop drain; `exit` covers callers who invoke
+// `process.exit()` themselves. Both are idempotent. The native layer permits
+// only one live Manager at a time, so a single reference is enough.
+let liveManager: FoundryLocalManager | undefined;
+let exitHandlersInstalled = false;
+
+function disposeLiveManager(): void {
+  const manager = liveManager;
+  if (manager === undefined) {
+    return;
+  }
+  try {
+    manager.dispose();
+  } catch {
+    // Best-effort: a dispose failure must not block process exit.
+  }
+}
+
+function installExitHandlersOnce(): void {
+  if (exitHandlersInstalled) {
+    return;
+  }
+  exitHandlersInstalled = true;
+  process.on("beforeExit", () => {
+    disposeLiveManager();
+  });
+  process.on("exit", () => {
+    disposeLiveManager();
+  });
+}
+
 export class FoundryLocalManager {
-    private static instance: FoundryLocalManager;
-    private static pendingCreate?: Promise<FoundryLocalManager>;
-    private config: Configuration;
-    private coreInterop: CoreInterop;
-    private _modelLoadManager: ModelLoadManager;
-    private _catalog!: Catalog;
-    private _urls: string[] = [];
+  readonly #native: NativeManager;
+  readonly #catalogs = new Map<string, Catalog>();
 
-    private constructor(config: Configuration) {
-        this.config = config;
-        this.coreInterop = new CoreInterop(this.config);
-        this._modelLoadManager = new ModelLoadManager(this.coreInterop);
+  constructor(config: FoundryLocalConfig) {
+    if (config === null || config === undefined) {
+      throw new TypeError("Configuration must be provided.");
     }
-
-    private initializeSync(): void {
-        this.coreInterop.executeCommand("initialize", { Params: this.config.params });
-        const catalogName = this.coreInterop.executeCommand("get_catalog_name");
-        this._catalog = new Catalog(this.coreInterop, this._modelLoadManager, catalogName);
+    if (typeof config.appName !== "string" || config.appName.trim() === "") {
+      throw new TypeError("appName must be set to a valid application name.");
     }
-
-    private async initializeAsync(): Promise<void> {
-        await this.coreInterop.executeCommandAsync("initialize", { Params: this.config.params });
-        const catalogName = await this.coreInterop.executeCommandAsync("get_catalog_name");
-        this._catalog = new Catalog(this.coreInterop, this._modelLoadManager, catalogName);
+    // Reject typos like `cachePath` (vs. `modelCacheDir`). The native layer would otherwise silently ignore
+    // them, sending the user down a confusing debug path (the wrong cache dir, wrong service URL, etc.).
+    const unknownKeys = Object.keys(config).filter(
+      (key) => !FOUNDRY_LOCAL_CONFIG_KEYS.has(key as keyof FoundryLocalConfig),
+    );
+    if (unknownKeys.length > 0) {
+      const allowed = [...FOUNDRY_LOCAL_CONFIG_KEYS].sort().join(", ");
+      throw new TypeError(
+        `Unknown FoundryLocalConfig ${unknownKeys.length === 1 ? "property" : "properties"}: ${unknownKeys.join(", ")}. Allowed: ${allowed}.`,
+      );
     }
-
-    /**
-     * Creates the FoundryLocalManager singleton with the provided configuration.
-     * Note: This method blocks the event loop during initialization.
-     * For non-blocking initialization, use {@link createAsync} instead.
-     * @param config - The configuration settings for the SDK (plain object).
-     * @returns The initialized FoundryLocalManager instance.
-     * @example
-     * ```typescript
-     * const manager = FoundryLocalManager.create({
-     *   appName: 'MyApp',
-     *   logLevel: 'info'
-     * });
-     * ```
-     */
-    public static create(config: FoundryLocalConfig): FoundryLocalManager {
-        if (!FoundryLocalManager.instance) {
-            if (FoundryLocalManager.pendingCreate) {
-                throw new Error(
-                    "FoundryLocalManager.createAsync() is in progress. " +
-                    "Await that call instead of invoking create()."
-                );
-            }
-            const internalConfig = new Configuration(config);
-            const manager = new FoundryLocalManager(internalConfig);
-            manager.initializeSync();
-            FoundryLocalManager.instance = manager;
-        }
-        return FoundryLocalManager.instance;
-    }
-
-    /**
-     * Creates the FoundryLocalManager singleton with the provided configuration.
-     * Native command execution is performed asynchronously to avoid blocking the
-     * event loop during initialization. Note that some synchronous setup (e.g.,
-     * loading the native addon) still occurs before the first await.
-     * @param config - The configuration settings for the SDK (plain object).
-     * @returns A promise that resolves to the initialized FoundryLocalManager instance.
-     * @example
-     * ```typescript
-     * const manager = await FoundryLocalManager.createAsync({
-     *   appName: 'MyApp',
-     *   logLevel: 'info'
-     * });
-     * ```
-     */
-    public static createAsync(config: FoundryLocalConfig): Promise<FoundryLocalManager> {
-        if (FoundryLocalManager.instance) {
-            return Promise.resolve(FoundryLocalManager.instance);
-        }
-        if (!FoundryLocalManager.pendingCreate) {
-            const internalConfig = new Configuration(config);
-            const manager = new FoundryLocalManager(internalConfig);
-            FoundryLocalManager.pendingCreate = manager.initializeAsync()
-                .then(() => {
-                    FoundryLocalManager.instance = manager;
-                    return manager;
-                })
-                .finally(() => {
-                    FoundryLocalManager.pendingCreate = undefined;
-                });
-        }
-        return FoundryLocalManager.pendingCreate;
-    }
-
-    /**
-     * Gets the Catalog instance for discovering and managing models.
-     * @returns The Catalog instance.
-     */
-    public get catalog(): Catalog {
-        return this._catalog;
-    }
-
-    /**
-     * Gets the URLs where the web service is listening.
-     * Returns an empty array if the web service is not running.
-     * @returns An array of URLs.
-     */
-    public get urls(): string[] {
-        return this._urls;
-    }
-
-
-    /**
-     * Starts the local web service.
-     * Use the `urls` property to retrieve the bound addresses after the service has started.
-     * If no listener address is configured, the service defaults to `127.0.0.1:0` (binding to a random ephemeral port).
-     * @throws Error - If starting the service fails.
-     */
-    public startWebService(): void {
-        const response = this.coreInterop.executeCommand("start_service");
+    // Apply libraryPath (if any) before triggering addon load. If the addon
+    // is already loaded, only re-applying the same path is a silent no-op;
+    // any other path is rejected with a clear message.
+    if (config.libraryPath !== undefined && config.libraryPath !== "") {
+      const already = getPreloadedLibraryPath();
+      if (already !== undefined && already !== config.libraryPath) {
+        throw new Error(
+          "libraryPath cannot be changed after the native addon has been loaded. Subsequent FoundryLocalManager instances must use the same libraryPath (or omit it).",
+        );
+      }
+      if (already === undefined) {
         try {
-            this._urls = JSON.parse(response);
-        } catch (error) {
-            throw new Error(`Failed to decode JSON response from start_service: ${error}. Response was: ${response}`);
+          configureNativeLoader({ libraryPath: config.libraryPath });
+        } catch (err) {
+          if (err instanceof Error) {
+            throw new Error(`Failed to configure native loader: ${err.message}`, { cause: err });
+          }
+          throw err;
         }
+      }
+    }
+    const rawAdditionalSettings: unknown = config.additionalSettings;
+    if (
+      rawAdditionalSettings !== undefined &&
+      (typeof rawAdditionalSettings !== "object" ||
+        rawAdditionalSettings === null ||
+        Array.isArray(rawAdditionalSettings))
+    ) {
+      throw new TypeError("additionalSettings must be an object");
+    }
+    const additionalSettings = {
+      UserAgent: `foundry-local-js/${SDK_VERSION}`,
+      ...config.additionalSettings,
+    };
+    this.#native = new (getAddon().Manager)({ ...config, additionalSettings });
+    liveManager = this;
+    installExitHandlersOnce();
+  }
+
+  /**
+   * Construct a `FoundryLocalManager`. The native layer is the source of truth for the process singleton —
+   * calling `create()` more than once throws a tagged `FoundryLocalError` from the C++ wrapper.
+   *
+   * The native constructor does no I/O, so there is no difference in blocking behaviour between `create` and
+   * `createAsync` other than returning a Promise.
+   */
+  static create(config: FoundryLocalConfig): FoundryLocalManager {
+    return new FoundryLocalManager(config);
+  }
+
+  /** Async factory variant. */
+  static createAsync(config: FoundryLocalConfig): Promise<FoundryLocalManager> {
+    return Promise.resolve(new FoundryLocalManager(config));
+  }
+
+  /** The model catalog. Lazily wraps the native handle and is cached. */
+  get catalog(): Catalog {
+    return this.getCatalog();
+  }
+
+  /** Select a catalog. AzureRegistry requires a `name` and optionally a `credential` option. */
+  getCatalog(type: CatalogType = CatalogType.Public, options?: Readonly<Record<string, string>>): Catalog {
+    if (type !== CatalogType.Public && type !== CatalogType.Local && type !== CatalogType.AzureRegistry) {
+      throw new TypeError("Catalog type must be CatalogType.Public, CatalogType.Local, or CatalogType.AzureRegistry.");
+    }
+    if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
+      throw new TypeError("Catalog options must be an object of strings.");
+    }
+    const entries = Object.entries(options ?? {}).sort(([a], [b]) => a.localeCompare(b));
+    for (const [key, value] of entries) {
+      if (key.length === 0 || key.includes("\0") || typeof value !== "string" || value.includes("\0")) {
+        throw new TypeError("Catalog options must have nonempty keys and string values without null characters.");
+      }
+    }
+    const key = JSON.stringify([type, entries]);
+    let catalog = this.#catalogs.get(key);
+    if (catalog === undefined) {
+      catalog = wrapNativeCatalog(
+        entries.length === 0 && type !== CatalogType.AzureRegistry
+          ? this.#native.getCatalog(type)
+          : this.#native.getCatalog(type, Object.fromEntries(entries)),
+      );
+      this.#catalogs.set(key, catalog);
+    }
+    return catalog;
+  }
+
+  /** Observe native listening URLs without starting the service or acquiring shared-host ownership. */
+  get urls(): string[] {
+    return this.disposed ? [] : this.#native.getWebServiceEndpoints();
+  }
+
+  /** True when the native web service is currently running. */
+  get isWebServiceRunning(): boolean {
+    return this.urls.length > 0;
+  }
+
+  /** Start the embedded web service. Updates `urls`. */
+  startWebService(): void {
+    this.#native.startWebService();
+  }
+
+  /** Stop the embedded web service. Clears `urls`. */
+  stopWebService(): void {
+    if (this.urls.length === 0) {
+      return;
+    }
+    this.#native.stopWebService();
+  }
+
+  /** Discover available execution providers and their registration status. */
+  discoverEps(): EpInfo[] {
+    return this.#native.discoverEps();
+  }
+
+  /** Download and register execution providers. */
+  downloadAndRegisterEps(): Promise<EpDownloadResult>;
+  /** Download and register specific execution providers by name. */
+  downloadAndRegisterEps(names: string[]): Promise<EpDownloadResult>;
+  /** Download and register all EPs, with a progress callback. */
+  downloadAndRegisterEps(progressCallback: (epName: string, percent: number) => void): Promise<EpDownloadResult>;
+  /** Download and register named EPs, with a progress callback. */
+  downloadAndRegisterEps(
+    names: string[],
+    progressCallback: (epName: string, percent: number) => void,
+  ): Promise<EpDownloadResult>;
+  async downloadAndRegisterEps(
+    namesOrCallback?: string[] | ((epName: string, percent: number) => void),
+    progressCallback?: (epName: string, percent: number) => void,
+  ): Promise<EpDownloadResult> {
+    let names: string[] | undefined;
+    let cb: ((epName: string, percent: number) => void) | undefined;
+    if (typeof namesOrCallback === "function") {
+      cb = namesOrCallback;
+    } else if (Array.isArray(namesOrCallback)) {
+      names = namesOrCallback;
+      cb = progressCallback;
+    } else if (progressCallback !== undefined) {
+      cb = progressCallback;
     }
 
-    /**
-     * Stops the local web service.
-     * @throws Error - If stopping the service fails.
-     */
-    public stopWebService(): void {
-        if (this._urls.length > 0) {
-            this.coreInterop.executeCommand("stop_service");
-            this._urls = [];
-        }
+    // The native API throws on failure rather than returning a pass/fail result envelope. We capture which EPs
+    // the native call asked to register and report them back as `registeredEps` on success; on failure we
+    // re-throw the tagged FoundryLocalError unchanged.
+    const requested = names ?? [];
+    await this.#native.downloadAndRegisterEps(names, cb);
+
+    return {
+      success: true,
+      status: requested.length > 0 ? "Requested EPs registered" : "All providers registered",
+      registeredEps: requested,
+      failedEps: [],
+    };
+  }
+
+  /** Whether an EP download/registration operation is currently in progress. */
+  isEpDownloadInProgress(): boolean {
+    return this.#native.isEpDownloadInProgress();
+  }
+
+  /** Begin graceful shutdown. Idempotent. */
+  shutdown(): void {
+    this.#native.shutdown();
+  }
+
+  /** Whether `shutdown()` has been called. */
+  get isShutdownRequested(): boolean {
+    return this.#native.isShutdownRequested();
+  }
+
+  /** True if `dispose()` has been called on this manager. */
+  get disposed(): boolean {
+    return this.#native.isDisposed();
+  }
+
+  /**
+   * Release the underlying native `foundry_local::Manager`. Idempotent. After disposal, every other instance method
+   * (and any method on a `Catalog` or `Model` obtained through this manager) throws a `FoundryLocalError`.
+   */
+  dispose(): void {
+    if (liveManager === this) {
+      liveManager = undefined;
     }
+    this.#native.dispose();
+    this.#catalogs.clear();
+  }
 
-    /**
-     * Whether the web service is currently running.
-     */
-    public get isWebServiceRunning(): boolean {
-        return this._urls.length > 0;
-    }
-
-    /**
-     * Discovers available execution providers (EPs) and their registration status.
-     * @returns An array of EpInfo describing each available EP.
-     */
-    public discoverEps(): EpInfo[] {
-        const response = this.coreInterop.executeCommand("discover_eps");
-        type RawEpInfo = {
-            Name: string;
-            IsRegistered: boolean;
-        };
-
-        try {
-            const raw = JSON.parse(response) as RawEpInfo[];
-            return raw.map((ep) => ({
-                name: ep.Name,
-                isRegistered: ep.IsRegistered
-            }));
-        } catch (error) {
-            throw new Error(`Failed to decode JSON response from discover_eps: ${error}. Response was: ${response}`);
-        }
-    }
-
-    /**
-     * Downloads and registers execution providers.
-     * @returns A promise that resolves with an EpDownloadResult describing the outcome.
-     */
-    public downloadAndRegisterEps(): Promise<EpDownloadResult>;
-    /**
-     * Downloads and registers execution providers.
-     * @param signal - Optional AbortSignal used to cancel an in-progress download.
-     * @returns A promise that resolves with an EpDownloadResult describing the outcome.
-     */
-    public downloadAndRegisterEps(signal: AbortSignal): Promise<EpDownloadResult>;
-    /**
-     * Downloads and registers execution providers.
-     * @param names - Array of EP names to download.
-     * @returns A promise that resolves with an EpDownloadResult describing the outcome.
-     */
-    public downloadAndRegisterEps(names: string[]): Promise<EpDownloadResult>;
-    /**
-     * Downloads and registers execution providers.
-     * @param names - Array of EP names to download.
-     * @param signal - Optional AbortSignal used to cancel an in-progress download.
-     * @returns A promise that resolves with an EpDownloadResult describing the outcome.
-     */
-    public downloadAndRegisterEps(names: string[], signal: AbortSignal): Promise<EpDownloadResult>;
-    /**
-     * Downloads and registers execution providers, reporting progress.
-     * @param progressCallback - Callback invoked with (epName, percent) as each EP downloads. Percent is 0-100.
-     * @returns A promise that resolves with an EpDownloadResult describing the outcome.
-     */
-    public downloadAndRegisterEps(progressCallback: (epName: string, percent: number) => void): Promise<EpDownloadResult>;
-    /**
-     * Downloads and registers execution providers, reporting progress.
-     * @param progressCallback - Callback invoked with (epName, percent) as each EP downloads. Percent is 0-100.
-     * @param signal - Optional AbortSignal used to cancel an in-progress download.
-     * @returns A promise that resolves with an EpDownloadResult describing the outcome.
-     */
-    public downloadAndRegisterEps(progressCallback: (epName: string, percent: number) => void, signal: AbortSignal): Promise<EpDownloadResult>;
-    /**
-     * Downloads and registers execution providers, reporting progress.
-     * @param names - Array of EP names to download.
-     * @param progressCallback - Callback invoked with (epName, percent) as each EP downloads. Percent is 0-100.
-     * @returns A promise that resolves with an EpDownloadResult describing the outcome.
-     */
-    public downloadAndRegisterEps(names: string[], progressCallback: (epName: string, percent: number) => void): Promise<EpDownloadResult>;
-    /**
-     * Downloads and registers execution providers, reporting progress.
-     * @param names - Array of EP names to download.
-     * @param progressCallback - Callback invoked with (epName, percent) as each EP downloads. Percent is 0-100.
-     * @param signal - Optional AbortSignal used to cancel an in-progress download.
-     * @returns A promise that resolves with an EpDownloadResult describing the outcome.
-     */
-    public downloadAndRegisterEps(names: string[], progressCallback: (epName: string, percent: number) => void, signal: AbortSignal): Promise<EpDownloadResult>;
-    /**
-     * Downloads and registers execution providers, preserving compatibility with callers that pass undefined for names.
-     * @param names - Undefined to download all EPs.
-     * @param signal - Optional AbortSignal used to cancel an in-progress download.
-     * @returns A promise that resolves with an EpDownloadResult describing the outcome.
-     */
-    public downloadAndRegisterEps(names: undefined, signal: AbortSignal): Promise<EpDownloadResult>;
-    /**
-     * Downloads and registers execution providers, preserving compatibility with callers that pass undefined for names.
-     * @param names - Undefined to download all EPs.
-     * @param progressCallback - Callback invoked with (epName, percent) as each EP downloads. Percent is 0-100.
-     * @param signal - Optional AbortSignal used to cancel an in-progress download.
-     * @returns A promise that resolves with an EpDownloadResult describing the outcome.
-     */
-    public downloadAndRegisterEps(names: undefined, progressCallback: (epName: string, percent: number) => void, signal?: AbortSignal): Promise<EpDownloadResult>;
-    public async downloadAndRegisterEps(
-        namesOrCallbackOrSignal?: string[] | ((epName: string, percent: number) => void) | AbortSignal,
-        progressCallbackOrSignal?: ((epName: string, percent: number) => void) | AbortSignal,
-        maybeSignal?: AbortSignal
-    ): Promise<EpDownloadResult> {
-        const names = Array.isArray(namesOrCallbackOrSignal) ? namesOrCallbackOrSignal : undefined;
-        const progressCallback = typeof namesOrCallbackOrSignal === 'function'
-            ? namesOrCallbackOrSignal
-            : typeof progressCallbackOrSignal === 'function'
-                ? progressCallbackOrSignal
-                : undefined;
-        const signal = isAbortSignal(namesOrCallbackOrSignal)
-            ? namesOrCallbackOrSignal
-            : isAbortSignal(progressCallbackOrSignal)
-                ? progressCallbackOrSignal
-                : maybeSignal;
-        const params: { Params?: { Names: string } } = {};
-        if (names && names.length > 0) {
-            params.Params = { Names: names.join(",") };
-        }
-
-        type RawEpDownloadResult = {
-            Success: boolean;
-            Status: string;
-            RegisteredEps: string[];
-            FailedEps: string[];
-        };
-
-        let response: string;
-        const commandParams = Object.keys(params).length > 0 ? params : undefined;
-
-        if (!progressCallback && !signal) {
-            response = await this.coreInterop.executeCommandAsync(
-                "download_and_register_eps",
-                commandParams
-            );
-        } else if (progressCallback) {
-            response = await this.coreInterop.executeCommandStreaming(
-                "download_and_register_eps",
-                commandParams,
-                (chunk: string) => {
-                    const sepIndex = chunk.indexOf('|');
-                    if (sepIndex >= 0) {
-                        const epName = chunk.substring(0, sepIndex);
-                        const percent = parseFloat(chunk.substring(sepIndex + 1));
-                        if (!isNaN(percent)) {
-                            progressCallback(epName || '', percent);
-                        }
-                    }
-                },
-                signal
-            );
-        } else {
-            response = await this.coreInterop.executeCommandStreaming(
-                "download_and_register_eps",
-                commandParams,
-                () => {}, // no-op callback
-                signal
-            );
-        }
-
-        let epResult: EpDownloadResult;
-        try {
-            const raw = JSON.parse(response) as RawEpDownloadResult;
-            epResult = {
-                success: raw.Success,
-                status: raw.Status,
-                registeredEps: raw.RegisteredEps,
-                failedEps: raw.FailedEps
-            };
-        } catch (error) {
-            throw new Error(`Failed to decode JSON response from download_and_register_eps: ${error}. Response was: ${response}`);
-        }
-
-        // Invalidate the catalog cache if any EP was newly registered so the next access
-        // re-fetches models with the updated set of available EPs.
-        if (epResult.success || epResult.registeredEps.length > 0) {
-            this._catalog.invalidateCache();
-        }
-
-        return epResult;
-    }
-
-    /**
-     * Creates a ResponsesClient for interacting with the Responses API.
-     * The web service must be started first via `startWebService()`.
-     * @param modelId - Optional default model ID for requests.
-     * @returns A ResponsesClient instance.
-     * @throws Error - If the web service is not running.
-     */
-    public createResponsesClient(modelId?: string): ResponsesClient {
-        if (this._urls.length === 0) {
-            throw new Error(
-                'Web service is not running. Call startWebService() before creating a ResponsesClient.'
-            );
-        }
-        return new ResponsesClient(this._urls[0], modelId);
-    }
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
 }

@@ -6,11 +6,14 @@
 
 namespace Microsoft.AI.Foundry.Local.OpenAI;
 
-using Betalgo.Ranul.OpenAI.ObjectModels.RequestModels;
-
 using System.Text.Json.Serialization;
 
-// Extend response format beyond the OpenAI spec for LARK grammars
+using Betalgo.Ranul.OpenAI.ObjectModels.RequestModels;
+
+// Extend response format beyond the OpenAI spec for LARK grammars.
+// Note: this type is registered in JsonSerializationContext for source-generated (AOT-safe)
+// serialization. It currently has no derived types; if any are introduced, add
+// [JsonPolymorphic] + [JsonDerivedType(...)] here so source-gen handles the discriminator.
 public class ResponseFormatExtended : ResponseFormat
 {
     // Ex:
