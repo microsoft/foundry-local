@@ -9,6 +9,7 @@
 #include "telemetry/download_tracker.h"
 #include "telemetry/ep_download_tracker.h"
 #include "telemetry/device_id.h"
+#include "telemetry/invocation_context.h"
 #include "telemetry/telemetry_context.h"
 #include "telemetry/telemetry_event_properties_sanitizer.h"
 #include "telemetry/telemetry_environment.h"
@@ -93,19 +94,43 @@ class ScopedEnvVar {
   bool had_original_ = false;
 };
 
-#ifdef _WIN32
-TEST(TelemetryEnvironmentTest, WindowsManagerStartupSuppressesOrtTelemetry) {
-  for (const char* initial_value : {static_cast<const char*>(nullptr), "0"}) {
+TEST(TelemetryEnvironmentTest, ManagerStartupPreservesOrtTelemetrySetting) {
+  ScopedEnvVar ci("CI", "1");
+  ScopedEnvVar runtime_test("ORT_RUNNING_UNIT_TESTS", "1");
+  const auto scratch = std::filesystem::path(FOUNDRY_LOCAL_TEST_SCRATCH_DIR) /
+                       ("ort-telemetry-policy-" + GenerateGuidV4());
+  std::filesystem::create_directories(scratch.parent_path());
+  ASSERT_TRUE(std::filesystem::create_directory(scratch));
+  ScopeGuard remove_scratch([&]() noexcept {
+    std::error_code error;
+    std::filesystem::remove_all(scratch, error);
+  });
+
+  for (const char* initial_value : {static_cast<const char*>(nullptr), "0", "1"}) {
+    SCOPED_TRACE(initial_value == nullptr ? "(unset)" : initial_value);
     ScopedEnvVar ort_telemetry("ORT_DISABLE_TELEMETRY", initial_value);
     Configuration config;
-    config.app_name = "ort-telemetry-workaround-test";
-    config.app_data_dir = (std::filesystem::current_path() / "ort-telemetry-workaround-test").string();
+    config.app_name = "ort-telemetry-policy-test";
+    config.app_data_dir = scratch.string();
     Manager::Create(config);
     ScopeGuard cleanup([]() noexcept { Manager::Destroy(); });
-    EXPECT_EQ(TelemetryEnvironment::GetEnv("ORT_DISABLE_TELEMETRY"), "1");
+    EXPECT_EQ(TelemetryEnvironment::GetEnv("ORT_DISABLE_TELEMETRY"),
+              initial_value == nullptr ? "" : initial_value);
+    EXPECT_EQ(TelemetryEnvironment::IsTelemetryDisabledByEnvVar(),
+              initial_value != nullptr && std::string_view(initial_value) == "1");
+    if (initial_value == nullptr) {
+#ifdef _WIN32
+      ::SetLastError(ERROR_SUCCESS);
+      const auto size = ::GetEnvironmentVariableA("ORT_DISABLE_TELEMETRY", nullptr, 0);
+      const auto error = ::GetLastError();
+      EXPECT_EQ(size, 0u);
+      EXPECT_EQ(error, ERROR_ENVVAR_NOT_FOUND);
+#else
+      EXPECT_EQ(std::getenv("ORT_DISABLE_TELEMETRY"), nullptr);
+#endif
+    }
   }
 }
-#endif
 
 struct LogEntry {
   LogLevel level;

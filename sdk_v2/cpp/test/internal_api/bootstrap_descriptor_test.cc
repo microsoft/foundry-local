@@ -15,8 +15,10 @@
 #include "inferencing/session/request.h"
 #include "inferencing/session/response.h"
 #include "items/message_item.h"
+#include "telemetry/telemetry_environment.h"
 #include "util/sha256.h"
 #include "util/utf8_path.h"
+#include "utils/scoped_environment_variable.h"
 #include "utils/temp_path.h"
 
 #include <gtest/gtest.h>
@@ -281,6 +283,32 @@ class BootstrapDescriptorTest : public testing::Test {
   BootstrapArtifact host_;
   Json manifest_;
 };
+
+TEST_F(BootstrapDescriptorTest, PublicSharedManagerPreservesOrtTelemetrySetting) {
+  test::ScopedEnvironmentVariable ci("CI", "1");
+  test::ScopedEnvironmentVariable runtime_test("ORT_RUNNING_UNIT_TESTS", "1");
+  test::ScopedEnvironmentVariable ort_telemetry("ORT_DISABLE_TELEMETRY", "0");
+
+  WithRuntime([&](const auto get_api) {
+    const auto* native = get_api(3);
+    ASSERT_NE(native, nullptr);
+    const auto* config_api = native->GetConfigurationApi();
+    flConfiguration* config = nullptr;
+    flManager* manager = nullptr;
+    ScopeGuard release([&]() noexcept {
+      native->Manager_Release(manager);
+      config_api->Configuration_Release(config);
+    });
+    ASSERT_FL_OK(native, config_api->Create("shared-telemetry-policy-test", &config));
+    ASSERT_FL_OK(native, config_api->SetUseSharedHost(config, true));
+    ASSERT_FL_OK(native, config_api->SetAppDataDir(config, descriptor_.configuration.app_data_dir->c_str()));
+    ASSERT_FL_OK(native, config_api->SetModelCacheDir(config, descriptor_.configuration.model_cache_dir->c_str()));
+    ASSERT_FL_OK(native, config_api->SetLogsDir(config, descriptor_.configuration.logs_dir->c_str()));
+    ASSERT_FL_OK(native, native->Manager_Create(config, &manager));
+    EXPECT_EQ(TelemetryEnvironment::GetEnv("ORT_DISABLE_TELEMETRY"), "0");
+    EXPECT_FALSE(TelemetryEnvironment::IsTelemetryDisabledByEnvVar());
+  });
+}
 
 TEST_F(BootstrapDescriptorTest, MaterializesTheExactProfileAndVerifiesAllSelectedBytes) {
   const auto decoded = DecodeBootstrapDescriptor(EncodeBootstrapDescriptor(descriptor_));
@@ -577,6 +605,60 @@ TEST_F(BootstrapDescriptorTest, CoordinatorReportsChildStartupFailureAndRetiresI
   }
 
   EXPECT_FALSE(coordinator.Store().Read());
+}
+
+TEST_F(BootstrapDescriptorTest, CoordinatorSeparatesRuntimeTelemetryPoliciesAndReusesMatchingHosts) {
+  test::ScopedEnvironmentVariable ci("CI", "1");
+  test::ScopedEnvironmentVariable runtime_test("ORT_RUNNING_UNIT_TESTS", "1");
+  test::ScopedEnvironmentVariable telemetry("ORT_DISABLE_TELEMETRY", "0");
+  const auto assets = ResidentAssets();
+  HostCoordinator enabled(descriptor_.configuration, assets);
+  test::ScopedEnvironmentVariable opt_out("ORT_DISABLE_TELEMETRY", "1");
+  HostCoordinator disabled(descriptor_.configuration, assets);
+  HostCoordinator disabled_again(descriptor_.configuration, assets);
+
+  std::shared_ptr<api::HostedContext> owner_enabled, owner_disabled, owner_reused;
+  ScopeGuard cleanup([&]() noexcept {
+    for (const auto& owner : {owner_enabled, owner_disabled, owner_reused}) {
+      if (owner) owner->Close();
+    }
+    for (const auto* coordinator : {&enabled, &disabled}) {
+      try {
+        const auto record = coordinator->Store().Read();
+        if (record && record->process && ProbeProcessIdentity(*record->process) == ProcessIdentityProbe::kMatching) {
+          ProcessWatch watch(*record->process);
+          if (!watch.WaitUntil(Clock::now() + 35s)) {
+            owns_root_ = false;
+            ADD_FAILURE() << "Telemetry-policy host did not exit";
+          }
+        } else if (record && !record->process) {
+          owns_root_ = false;
+          ADD_FAILURE() << "Telemetry-policy host identity is uncertain";
+        }
+      } catch (const std::exception& error) {
+        owns_root_ = false;
+        ADD_FAILURE() << error.what();
+      }
+    }
+  });
+
+  owner_enabled = enabled.Connect(true);
+  ASSERT_TRUE(owner_enabled);
+  const auto enabled_record = enabled.Store().Read();
+  ASSERT_TRUE(enabled_record && enabled_record->process);
+
+  // Change the launcher's environment after profile capture; the child must apply the captured policy.
+  test::ScopedEnvironmentVariable changed_after_capture("ORT_DISABLE_TELEMETRY", "0");
+  owner_disabled = disabled.Connect(true);
+  owner_reused = disabled_again.Connect(true);
+  ASSERT_TRUE(owner_disabled);
+  ASSERT_TRUE(owner_reused);
+  const auto disabled_record = disabled.Store().Read();
+  const auto reused_record = disabled_again.Store().Read();
+  ASSERT_TRUE(disabled_record && disabled_record->process && reused_record && reused_record->process);
+  EXPECT_NE(enabled_record->process, disabled_record->process);
+  EXPECT_EQ(disabled_record->process, reused_record->process);
+  EXPECT_EQ(owner_disabled->Call(Operation::Observe, Json::object()).at("owners"), 2);
 }
 
 TEST_F(BootstrapDescriptorTest, CoordinatorStartsOnceSharesOwnersReconnectsAndReplacesOnlyAfterActualExit) {
