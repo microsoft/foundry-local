@@ -7,22 +7,26 @@
 //! Native acquisition order:
 //!   1. `FOUNDRY_LOCAL_NATIVE_BIN_DIR` — copy native files from a local C++ build
 //!      (the dev path, mirroring the C# `FoundryLocalNativeBinDir`).
-//!   2. `FOUNDRY_LOCAL_RUNTIME_VERSION` — download the Runtime NuGet package
+//!   2. `FOUNDRY_LOCAL_RUNTIME_VERSION` — with `download-native`, download the Runtime NuGet package
 //!      (`Microsoft.AI.Foundry.Local.Runtime`) plus ORT/GenAI for the RID.
 //!   3. Otherwise no-op: the library is resolved at runtime from
 //!      `FOUNDRY_LOCAL_LIB_DIR`, next to the executable, or the system path.
 
-use std::collections::HashMap;
+// Local staging shares helpers with NuGet, but doesn't use all of them.
+#![cfg_attr(not(feature = "download-native"), allow(dead_code))]
+
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(feature = "download-native")]
+use std::{collections::HashMap, io::Read};
 
 mod build_support;
 mod http_extract;
 
-use build_support::{NuGetConfig, NuGetMode};
+use build_support::NuGetConfig;
 
 struct DepsVersions {
     ort: String,
@@ -162,6 +166,7 @@ fn get_packages(deps: &DepsVersions, runtime_version: &str) -> Vec<NuGetPackage>
     ]
 }
 
+#[cfg(feature = "download-native")]
 fn resolve_base_address(
     agent: &ureq::Agent,
     feed_url: &str,
@@ -201,6 +206,7 @@ fn resolve_base_address(
     Err(format!("no PackageBaseAddress in {safe_feed_url}"))
 }
 
+#[cfg(feature = "download-native")]
 fn try_download(
     agent: &ureq::Agent,
     pkg: &NuGetPackage,
@@ -241,6 +247,7 @@ fn try_download(
     .map_err(|error| format!("extract nupkg {}: {error}", pkg.name))
 }
 
+#[cfg(feature = "download-native")]
 fn download_and_extract(
     agent: &ureq::Agent,
     pkg: &NuGetPackage,
@@ -542,8 +549,13 @@ fn main() {
     }
 
     // 2. Runtime NuGet download (release path), only when a version is pinned.
-    let runtime_version = env::var("FOUNDRY_LOCAL_RUNTIME_VERSION").unwrap_or_default();
-    if !runtime_version.trim().is_empty() {
+    #[cfg(feature = "download-native")]
+    if let Some(runtime_version) = env::var("FOUNDRY_LOCAL_RUNTIME_VERSION")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        use build_support::NuGetMode;
+
         let rid = match get_rid() {
             Some(r) => r,
             None => {
@@ -617,7 +629,7 @@ fn main() {
     if env::var_os("FOUNDRY_LOCAL_LIB_DIR").is_none() {
         println!(
             "cargo:warning=foundry-local-sdk: no native library configured. Provide it at build time \
-             via FOUNDRY_LOCAL_NATIVE_BIN_DIR (local C++ build) or FOUNDRY_LOCAL_RUNTIME_VERSION (NuGet), \
+             via FOUNDRY_LOCAL_NATIVE_BIN_DIR (local C++ build) or FOUNDRY_LOCAL_RUNTIME_VERSION (NuGet with download-native), \
              or at runtime via FOUNDRY_LOCAL_LIB_DIR / by placing foundry_local on the loader search path."
         );
     }

@@ -1,7 +1,10 @@
 use std::fs;
-use std::io::{self, Read, Seek};
+use std::io;
+#[cfg(any(feature = "download-native", test))]
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(feature = "download-native", test))]
 pub fn extract_package<R: Read + Seek>(
     reader: R,
     rid: &str,
@@ -17,6 +20,7 @@ pub fn extract_package<R: Read + Seek>(
     result
 }
 
+#[cfg(any(feature = "download-native", test))]
 fn extract_package_inner<R: Read + Seek>(
     reader: R,
     rid: &str,
