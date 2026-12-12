@@ -59,7 +59,17 @@ tokio-stream = "0.1"       # for StreamExt on streaming responses
 
 | Feature   | Description |
 |-----------|-------------|
+| `download-native` (default) | Enable build-time NuGet downloads of the [native binary](#native-binary) and its dependencies when `FOUNDRY_LOCAL_RUNTIME_VERSION` is set. |
 | `nightly` | Resolve the latest nightly build of the Core package from the ORT-Nightly feed. |
+
+To omit the `ureq` and `zip` build dependencies, disable default features and
+supply the binaries via `FOUNDRY_LOCAL_NATIVE_BIN_DIR` or at runtime. This does
+not affect runtime model or execution provider downloads.
+
+```toml
+[dependencies]
+foundry-local-sdk = { version = "2", default-features = false }
+```
 
 Enable features in `Cargo.toml`:
 
@@ -730,7 +740,7 @@ runtime. The `build.rs` build script can obtain it in two ways, controlled by en
 | `FOUNDRY_LOCAL_NATIVE_BIN_DIR` | Copy native binaries from a local C++ build output directory (the dev path). Mirrors the C# `FoundryLocalNativeBinDir`. |
 | `FOUNDRY_LOCAL_RUNTIME_VERSION` | Download the Runtime NuGet package (`Microsoft.AI.Foundry.Local.Runtime`) plus ONNX Runtime / GenAI for the target RID. On Windows this package bundles the reg-free WinML 2.x runtime. |
 
-When `FOUNDRY_LOCAL_RUNTIME_VERSION` is set, the NuGet acquisition path supports three modes:
+With `download-native` enabled and `FOUNDRY_LOCAL_RUNTIME_VERSION` set, the NuGet acquisition path supports three modes:
 
 - **`http` (default)** — talks to the NuGet v3 HTTP protocol directly. No external tools are
   required, but feeds must support anonymous HTTPS access.
