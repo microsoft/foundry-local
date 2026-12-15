@@ -15,6 +15,7 @@
 #include "items/text_item.h"
 #include "model.h"
 #include "telemetry/telemetry_logger.h"
+#include "util/scope_guard.h"
 
 #include <gtest/gtest.h>
 #include <ort_genai.h>
@@ -981,21 +982,53 @@ TEST_F(DynamicEngineChatTest, BackendCancellationIsNotAnApiErrorByItself) {
   EXPECT_FALSE(usage->finish_reason.has_value());
 }
 
-TEST_F(DynamicEngineChatTest, CancelledRequestDoesNotWaitForTheFirstToken) {
+TEST_F(DynamicEngineChatTest, CancellationInterruptsFirstTokenWait) {
+  std::promise<void> before_first_batch;
+  auto backend_paused = before_first_batch.get_future();
+  std::promise<void> release_backend;
+  auto backend_released = release_backend.get_future();
+  std::promise<void> first_poll_completed;
+  auto polling = first_poll_completed.get_future();
+  std::atomic<bool> pause_first_batch{true};
+  std::atomic<bool> report_first_poll{true};
+  test::CallbackLogger logger([&](std::string_view message) {
+    if (message == "Resuming chat Engine batches after queued commands" && pause_first_batch.exchange(false)) {
+      before_first_batch.set_value();
+      backend_released.wait();
+    }
+    if (message == "Waiting for first chat Engine output" && report_first_poll.exchange(false)) {
+      first_poll_completed.set_value();
+    }
+  });
+  test::CpuOnlyEpDetector detector;
+  ModelLoadManager manager(detector, logger);
+  const auto path = test::GetTestDataPath(kDynamicEngineModelId);
+  const auto loaded = manager.LoadModel(path.string(), kDynamicEngineModelId);
+  ASSERT_EQ(loaded.status, ModelLoadManager::LoadStatus::kSuccess);
+
   SearchOptions options;
   options.max_output_tokens = 32;
   options.do_sample = false;
   ToolCallContext tools;
   // This fixture schedules at most 16 prompt tokens per Engine step. Keep the prompt well over one batch.
   const std::vector<TranscriptMessage> messages = {{FOUNDRY_LOCAL_ROLE_USER, std::string(896, 'a')}};
-  auto stream = OnnxEngineChatStream::Create(messages, options, ModelInstance(), tools);
-  ASSERT_GT(stream->PromptTokenCount(), 16);
-
   Request request;
   ASSERT_TRUE(request.TryBegin());
+  std::unique_ptr<OnnxEngineChatStream> stream;
+  std::future<void> waiter;
+  ScopeGuard resume_on_failure([&]() noexcept { release_backend.set_value(); });
+  stream = OnnxEngineChatStream::Create(messages, options, *loaded.model, tools);
+  ASSERT_GT(stream->PromptTokenCount(), 16);
+  ASSERT_EQ(backend_paused.wait_for(5s), std::future_status::ready);
+  waiter = std::async(std::launch::async, [&] { stream->GenerateNextToken(request); });
+  ASSERT_EQ(polling.wait_for(5s), std::future_status::ready);
+
   const auto cancelled_at = std::chrono::steady_clock::now();
   ASSERT_TRUE(request.Cancel());
-  stream->GenerateNextToken(request);
+  ASSERT_EQ(waiter.wait_for(1s), std::future_status::ready) << "Cancellation must unblock the first-token wait";
+  waiter.get();
+  release_backend.set_value();
+  resume_on_failure.Dismiss();
   const auto usage = stream->GetTurnUsage();
   stream->Close();
 
@@ -1007,12 +1040,12 @@ TEST_F(DynamicEngineChatTest, CancelledRequestDoesNotWaitForTheFirstToken) {
   EXPECT_FALSE(stream->CurrentTokenId().has_value());
   EXPECT_TRUE(stream->IsDone());
 
-  ChatSession session(CatalogModel(), ModelInstance(), *logger_, telemetry_);
+  ChatSession session(CatalogModel(), *loaded.model, logger, telemetry_);
   const std::string prompt = "A fresh request still runs on the same Engine.";
   auto next = MakeRequest(prompt);
   Response response;
   session.ProcessRequest(next, response);
-  EXPECT_EQ(AssistantText(response), ReferenceText(EncodeUserPrompt(prompt, ModelInstance())));
+  EXPECT_EQ(AssistantText(response), ReferenceText(EncodeUserPrompt(prompt, *loaded.model)));
 }
 
 TEST_F(DynamicEngineChatTest, CancellationRebuildsCommittedHistoryWithinBudget) {

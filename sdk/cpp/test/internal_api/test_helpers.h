@@ -13,8 +13,10 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fl::test {
@@ -37,6 +39,16 @@ class CpuOnlyEpDetector : public IEpDetector {
 class NullLogger : public ILogger {
  public:
   void Log(LogLevel /*level*/, std::string_view /*message*/) override {}
+};
+
+class CallbackLogger final : public ILogger {
+ public:
+  explicit CallbackLogger(std::function<void(std::string_view)> callback) : callback_(std::move(callback)) {}
+
+  void Log(LogLevel, std::string_view message) override { callback_(message); }
+
+ private:
+  std::function<void(std::string_view)> callback_;
 };
 
 /// Returns a process-wide `NullLogger` for tests that need to satisfy an `ILogger&` parameter

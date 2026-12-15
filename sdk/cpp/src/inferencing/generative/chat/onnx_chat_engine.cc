@@ -244,8 +244,15 @@ std::optional<int32_t> OnnxChatEngine::WaitForToken(const std::shared_ptr<Conver
     // The Engine thread owns CancelTurn and handles queued commands between bounded decode/prefill batches.
     // Check cancellation while waiting even when the backend has not produced a token.
     constexpr auto kCancellationPollInterval = std::chrono::milliseconds(10);
+    bool reported_wait = false;
     while (!request->IsCancellationRequested() && !ready()) {
-      conversation->cv.wait_for(lock, kCancellationPollInterval, ready);
+      if (!conversation->cv.wait_for(lock, kCancellationPollInterval, ready) &&
+          !conversation->turn_has_progress && !reported_wait) {
+        reported_wait = true;
+        lock.unlock();
+        model_.GetLogger().Log(LogLevel::Verbose, "Waiting for first chat Engine output");
+        lock.lock();
+      }
     }
     if (request->IsCancellationRequested()) {
       return std::nullopt;
@@ -413,6 +420,9 @@ void OnnxChatEngine::WorkerLoop(std::promise<void> initialized) {
         }
       }
       if (engine_->HasPendingRequests()) {
+        if (!commands.empty()) {
+          model_.GetLogger().Log(LogLevel::Verbose, "Resuming chat Engine batches after queued commands");
+        }
         RouteEvents();
       }
     }

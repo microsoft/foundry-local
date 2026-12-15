@@ -8072,6 +8072,64 @@ TEST_F(ChatSessionTest, AppendedClassicGeneratorIsDiscardedAfterStreamingCancell
   EXPECT_EQ(session.TurnCount(), 2u);
 }
 
+TEST_F(ChatSessionTest, CanceledRetainedPrefillRebuildsFromCommittedHistory) {
+  const auto make_request = [](std::string text) {
+    Request request;
+    request.AddOwnedItem(MakeMessage(FOUNDRY_LOCAL_ROLE_USER, std::move(text)));
+    request.options.Add("max_output_tokens", "16");
+    request.options.Add("temperature", "0");
+    return request;
+  };
+
+  std::string long_prompt;
+  for (int i = 0; i < 2200; ++i) {
+    long_prompt += " context";
+  }
+  auto canceled = make_request(std::move(long_prompt));
+  int retained_chunks_started = 0;
+  test::CallbackLogger logger([&](std::string_view message) {
+    if (message == "Appended first Generator prefill chunk to retained context") {
+      ++retained_chunks_started;
+      EXPECT_TRUE(canceled.Cancel());
+    }
+  });
+  test::CpuOnlyEpDetector detector;
+  ModelLoadManager manager(detector, logger);
+  const auto model_path = test::GetTestModelPath(test::kTestChatModelAlias);
+  const auto loaded = manager.LoadModel(model_path.string(), test::kTestChatModelAlias);
+  ASSERT_EQ(loaded.status, ModelLoadManager::LoadStatus::kSuccess);
+
+  ChatSession session(GetCatalogModel(), *loaded.model, logger, null_telemetry_);
+  auto seed = make_request("Remember the word sapphire. Reply OK.");
+  Response seed_response;
+  session.ProcessRequest(seed, seed_response);
+  ASSERT_EQ(session.TurnCount(), 1u);
+
+  Response canceled_response;
+  ExpectOperationCancelled([&] { session.ProcessRequest(canceled, canceled_response); });
+  EXPECT_EQ(retained_chunks_started, 1);
+  EXPECT_TRUE(canceled_response.items.empty());
+  EXPECT_EQ(session.TurnCount(), 1u);
+  EXPECT_EQ(session.MessageCount(), 2u);
+
+  constexpr auto kFollowup = "What word did I ask you to remember?";
+  auto followup = make_request(kFollowup);
+  Response recovered;
+  session.ProcessRequest(followup, recovered);
+  ASSERT_EQ(session.TurnCount(), 2u);
+  EXPECT_FALSE(session.Transcript().Turns()[1].tokens.pre_turn.has_value());
+
+  ChatSession clean(GetCatalogModel(), *loaded.model, logger, null_telemetry_);
+  auto replay = make_request("Remember the word sapphire. Reply OK.");
+  replay.AddOwnedItem(MakeMessage(FOUNDRY_LOCAL_ROLE_ASSISTANT, GetAssistantText(seed_response)));
+  replay.AddOwnedItem(MakeMessage(FOUNDRY_LOCAL_ROLE_USER, kFollowup));
+  Response expected;
+  clean.ProcessRequest(replay, expected);
+  EXPECT_FALSE(GetAssistantText(recovered).empty());
+  EXPECT_EQ(GetAssistantText(recovered), GetAssistantText(expected));
+  EXPECT_EQ(recovered.usage.prompt_tokens, expected.usage.prompt_tokens);
+}
+
 TEST_F(ChatSessionTest, CancellationFromTheLastQueuedCallbackPreventsCommit) {
   ChatSession session(GetCatalogModel(), GetModel(), *logger_, null_telemetry_);
 

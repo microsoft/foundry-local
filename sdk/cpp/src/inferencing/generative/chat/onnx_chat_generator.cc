@@ -54,14 +54,18 @@ size_t CancellableChunkSize(const OgaGeneratorParams& params, const GenAIModelIn
 }
 
 void AppendPrompt(OgaGenerator& generator, const OgaGeneratorParams& params, const GenAIModelInstance& model,
-                  std::span<const int32_t> tokens, const Request* request) {
+                  std::span<const int32_t> tokens, const Request* request, bool retained_context = false) {
   CheckPrefillCancellation(request);
   const size_t chunk_size = request ? CancellableChunkSize(params, model) : 0;
   if (chunk_size != 0 && tokens.size() > chunk_size) {
     // Keep all Generator operations on the inference thread. Some providers and input layouts only support a
     // single append, so slice only text decoder input with known continuous-decoding support.
-    onnx_chat_generator_internal::PrefillInChunks(tokens, chunk_size, *request,
-                                                  [&](auto chunk) { generator.AppendTokens(chunk); });
+    onnx_chat_generator_internal::PrefillInChunks(tokens, chunk_size, *request, [&](auto chunk) {
+      generator.AppendTokens(chunk);
+      if (retained_context && chunk.data() == tokens.data()) {
+        model.GetLogger().Log(LogLevel::Verbose, "Appended first Generator prefill chunk to retained context");
+      }
+    });
   } else {
     auto sequences = OgaSequences::Create();
     sequences->Append(tokens.data(), tokens.size());
@@ -346,7 +350,7 @@ int OnnxChatGenerator::AppendPreparedPrompt(const std::vector<TranscriptMessage>
                                  GetModelMaxContextLength(model.GetGenAIConfig()));
 
   try {
-    AppendPrompt(*generator_, *gen_params_, model, suffix, request);
+    AppendPrompt(*generator_, *gen_params_, model, suffix, request, /*retained_context=*/true);
   } catch (const fl::Exception&) {
     throw;
   } catch (const std::runtime_error& e) {
