@@ -14,6 +14,7 @@ namespace fl {
 
 class GenAIModelInstance;
 struct PreparedChatPrompt;
+struct Request;
 struct TranscriptMessage;
 struct SearchOptions;
 struct ToolCallContext;
@@ -60,6 +61,7 @@ class ChatGenerator {
 
   /// Generate the next token. Must not be called after IsDone() returns true.
   virtual void GenerateNextToken() = 0;
+  virtual void GenerateNextToken(const Request& request);
 
   /// Decode the most recently generated token into text.
   /// Returns empty string for special/control tokens that should not be surfaced.
@@ -104,7 +106,8 @@ class ChatGenerator {
                                    const PreparedChatPrompt& prompt,
                                    GenAIModelInstance& model,
                                    const ToolCallContext& tool_ctx,
-                                   const SearchOptions& options);
+                                   const SearchOptions& options,
+                                   const Request* request = nullptr);
 
   /// Whether the prompt for the active turn ends inside a reasoning block opened by the chat template.
   virtual bool PromptOpensReasoning() const { return false; }

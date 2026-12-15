@@ -10,6 +10,7 @@
 #include "inferencing/model_load_manager.h"
 #include "inferencing/generative/chat/onnx_chat_generator.h"
 #include "inferencing/generative/chat/search_options.h"
+#include "inferencing/session/request.h"
 #include "ep_detection/ep_detector.h"
 #include "logger.h"
 #include "internal_api/test_helpers.h"
@@ -20,11 +21,46 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <vector>
 
 using namespace fl;
+
+TEST(ChatPrefillTest, AppendsEveryTokenInOrderWhenNotCancelled) {
+  Request request;
+  ASSERT_TRUE(request.TryBegin());
+  std::vector<int32_t> prompt(1030);
+  std::iota(prompt.begin(), prompt.end(), 1);
+  std::vector<int32_t> received;
+
+  onnx_chat_generator_internal::PrefillInChunks(prompt, 256, request, [&](std::span<const int32_t> chunk) {
+    EXPECT_LE(chunk.size(), 256u);
+    received.insert(received.end(), chunk.begin(), chunk.end());
+  });
+
+  EXPECT_EQ(received, prompt);
+}
+
+TEST(ChatPrefillTest, CancellationStopsBeforeTheNextChunk) {
+  Request request;
+  ASSERT_TRUE(request.TryBegin());
+  const std::vector<int32_t> prompt(4096, 1);
+  size_t processed_tokens = 0;
+
+  try {
+    onnx_chat_generator_internal::PrefillInChunks(prompt, 256, request, [&](std::span<const int32_t> chunk) {
+      processed_tokens += chunk.size();
+      ASSERT_TRUE(request.Cancel());
+    });
+    FAIL() << "Expected operation cancellation";
+  } catch (const fl::Exception& error) {
+    EXPECT_EQ(error.code(), FOUNDRY_LOCAL_ERROR_OPERATION_CANCELLED);
+  }
+
+  EXPECT_EQ(processed_tokens, 256u);
+}
 
 // ---------------------------------------------------------------------------
 // Test fixture: loads the shared test model once per suite
@@ -89,6 +125,32 @@ TEST_F(ChatGeneratorTest, CreateWithEmptyMessagesThrows) {
   EXPECT_THROW(
       OnnxChatGenerator::Create(messages, opts, GetModel()),
       fl::Exception);
+}
+
+TEST_F(ChatGeneratorTest, LongPromptPreservesGreedyOutputWithCancellablePrefill) {
+  std::string prompt;
+  for (int i = 0; i < 2200; ++i) {
+    prompt += " context";
+  }
+  prompt += "\nSay hello in one sentence.";
+  const std::vector<TranscriptMessage> messages = {{FOUNDRY_LOCAL_ROLE_USER, std::move(prompt)}};
+  SearchOptions options;
+  options.max_output_tokens = 8;
+  options.temperature = 0.0f;
+
+  auto baseline = OnnxChatGenerator::Create(messages, options, GetModel());
+  ASSERT_GT(baseline->PromptTokenCount(), 2048);
+  const auto expected = baseline->GenerateAll();
+  ASSERT_FALSE(expected.empty());
+
+  Request request;
+  ASSERT_TRUE(request.TryBegin());
+  const auto prepared_messages = chat_internal::PrepareChatMessages(messages, GetModel().HasPositionalToolResults());
+  auto prepared = PrepareTextChatPrompt(prepared_messages, GetModel(), {});
+  auto cancellable = OnnxChatGenerator::CreatePrepared(std::move(prepared), options, GetModel(), {}, false, &request);
+
+  EXPECT_EQ(cancellable->PromptTokenCount(), baseline->PromptTokenCount());
+  EXPECT_EQ(cancellable->GenerateAll(), expected);
 }
 
 // ---------------------------------------------------------------------------

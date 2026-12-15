@@ -32,6 +32,7 @@ class OnnxEngineChatStream final : public ChatGenerator {
 
   bool IsDone() const override;
   void GenerateNextToken() override;
+  void GenerateNextToken(const Request& request) override;
   std::string Decode() override;
   std::optional<int32_t> CurrentTokenId() const override;
   int TokenCount() const override;
@@ -47,7 +48,8 @@ class OnnxEngineChatStream final : public ChatGenerator {
                            const PreparedChatPrompt& prompt,
                            GenAIModelInstance& model,
                            const ToolCallContext& tool_ctx,
-                           const SearchOptions& options) override;
+                           const SearchOptions& options,
+                           const Request* request = nullptr) override;
   int AppendMessages(const std::vector<TranscriptMessage>& new_messages,
                      const std::vector<TranscriptMessage>& full_messages,
                      GenAIModelInstance& model,
@@ -80,6 +82,7 @@ class OnnxEngineChatStream final : public ChatGenerator {
 
   /// Replace this turn's token decoder. Called only once the Engine has admitted a turn.
   void ResetTurnDecoder();
+  void WaitForNextToken(const Request* request);
 
   OnnxChatEngine& engine_;
   std::shared_ptr<OnnxChatEngine::Conversation> conversation_;

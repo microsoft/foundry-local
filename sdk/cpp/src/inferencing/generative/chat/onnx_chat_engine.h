@@ -28,6 +28,7 @@ struct OgaRequest;
 namespace fl {
 
 class GenAIModelInstance;
+struct Request;
 struct ToolCallContext;
 
 /// Owns one ORT GenAI Engine and serializes every Engine operation onto its owner thread.
@@ -88,7 +89,8 @@ class OnnxChatEngine {
                      const SearchOptions& options,
                      const ToolCallContext& tool_ctx,
                      bool prompt_opens_reasoning);
-  std::optional<int32_t> WaitForToken(const std::shared_ptr<Conversation>& conversation);
+  std::optional<int32_t> WaitForToken(const std::shared_ptr<Conversation>& conversation,
+                                     const Request* request = nullptr);
   bool IsTurnFinished(const std::shared_ptr<Conversation>& conversation) const;
   TurnResult GetTurnResult(const std::shared_ptr<Conversation>& conversation) const;
   uint64_t MaxRequestLength() const noexcept { return max_request_length_; }

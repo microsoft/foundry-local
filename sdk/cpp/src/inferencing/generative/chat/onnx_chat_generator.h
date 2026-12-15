@@ -14,8 +14,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -42,6 +44,9 @@ TurnTermination ClassifyTurnTermination(bool cancelled,
                                         int token_count,
                                         int max_length,
                                         bool done);
+
+void PrefillInChunks(std::span<const int32_t> tokens, size_t chunk_size, const Request& request,
+                     const std::function<void(std::span<const int32_t>)>& append);
 
 }  // namespace onnx_chat_generator_internal
 
@@ -84,7 +89,8 @@ class OnnxChatGenerator : public ChatGenerator {
                            const PreparedChatPrompt& prompt,
                            GenAIModelInstance& model,
                            const ToolCallContext& tool_ctx,
-                           const SearchOptions& options) override;
+                           const SearchOptions& options,
+                           const Request* request = nullptr) override;
   int AppendMessages(const std::vector<TranscriptMessage>& new_messages,
                      const std::vector<TranscriptMessage>& full_messages,
                      GenAIModelInstance& model,
@@ -136,7 +142,8 @@ class OnnxChatGenerator : public ChatGenerator {
                                                            const SearchOptions& options,
                                                            GenAIModelInstance& model,
                                                            const ToolCallContext& tool_ctx = {},
-                                                           bool use_full_context = false);
+                                                           bool use_full_context = false,
+                                                           const Request* request = nullptr);
 
   // ---- Static helpers exposed for unit testing ----
 

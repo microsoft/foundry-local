@@ -981,6 +981,40 @@ TEST_F(DynamicEngineChatTest, BackendCancellationIsNotAnApiErrorByItself) {
   EXPECT_FALSE(usage->finish_reason.has_value());
 }
 
+TEST_F(DynamicEngineChatTest, CancelledRequestDoesNotWaitForTheFirstToken) {
+  SearchOptions options;
+  options.max_output_tokens = 32;
+  options.do_sample = false;
+  ToolCallContext tools;
+  // This fixture schedules at most 16 prompt tokens per Engine step. Keep the prompt well over one batch.
+  const std::vector<TranscriptMessage> messages = {{FOUNDRY_LOCAL_ROLE_USER, std::string(896, 'a')}};
+  auto stream = OnnxEngineChatStream::Create(messages, options, ModelInstance(), tools);
+  ASSERT_GT(stream->PromptTokenCount(), 16);
+
+  Request request;
+  ASSERT_TRUE(request.TryBegin());
+  const auto cancelled_at = std::chrono::steady_clock::now();
+  ASSERT_TRUE(request.Cancel());
+  stream->GenerateNextToken(request);
+  const auto usage = stream->GetTurnUsage();
+  stream->Close();
+
+  // The 1-second CPU-fixture bound includes closing the Engine request and allows for CI scheduling noise.
+  EXPECT_LT(std::chrono::steady_clock::now() - cancelled_at, 1s);
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_EQ(usage->termination_cause, BackendTerminationCause::kCancellation);
+  EXPECT_EQ(usage->generated_tokens, 0);
+  EXPECT_FALSE(stream->CurrentTokenId().has_value());
+  EXPECT_TRUE(stream->IsDone());
+
+  ChatSession session(CatalogModel(), ModelInstance(), *logger_, telemetry_);
+  const std::string prompt = "A fresh request still runs on the same Engine.";
+  auto next = MakeRequest(prompt);
+  Response response;
+  session.ProcessRequest(next, response);
+  EXPECT_EQ(AssistantText(response), ReferenceText(EncodeUserPrompt(prompt, ModelInstance())));
+}
+
 TEST_F(DynamicEngineChatTest, CancellationRebuildsCommittedHistoryWithinBudget) {
   ChatSession session(CatalogModel(), ModelInstance(), *logger_, telemetry_);
 

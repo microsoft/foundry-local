@@ -5,6 +5,7 @@
 #include "exception.h"
 #include "inferencing/generative/genai_model_instance.h"
 #include "inferencing/generative/toolcalling/tool_call_context.h"
+#include "inferencing/session/request.h"
 
 #include <ort_genai.h>
 
@@ -233,11 +234,25 @@ uint64_t OnnxChatEngine::BeginTurn(const std::shared_ptr<Conversation>& conversa
   return ready.get();
 }
 
-std::optional<int32_t> OnnxChatEngine::WaitForToken(const std::shared_ptr<Conversation>& conversation) {
+std::optional<int32_t> OnnxChatEngine::WaitForToken(const std::shared_ptr<Conversation>& conversation,
+                                                  const Request* request) {
   std::unique_lock<std::mutex> lock(conversation->mutex);
-  conversation->cv.wait(lock, [&]() {
+  const auto ready = [&]() {
     return !conversation->tokens.empty() || conversation->turn_finished || conversation->error;
-  });
+  };
+  if (request) {
+    // The Engine thread owns CancelTurn and handles queued commands between bounded decode/prefill batches.
+    // Check cancellation while waiting even when the backend has not produced a token.
+    constexpr auto kCancellationPollInterval = std::chrono::milliseconds(10);
+    while (!request->IsCancellationRequested() && !ready()) {
+      conversation->cv.wait_for(lock, kCancellationPollInterval, ready);
+    }
+    if (request->IsCancellationRequested()) {
+      return std::nullopt;
+    }
+  } else {
+    conversation->cv.wait(lock, ready);
+  }
 
   if (conversation->error) {
     std::rethrow_exception(conversation->error);
@@ -278,15 +293,22 @@ std::vector<int32_t> OnnxChatEngine::ResidentTokens(
 }
 
 void OnnxChatEngine::Cancel(const std::shared_ptr<Conversation>& conversation) {
+  uint64_t turn_id;
+  {
+    std::lock_guard<std::mutex> lock(conversation->mutex);
+    if (conversation->turn_finished || conversation->turn_id == 0) {
+      return;
+    }
+    turn_id = conversation->turn_id;
+  }
+
   Enqueue(
-      [this, conversation]() {
-        uint64_t turn_id;
+      [this, conversation, turn_id]() {
         {
           std::lock_guard<std::mutex> lock(conversation->mutex);
-          if (conversation->turn_finished || conversation->turn_id == 0) {
+          if (conversation->turn_finished || conversation->turn_id != turn_id) {
             return;
           }
-          turn_id = conversation->turn_id;
         }
 
         auto& native = FindNative(conversation);

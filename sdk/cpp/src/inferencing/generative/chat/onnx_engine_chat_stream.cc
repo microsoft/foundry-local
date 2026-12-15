@@ -6,6 +6,7 @@
 #include "inferencing/generative/chat/chat_template.h"
 #include "inferencing/generative/chat/onnx_chat_generator.h"
 #include "inferencing/generative/genai_model_instance.h"
+#include "inferencing/session/request.h"
 
 #include <ort_genai.h>
 
@@ -92,12 +93,24 @@ bool OnnxEngineChatStream::IsDone() const {
 }
 
 void OnnxEngineChatStream::GenerateNextToken() {
+  WaitForNextToken(nullptr);
+}
+
+void OnnxEngineChatStream::GenerateNextToken(const Request& request) {
+  WaitForNextToken(&request);
+}
+
+void OnnxEngineChatStream::WaitForNextToken(const Request* request) {
   if (cancelled_) {
     return;
   }
 
   try {
-    current_token_ = engine_.WaitForToken(conversation_);
+    current_token_ = engine_.WaitForToken(conversation_, request);
+    if (request && request->IsCancellationRequested()) {
+      current_token_.reset();
+      Cancel();
+    }
   } catch (const fl::Exception&) {
     throw;
   } catch (const std::runtime_error& e) {
@@ -150,8 +163,9 @@ int OnnxEngineChatStream::PromptTokenCount() const {
 }
 
 void OnnxEngineChatStream::Cancel() {
-  cancelled_ = true;
-  engine_.Cancel(conversation_);
+  if (!cancelled_.exchange(true)) {
+    engine_.Cancel(conversation_);
+  }
 }
 
 void OnnxEngineChatStream::Close() {
@@ -186,7 +200,8 @@ int OnnxEngineChatStream::AppendPreparedPrompt(const std::vector<TranscriptMessa
                                                const PreparedChatPrompt& prepared,
                                                GenAIModelInstance&,
                                                const ToolCallContext& tool_ctx,
-                                               const SearchOptions& options) {
+                                               const SearchOptions& options,
+                                               const Request*) {
   if (new_messages.empty() || prepared.token_ids.empty()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "new_messages and full_messages must not be empty");
   }

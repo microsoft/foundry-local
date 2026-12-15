@@ -189,6 +189,7 @@ GenAIConfig GenAIConfig::LoadFromFile(const std::filesystem::path& path) {
     if (jm.contains("decoder") && jm["decoder"].is_object()) {
       const auto& jd = jm["decoder"];
       OnnxModel::Decoder decoder;
+      decoder.has_sliding_window = jd.contains("sliding_window") && !jd["sliding_window"].is_null();
 
       if (jd.contains("session_options") && jd["session_options"].is_object()) {
         const auto& jso = jd["session_options"];

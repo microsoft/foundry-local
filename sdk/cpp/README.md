@@ -930,8 +930,10 @@ cancels inference and replaces pending events with a terminal SSE error. A disco
 Non-streaming chat completions cancel inference on TCP resets or other transport errors without consuming pending
 request bytes. A graceful FIN alone does not cancel inference: clients can half-close their sending direction and
 still read a response, so a graceful full close cannot be distinguished until the response is written. Other
-non-streaming routes are unchanged. Engine cancellation is cooperative between inference steps; an in-progress
-prefill step cannot be interrupted before it returns.
+non-streaming routes are unchanged. Chat cancellation can stop text prefill before the first token: supported
+Generator models check between bounded prompt chunks, and the Engine observes cancellation between scheduled
+batches. An in-progress backend step may still run to completion. Media prompts and Generator models that need
+single-append input can observe cancellation once the input call returns.
 
 Configure with `--skip_service` when the web service is not required; this removes its
 oat++ dependency from the build.

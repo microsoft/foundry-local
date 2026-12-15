@@ -32,6 +32,7 @@ struct GenAIConfig {
         std::vector<std::map<std::string, std::string>> provider_options;
       };
       std::optional<SessionOptions> session_options;
+      bool has_sliding_window = false;
     };
     std::optional<Decoder> decoder;
 

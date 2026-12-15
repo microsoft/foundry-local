@@ -9,11 +9,14 @@ namespace fl {
 
 void ChatGenerator::Close() {}
 
+void ChatGenerator::GenerateNextToken(const Request&) { GenerateNextToken(); }
+
 int ChatGenerator::AppendPreparedPrompt(const std::vector<TranscriptMessage>&,
                                         const PreparedChatPrompt&,
                                         GenAIModelInstance&,
                                         const ToolCallContext&,
-                                        const SearchOptions&) {
+                                        const SearchOptions&,
+                                        const Request*) {
   FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "generator does not support prepared prompt append");
 }
 

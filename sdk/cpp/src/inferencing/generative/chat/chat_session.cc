@@ -82,7 +82,12 @@ std::unique_ptr<ChatGenerator> CreatePreparedTextChatGenerator(
     GenAIModelInstance& model,
     const ToolCallContext& tool_ctx,
     bool use_full_context,
-    const TextChatGeneratorFactory& factory) {
+    const TextChatGeneratorFactory& factory,
+    const Request& request) {
+  if (request.IsCancellationRequested()) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_OPERATION_CANCELLED, "request cancelled before prefill");
+  }
+
   if (factory) {
     return factory(messages, options, model, tool_ctx, use_full_context);
   }
@@ -91,7 +96,7 @@ std::unique_ptr<ChatGenerator> CreatePreparedTextChatGenerator(
     return OnnxEngineChatStream::CreatePrepared(std::move(prepared), options, model, tool_ctx);
   }
 
-  return OnnxChatGenerator::CreatePrepared(std::move(prepared), options, model, tool_ctx, use_full_context);
+  return OnnxChatGenerator::CreatePrepared(std::move(prepared), options, model, tool_ctx, use_full_context, &request);
 }
 
 using TextSegment = ReasoningStreamSplitter::Segment;
@@ -931,7 +936,8 @@ GuidedToolRetryResult RunHarmonyToolRetry(const chat_internal::PreparedChatMessa
   GuidedToolRetryResult result;
   std::unique_ptr<ChatGenerator> generator;
   try {
-    generator = CreatePreparedTextChatGenerator(messages, std::move(*prompt), options, model, context, false, factory);
+    generator = CreatePreparedTextChatGenerator(messages, std::move(*prompt), options, model, context, false, factory,
+                                                request);
   } catch (const ContextLengthException& ex) {
     if (request.IsCancellationRequested()) {
       result.canceled = true;
@@ -969,7 +975,7 @@ GuidedToolRetryResult RunHarmonyToolRetry(const chat_internal::PreparedChatMessa
   try {
     while (!generator->IsDone() && !request.IsCancellationRequested() &&
            (!options.max_output_tokens || output_tokens < *options.max_output_tokens)) {
-      generator->GenerateNextToken();
+      generator->GenerateNextToken(request);
       ++output_tokens;
       const auto token = generator->CurrentTokenId();
       capture(decoder.Push(token, generator->Decode()));
@@ -1122,7 +1128,7 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
   std::unique_ptr<ChatGenerator> generator;
   try {
     generator = CreatePreparedTextChatGenerator(messages, std::move(*retry_prompt), options, model, tool_ctx,
-                                                /*use_full_context=*/false, factory);
+                                                /*use_full_context=*/false, factory, request);
   } catch (const ContextLengthException& ex) {
     if (request.IsCancellationRequested()) {
       GuidedToolRetryResult canceled;
@@ -1175,7 +1181,7 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
   try {
     while (!generator->IsDone() && !request.IsCancellationRequested() && token_boundary_error.empty() &&
            (!options.max_output_tokens || output_tokens < *options.max_output_tokens)) {
-      generator->GenerateNextToken();
+      generator->GenerateNextToken(request);
       ++output_tokens;
       const auto token_id = generator->CurrentTokenId();
       auto token =
@@ -2092,7 +2098,8 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
       if (text_generator_factory_) {
         cached_generator_->AppendMessages(inputs, prepared_messages, Model(), turn_tool_ctx, effective_options);
       } else {
-        cached_generator_->AppendPreparedPrompt(inputs, prepared->prompt, Model(), turn_tool_ctx, effective_options);
+        cached_generator_->AppendPreparedPrompt(inputs, prepared->prompt, Model(), turn_tool_ctx, effective_options,
+                                                &request);
       }
       prompt_tokens = cached_generator_->TokenCount();
       cached_tool_ctx_ = turn_tool_ctx;
@@ -2111,12 +2118,13 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
     std::unique_ptr<ChatGenerator> generator;
     if (media_turn) {
       generator = OnnxChatGenerator::CreatePrepared(std::move(prepared->prompt), effective_options, Model(), tool_ctx,
-                                                    /*use_full_context=*/false);
+                                                    /*use_full_context=*/false, &request);
     } else {
       // Reasoning generators are discarded after each turn, so reserving the full context cannot help continuation.
       const bool use_full_context = backend_kind == ChatBackendKind::kEngine || !tool_ctx.supports_reasoning;
       generator = CreatePreparedTextChatGenerator(prepared_messages, std::move(prepared->prompt), effective_options,
-                                                  Model(), tool_ctx, use_full_context, text_generator_factory_);
+                                                  Model(), tool_ctx, use_full_context, text_generator_factory_,
+                                                  request);
     }
 
     prompt_tokens = generator->PromptTokenCount();
@@ -2281,7 +2289,7 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
   };
 
   while (!cached_generator_->IsDone() && !request.IsCancellationRequested() && !turn_guard.TurnEnded()) {
-    cached_generator_->GenerateNextToken();
+    cached_generator_->GenerateNextToken(request);
     const auto token_id = cached_generator_->CurrentTokenId();
     const bool inside_payload = chat_session_internal::InsideToolOutput(active_raw_detector, tool_accumulator);
     std::string token = RestoreToolBoundary(cached_generator_->Decode(), token_id, cached_tool_ctx_,
@@ -2546,11 +2554,11 @@ void ChatSession::ProcessChatCompletionsJson(PreparedChatRequest& prepared, cons
   std::unique_ptr<ChatGenerator> generator;
   if (prepared.prompt.HasMedia()) {
     generator = OnnxChatGenerator::CreatePrepared(std::move(prepared.prompt), options, Model(), tool_ctx,
-                                                  /*use_full_context=*/false);
+                                                  /*use_full_context=*/false, &original_request);
   } else {
     generator =
         CreatePreparedTextChatGenerator(prepared_messages, std::move(prepared.prompt), options, Model(), tool_ctx,
-                                        /*use_full_context=*/false, text_generator_factory_);
+                                        /*use_full_context=*/false, text_generator_factory_, original_request);
   }
 
   int prompt_tokens = generator->PromptTokenCount();
@@ -2714,7 +2722,7 @@ void ChatSession::ProcessChatCompletionsJson(PreparedChatRequest& prepared, cons
   auto* active_stop_filter =
       options.stop_sequences.empty() || tool_ctx.UsesAssistantTextFraming() || harmony_decoder ? nullptr : &stop_filter;
   while (!generator->IsDone() && !original_request.IsCancellationRequested() && !turn_guard.TurnEnded()) {
-    generator->GenerateNextToken();
+    generator->GenerateNextToken(original_request);
     const auto token_id = generator->CurrentTokenId();
     const bool inside_payload = chat_session_internal::InsideToolOutput(active_raw_detector, tool_accumulator);
     std::string token = RestoreToolBoundary(generator->Decode(), token_id, tool_ctx,

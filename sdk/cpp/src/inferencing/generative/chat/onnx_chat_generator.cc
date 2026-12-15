@@ -7,16 +7,84 @@
 #include "items/message_item.h"
 #include "items/text_item.h"
 #include "inferencing/generative/toolcalling/grammar.h"
+#include "inferencing/session/request.h"
 #include "utils.h"
 
 #include <nlohmann/json.hpp>
 #include <ort_genai.h>
 
 #include <algorithm>
+#include <cassert>
 
 namespace fl {
 
+namespace {
+
+void CheckPrefillCancellation(const Request* request) {
+  if (request && request->IsCancellationRequested()) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_OPERATION_CANCELLED, "request cancelled during prefill");
+  }
+}
+
+size_t CancellableChunkSize(const OgaGeneratorParams& params, const GenAIModelInstance& model) {
+  const auto& config = model.GetGenAIConfig();
+  if (model.IsMultiModal() || (config.model && config.model->decoder && config.model->decoder->has_sliding_window) ||
+      params.GetSearchNumber("batch_size") != 1 || params.GetSearchNumber("num_beams") != 1) {
+    return 0;
+  }
+
+  auto provider = model.EP();
+  if (provider == ExecutionProvider::kDefault) {
+    const auto configured = config.DefaultProviderView();
+    provider = configured.empty() ? ExecutionProvider::kCPU : EPUtils::StringtoEP(configured);
+  }
+  switch (provider) {
+    case ExecutionProvider::kCPU:
+    case ExecutionProvider::kCUDA:
+    case ExecutionProvider::kWebGPU:
+    case ExecutionProvider::kTensorRT_RTX: {
+      // Keep any smaller model-specific chunk size. The upper bound matches Foundry's default GenAI prefill size.
+      constexpr double kMaxPrefillChunkSize = 2048;
+      const double configured = params.GetSearchNumber("chunk_size");
+      return static_cast<size_t>(std::clamp(configured, 0.0, kMaxPrefillChunkSize));
+    }
+    default:
+      return 0;
+  }
+}
+
+void AppendPrompt(OgaGenerator& generator, const OgaGeneratorParams& params, const GenAIModelInstance& model,
+                  std::span<const int32_t> tokens, const Request* request) {
+  CheckPrefillCancellation(request);
+  const size_t chunk_size = request ? CancellableChunkSize(params, model) : 0;
+  if (chunk_size != 0 && tokens.size() > chunk_size) {
+    // Keep all Generator operations on the inference thread. Some providers and input layouts only support a
+    // single append, so slice only text decoder input with known continuous-decoding support.
+    onnx_chat_generator_internal::PrefillInChunks(tokens, chunk_size, *request,
+                                                  [&](auto chunk) { generator.AppendTokens(chunk); });
+  } else {
+    auto sequences = OgaSequences::Create();
+    sequences->Append(tokens.data(), tokens.size());
+    generator.AppendTokenSequences(*sequences);
+    CheckPrefillCancellation(request);
+  }
+}
+
+}  // namespace
+
 namespace onnx_chat_generator_internal {
+
+void PrefillInChunks(std::span<const int32_t> tokens, size_t chunk_size, const Request& request,
+                     const std::function<void(std::span<const int32_t>)>& append) {
+  assert(chunk_size != 0);
+  CheckPrefillCancellation(&request);
+  while (!tokens.empty()) {
+    const auto chunk = tokens.first(std::min(tokens.size(), chunk_size));
+    append(chunk);
+    CheckPrefillCancellation(&request);
+    tokens = tokens.subspan(chunk.size());
+  }
+}
 
 TurnTermination ClassifyTurnTermination(bool cancelled,
                                         bool eos_matched,
@@ -252,7 +320,8 @@ int OnnxChatGenerator::AppendPreparedPrompt(const std::vector<TranscriptMessage>
                                             const PreparedChatPrompt& prepared,
                                             GenAIModelInstance& model,
                                             const ToolCallContext&,
-                                            const SearchOptions& options) {
+                                            const SearchOptions& options,
+                                            const Request* request) {
   if (new_messages.empty() || prepared.token_ids.empty()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "new_messages and full_messages must not be empty");
   }
@@ -276,11 +345,10 @@ int OnnxChatGenerator::AppendPreparedPrompt(const std::vector<TranscriptMessage>
   ValidateGeneratorRequestBudget(prepared.prompt_token_count, max_output_tokens,
                                  GetModelMaxContextLength(model.GetGenAIConfig()));
 
-  auto suffix_sequences = OgaSequences::Create();
-  suffix_sequences->Append(suffix.data(), suffix.size());
-
   try {
-    generator_->AppendTokenSequences(*suffix_sequences);
+    AppendPrompt(*generator_, *gen_params_, model, suffix, request);
+  } catch (const fl::Exception&) {
+    throw;
   } catch (const std::runtime_error& e) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, std::string("failed to append token sequences: ") + e.what());
   }
@@ -410,7 +478,9 @@ std::unique_ptr<OnnxChatGenerator> OnnxChatGenerator::CreatePrepared(
     const SearchOptions& options,
     GenAIModelInstance& model,
     const ToolCallContext& tool_ctx,
-    bool use_full_context) {
+    bool use_full_context,
+    const Request* request) {
+  CheckPrefillCancellation(request);
   const int input_token_count = static_cast<int>(prepared.prompt_token_count);
   auto gen_params = OgaGeneratorParams::Create(model.GetOgaModel());
   const int default_max_output_tokens = GetDefaultMaxOutputTokens(prepared.HasMedia());
@@ -428,12 +498,14 @@ std::unique_ptr<OnnxChatGenerator> OnnxChatGenerator::CreatePrepared(
   try {
     generator = OgaGenerator::Create(model.GetOgaModel(), *gen_params);
     if (prepared.HasMedia()) {
+      CheckPrefillCancellation(request);
       generator->SetInputs(*prepared.media_tensors);
+      CheckPrefillCancellation(request);
     } else {
-      auto sequences = OgaSequences::Create();
-      sequences->Append(prepared.token_ids.data(), prepared.token_ids.size());
-      generator->AppendTokenSequences(*sequences);
+      AppendPrompt(*generator, *gen_params, model, prepared.token_ids, request);
     }
+  } catch (const fl::Exception&) {
+    throw;
   } catch (const std::runtime_error& e) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, std::string("failed to create generator: ") + e.what());
   }
