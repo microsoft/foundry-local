@@ -36,7 +36,7 @@ std::string SanitizeLanguageForTelemetry(const std::string& language);
 /// Input: a Request with an AUDIO item (file path in uri) and optional parameters
 ///        (language, temperature) in request.options.
 ///        Alternatively, a Request with a TEXT item tagged OPENAI_JSON containing an
-///        OpenAI AudioTranscriptionRequest payload.
+///        OpenAI AudioTranscriptionRequest payload and, for uploads, a second AUDIO item with encoded bytes.
 ///        Alternatively, a Request with an AUDIO item (format="pcm") + an ItemQueue for streaming PCM.
 /// Output: a SpeechResultItem with the full transcribed text and per-segment detail, plus token usage stats.
 ///         When OPENAI_JSON input is used, output is an OPENAI_JSON-tagged TextItem with the
@@ -63,7 +63,7 @@ class AudioSession : public Session {
 
   bool IsNemotronSpeechModel() const;
 
-  void ProcessNemotronFileTranscription(const AudioTranscriptionRequest& req,
+  void ProcessNemotronFileTranscription(const AudioTranscriptionRequest& req, const AudioItem& audio,
                                         const Request& original_request,
                                         Response& response);
 

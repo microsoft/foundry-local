@@ -11,9 +11,8 @@ namespace fl {
 // ========================================================================
 
 void from_json(const nlohmann::json& j, AudioTranscriptionRequest& r) {
-  // Required fields
   r.model = j.at("model").get<std::string>();
-  r.filename = j.at("filename").get<std::string>();
+  r.filename = j.value("filename", std::string{});
 
   // Optional scalar fields
   opt_str(j, "language", r.language);

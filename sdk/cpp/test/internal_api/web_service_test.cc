@@ -920,6 +920,26 @@ TEST_P(WebServiceModelManagementTest, GeneratorLoadReturnsConfiguredContextWitho
   ExpectStatus("unload", "generator-model%3A1", "unloaded");
 }
 
+TEST_P(WebServiceModelManagementTest, AudioTranscriptionModelSetupFailureIsNotAnInputError) {
+  // Advertise ASR but load the bundled text generator, which has no audio processor.
+  auto& catalog = GetParam() ? local_catalog_ : public_catalog_;
+  auto info = test::MakeTestModelInfo("misconfigured-asr", "microsoft", "automatic-speech-recognition");
+  const auto path = test::GetTestDataModelPath(test::kLoadableTestModelAlias);
+  catalog.AddModel(Model::FromModelInfo(std::move(info), path,
+                                        bindings_.download_manager, bindings_.model_load_manager));
+  const auto loaded = client_->Get(prefix_ + "/models/load/misconfigured-asr%3A1");
+  ASSERT_TRUE(loaded);
+  ASSERT_EQ(loaded->status, 200) << loaded->body;
+
+  const json body = {{"model", "misconfigured-asr:1"}, {"filename", test::GetTestDataPath("Recording.mp3").string()}};
+  auto result = client_->Post(prefix_ + "/v1/audio/transcriptions", body.dump(), "application/json");
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 500) << result->body;
+  EXPECT_EQ(json::parse(result->body).at("error").at("type"), "server_error");
+  EXPECT_EQ(result->body.find("Recording.mp3"), std::string::npos);
+  ExpectStatus("unload", "misconfigured-asr%3A1", "unloaded");
+}
+
 TEST_P(WebServiceModelManagementTest, UnknownIdsRemainNotFoundAndCatalogScopesStayIsolated) {
   for (const auto* operation : {"load", "unload"}) {
     for (const auto* name : {"missing%3A7", "shared-model%3A99"}) {
@@ -1721,22 +1741,73 @@ TEST_F(WebServiceTest, AudioTranscriptionRejectsMissingModel) {
 }
 
 TEST_F(WebServiceTest, AudioTranscriptionRejectsMissingFile) {
-  json body = {
-      {"model", "alpha-model"},
+  httplib::Client client(base_url_);
+  const auto path = "/v1/audio/transcriptions";
+  auto result = client.Post(path, R"({"model":"alpha-model"})", "application/json");
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 400);
+  EXPECT_NE(result->body.find("filename"), std::string::npos) << result->body;
+
+  httplib::UploadFormDataItems fields = {
+      {"model", "alpha-model", "", ""},
+      {"filename", test::GetTestDataPath("Recording.mp3").string(), "", ""},
   };
 
-  EXPECT_THROW(TestHttpPost(base_url_ + "/v1/audio/transcriptions", body.dump()),
-               std::exception);
+  for (bool empty_file : {false, true}) {
+    if (empty_file) {
+      fields.push_back({"file", "", "empty.wav", "audio/wav"});
+    }
+
+    auto multipart = client.Post(path, fields);
+    ASSERT_TRUE(multipart) << httplib::to_string(multipart.error());
+    EXPECT_EQ(multipart->status, 400);
+    EXPECT_NE(multipart->body.find("'file'"), std::string::npos) << multipart->body;
+  }
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionRejectsInvalidContentTypeOrBoundary) {
+  httplib::Client client(base_url_);
+  const auto path = "/v1/audio/transcriptions";
+  for (const auto* media : {"audio/wav", "text/plain", "application/x-www-form-urlencoded"}) {
+    auto unsupported = client.Post(path, R"({"model":"alpha-model"})", media);
+    ASSERT_TRUE(unsupported) << httplib::to_string(unsupported.error());
+    EXPECT_EQ(unsupported->status, 415) << media;
+    EXPECT_NE(unsupported->body.find("multipart/form-data"), std::string::npos) << unsupported->body;
+    EXPECT_NE(unsupported->body.find("application/json"), std::string::npos) << unsupported->body;
+  }
+
+  auto malformed = client.Post(path, "--missing", "multipart/form-data");
+  ASSERT_TRUE(malformed) << httplib::to_string(malformed.error());
+  EXPECT_EQ(malformed->status, 400);
+  EXPECT_NE(malformed->body.find("boundary"), std::string::npos) << malformed->body;
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionDefaultsToJsonWithoutContentType) {
+  httplib::Client client(base_url_);
+  const json body = {{"model", "unknown-asr"}, {"filename", test::GetTestDataPath("Recording.mp3").string()}};
+  const auto payload = body.dump();
+  // The string-body overload adds text/plain; a content provider allows a genuinely absent Content-Type.
+  auto result = client.Post("/v1/audio/transcriptions", payload.size(),
+                            [&](size_t offset, size_t length, httplib::DataSink& sink) {
+                              return sink.write(payload.data() + offset, length);
+                            }, "");
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 404) << result->body;
+  EXPECT_NE(result->body.find("Model not found"), std::string::npos) << result->body;
 }
 
 TEST_F(WebServiceTest, AudioTranscriptionRejectsUnknownModel) {
-  json body = {
-      {"model", "nonexistent-model"},
-      {"file", "/some/audio.mp3"},
+  httplib::Client client(base_url_);
+  const httplib::UploadFormDataItems fields = {
+      {"file", std::string("a\0b", 3), "not-on-disk.wav", "application/octet-stream"},
+      {"model", "nonexistent-model", "", ""},
+      {"language", "en", "", ""},
   };
 
-  EXPECT_THROW(TestHttpPost(base_url_ + "/v1/audio/transcriptions", body.dump()),
-               std::exception);
+  auto result = client.Post("/v1/audio/transcriptions", fields);
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 404) << result->body;
+  EXPECT_NE(result->body.find("Model not found"), std::string::npos) << result->body;
 }
 
 TEST_F(WebServiceTest, AudioTranscriptionRejectsNonAudioModel) {
@@ -1744,23 +1815,37 @@ TEST_F(WebServiceTest, AudioTranscriptionRejectsNonAudioModel) {
   auto audio_path = fl::test::GetTestDataPath("Recording.mp3");
   json body = {
       {"model", "alpha-model:1"},
-      {"file", audio_path.string()},
+      {"filename", audio_path.string()},
   };
 
   EXPECT_THROW(TestHttpPost(base_url_ + "/v1/audio/transcriptions", body.dump()),
                std::exception);
 }
 
-TEST_F(WebServiceTest, AudioTranscriptionRejectsNonexistentFile) {
-  // Use tiny-random-gpt2 which has task="chat-completion" — will fail on task check.
-  // But even if an audio model were added, the file doesn't exist.
-  json body = {
-      {"model", "alpha-model:1"},
-      {"file", "/nonexistent/path/audio.mp3"},
+TEST_F(WebServiceTest, AudioTranscriptionRejectsUnreadablePath) {
+  httplib::Client client(base_url_);
+  const auto dir = test::GetTestDataPath("Recording.mp3").parent_path();
+  for (const auto& path : {dir, dir / "nonexistent-audio.mp3"}) {
+    const json body = {{"model", "alpha-model:1"}, {"filename", path.string()}};
+    auto result = client.Post("/v1/audio/transcriptions", body.dump(), "application/json; charset=utf-8");
+    ASSERT_TRUE(result) << httplib::to_string(result.error());
+    EXPECT_EQ(result->status, 400);
+    EXPECT_NE(result->body.find("unreadable"), std::string::npos) << result->body;
+  }
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionRejectsInvalidMultipartOptions) {
+  httplib::Client client(base_url_);
+  const httplib::UploadFormDataItems fields = {
+      {"model", "alpha-model", "", ""},
+      {"file", "bytes", "clip.wav", "audio/wav"},
+      {"temperature", "0.5oops", "", ""},
   };
 
-  EXPECT_THROW(TestHttpPost(base_url_ + "/v1/audio/transcriptions", body.dump()),
-               std::exception);
+  auto result = client.Post("/v1/audio/transcriptions", fields);
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 400);
+  EXPECT_NE(result->body.find("temperature"), std::string::npos) << result->body;
 }
 
 // ========================================================================

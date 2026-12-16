@@ -20,7 +20,7 @@ namespace fl {
 /// JSON keys match the OpenAI API specification.
 struct AudioTranscriptionRequest {
   std::string model;                           // required
-  std::string filename;                        // required — file path on disk
+  std::string filename;                        // required for JSON; multipart supplies a separate AUDIO item
   std::optional<std::string> language;         // ISO-639-1 language code
   std::optional<float> temperature;            // 0.0–1.0
   std::optional<std::string> response_format;  // "json", "text", "verbose_json", "srt", "vtt"

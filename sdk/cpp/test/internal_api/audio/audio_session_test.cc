@@ -821,13 +821,15 @@ TEST_F(AudioSessionTest, NemotronOpenAIJsonRejectsUnsupportedSampleRateBeforeDat
       {
         try {
           session.ProcessRequest(request, response);
-        } catch (const fl::Exception& e) {
+        } catch (const AudioInternal::InvalidWav& e) {
           EXPECT_EQ(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
-          EXPECT_NE(std::string(e.what()).find("16kHz"), std::string::npos);
+          EXPECT_NE(e.reason.find("16kHz"), std::string::npos);
+          EXPECT_NE(e.reason.find("8000Hz"), std::string::npos);
+          EXPECT_EQ(e.reason.find(temp.path().string()), std::string::npos);
           throw;
         }
       },
-      fl::Exception);
+      AudioInternal::InvalidWav);
 }
 
 TEST_F(AudioSessionTest, NemotronOpenAIJsonRejectsUnsupportedWavFormatInFmtChunk) {

@@ -923,6 +923,21 @@ to files at the same artifact path.
 The HTTP worker only requests shutdown: a standalone host must observe `Manager::IsShutdownRequested()` and release
 the manager on its owner thread, which stops the service, drains sessions, and unloads models.
 
+With a Whisper model loaded, `POST /v1/audio/transcriptions` accepts the
+[documented multipart request](https://learn.microsoft.com/en-us/azure/foundry-local/reference/reference-rest#post-v1audiotranscriptions).
+Use the service endpoint and the loaded model ID:
+
+```sh
+curl "$endpoint/v1/audio/transcriptions" -F "file=@recording.wav" -F "model=$model" -F "language=en"
+```
+
+The `file` part can also contain bytes supplied from memory. The server ignores the upload name and processes
+the audio in memory. The multipart request limit is 64 MiB. Omit `response_format` or use `response_format=json`
+to receive a JSON object with `text`. Existing `application/json` callers can send `model` and `filename`
+instead; the file must be readable **on the server**. Requests without `Content-Type` still default to JSON.
+Other explicit media types, including `text/plain` and `application/x-www-form-urlencoded`, return HTTP 415.
+Multipart support here describes the source build, not a released CLI version.
+
 Streaming chat completions, Responses, and audio transcriptions cancel their active inference when the SSE client
 disconnects. The service sends SSE keepalive comments during token silence so a dropped connection can be detected
 without waiting for the next token. Undrained streams are limited to 1 MiB of buffered events; exceeding the limit

@@ -1,6 +1,6 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
-// Audio transcription integration tests. Two fixtures share Recording.mp3
+// Audio transcription integration tests. Two fixtures share the test recordings
 // and the SharedTestEnv audio model:
 //   - AudioSessionFixture        — direct C++ API (AudioSession, AudioFromUri)
 //   - AudioWebServiceFixture     — HTTP path (/v1/audio/transcriptions)
@@ -248,6 +248,47 @@ class AudioWebServiceFixture : public WebServiceFixture {
   static const std::string& audio_file_path() { return SharedTestEnv::Get().audio_file_path(); }
 };
 
+TEST_F(AudioWebServiceFixture, MultipartTranscription) {
+  auto client = MakeClient();
+  const auto bytes = ReadFileContents(fs::path(audio_file_path()).parent_path() / "Recording.wav");
+  ASSERT_FALSE(bytes.empty());
+
+  // Match the documented curl fields, then send the same bytes without a filename as an in-memory client can.
+  httplib::UploadFormDataItems fields = {
+      {"file", bytes, "upload-only.wav", "audio/wav"},
+      {"model", audio_model_id(), "", ""},
+      {"language", "en", "", ""},
+  };
+
+  for (bool explicit_json : {false, true}) {
+    SCOPED_TRACE(explicit_json);
+    if (explicit_json) {
+      fields.front().filename.clear();
+      fields.push_back({"response_format", "json", "", ""});
+    }
+
+    auto result = client.Post("/v1/audio/transcriptions", fields);
+    ASSERT_TRUE(result) << httplib::to_string(result.error());
+    ASSERT_EQ(result->status, 200) << result->body;
+    const auto response = json::parse(result->body);
+    ASSERT_TRUE(response.at("text").is_string());
+    ExpectTranscriptionContent(response.at("text").get<std::string>());
+  }
+}
+
+TEST_F(AudioWebServiceFixture, RejectsUndecodableUpload) {
+  auto client = MakeClient();
+  const httplib::UploadFormDataItems fields = {
+      {"file", "not audio", "recording.wav", "audio/wav"},
+      {"model", audio_model_id(), "", ""},
+  };
+
+  auto result = client.Post("/v1/audio/transcriptions", fields);
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 400) << result->body;
+  EXPECT_NE(result->body.find("decode audio"), std::string::npos) << result->body;
+}
+
 TEST_F(AudioWebServiceFixture, NonStreamingTranscription) {
   auto client = MakeClient();
 
@@ -255,6 +296,7 @@ TEST_F(AudioWebServiceFixture, NonStreamingTranscription) {
       {"model", audio_model_id()},
       {"filename", audio_file_path()},
       {"language", "en"},
+      {"response_format", "json"},
   };
 
   auto result = client.Post("/v1/audio/transcriptions",
