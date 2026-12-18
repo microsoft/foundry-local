@@ -19,6 +19,11 @@
 #include "telemetry/telemetry_action_tracker.h"
 #include "util/string_utils.h"
 
+#include <oatpp/network/tcp/Connection.hpp>
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <filesystem>
 #include <fmt/format.h>
 #include <fstream>
@@ -26,9 +31,57 @@
 #include <thread>
 #include <utility>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#else
+#include <poll.h>
+#include <sys/socket.h>
+#endif
+
 namespace fl {
 
 namespace {
+
+// oat++'s synchronous HTTP worker releases the response after send(). Half-close only then, so an in-flight
+// upload cannot reset the connection before the peer sees the error (RFC 9112 section 9.6). The worker never
+// parses another request on this connection. Bound both the bytes discarded and the time spent waiting for EOF.
+struct RejectedUpload {
+  std::shared_ptr<HttpRequestHandler::OutgoingResponse> response;
+  std::shared_ptr<oatpp::network::tcp::Connection> connection;
+
+  RejectedUpload(std::shared_ptr<HttpRequestHandler::OutgoingResponse> error,
+                 std::shared_ptr<oatpp::network::tcp::Connection> tcp)
+      : response(std::move(error)), connection(std::move(tcp)) {}
+
+  ~RejectedUpload() {
+#ifdef _WIN32
+    const auto socket = static_cast<SOCKET>(connection->getHandle());
+    if (::shutdown(socket, SD_SEND) != 0) return;
+    WSAPOLLFD descriptor{socket, POLLRDNORM, 0};
+#else
+    const auto socket = static_cast<int>(connection->getHandle());
+    if (::shutdown(socket, SHUT_WR) != 0) return;
+    pollfd descriptor{socket, POLLIN, 0};
+#endif
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + seconds(2);
+    // Allow one in-flight upload plus framing and a modest overrun, never an unbounded stream.
+    size_t remaining = AudioTranscriptionForm::kMaxBodyBytes + 8 * 1024 * 1024;
+    char buffer[32 * 1024];
+    while (remaining > 0) {
+      const auto wait = duration_cast<milliseconds>(deadline - steady_clock::now()).count();
+      if (wait <= 0) break;
+#ifdef _WIN32
+      if (::WSAPoll(&descriptor, 1, static_cast<int>(wait)) <= 0) break;
+#else
+      if (::poll(&descriptor, 1, static_cast<int>(wait)) <= 0) break;
+#endif
+      const auto count = ::recv(socket, buffer, static_cast<int>((std::min)(remaining, sizeof(buffer))), 0);
+      if (count <= 0) break;
+      remaining -= static_cast<size_t>(count);
+    }
+  }
+};
 
 // Only return diagnostics known not to contain local paths, stack traces or input bytes.
 std::pair<Status, std::string> AudioError(const std::exception& ex) {
@@ -48,6 +101,27 @@ std::pair<Status, std::string> AudioError(const std::exception& ex) {
   return {Status::CODE_500, "Audio transcription failed"};
 }
 
+std::pair<Status, std::string> RecordAudioError(const std::exception& ex, ActionTracker* tracker, ILogger& logger) {
+  auto error = AudioError(ex);
+  if (error.first.code == Status::CODE_400.code) {
+    if (tracker) {
+      tracker->SetStatus(ActionStatus::kClientError);
+    }
+  } else {
+    if (tracker) {
+      tracker->RecordException(ex);
+      // INVALID_USAGE can mean a model setup failure here, not bad audio.
+      if (ActionStatusFromException(ex) == ActionStatus::kClientError) {
+        tracker->SetStatus(ActionStatus::kFailure);
+      }
+    }
+
+    logger.Log(LogLevel::Error, fmt::format("Audio transcription inference failed: {}", ex.what()));
+  }
+
+  return error;
+}
+
 }  // namespace
 
 // ========================================================================
@@ -63,39 +137,51 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> AudioTranscriptionsHandler
   const auto header = request.getHeader("Content-Type");
   const auto media_type = header ? ToLower(Trim(header->substr(0, header->find(';')))) : "application/json";
 
-  if (media_type != "application/json") {
-    const bool is_form = media_type == "multipart/form-data";
+  if (media_type == "multipart/form-data") {
     nlohmann::json fields;
     oatpp::String file;
     try {
-      const auto boundary = is_form ? multipart::Multipart::parseBoundaryFromHeaders(request.getHeaders()) : nullptr;
-      AudioTranscriptionForm form(boundary);
-      if (request.getHeader("Content-Length") || request.getHeader("Transfer-Encoding")) {
-        request.transferBody(&form);
+      // transferBody sends 100 Continue. Reject known bad headers before inviting the client to upload.
+      const auto boundary = multipart::Multipart::parseBoundaryFromHeaders(request.getHeaders());
+      if (!boundary || boundary->empty()) {
+        return ErrorResponse(Status::CODE_400, "Missing multipart boundary");
       }
 
-      if (is_form) {
-        file = form.ReadFields(fields);
+      const auto length = request.getHeader("Content-Length");
+      if (length) {
+        uint64_t bytes = 0;
+        const auto end = length->data() + length->size();
+        const auto parsed = std::from_chars(length->data(), end, bytes);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || request.getHeader("Transfer-Encoding")) {
+          return ErrorResponse(Status::CODE_400, "Invalid multipart Content-Length or conflicting framing");
+        }
+        if (bytes > AudioTranscriptionForm::kMaxBodyBytes) {
+          return ErrorResponse(Status::CODE_413, AudioTranscriptionForm::kTooLarge);
+        }
+      } else if (!request.getHeader("Transfer-Encoding")) {
+        return ErrorResponse(Status::CODE_400, "Missing multipart body");
       }
+
+      AudioTranscriptionForm form(boundary);
+      request.transferBody(&form);
+      file = form.ReadFields(fields);
     } catch (const std::length_error& ex) {
       return ErrorResponse(Status::CODE_413, ex.what());
     } catch (const std::invalid_argument& ex) {
       return ErrorResponse(Status::CODE_400, "Invalid multipart request", ex.what());
     } catch (const std::runtime_error&) {
-      if (is_form) {
-        return ErrorResponse(Status::CODE_400, "Invalid multipart request", "Check the boundary and form fields");
-      }
-    }
-
-    if (!is_form) {
-      return ErrorResponse(Status::CODE_415,
-                           "Expected multipart/form-data with 'file' or application/json with 'filename'");
+      return ErrorResponse(Status::CODE_400, "Invalid multipart request", "Check the boundary and form fields");
     }
 
     req = fields.get<AudioTranscriptionRequest>();
     session_request.AddOwnedItem(std::make_unique<TextItem>(fields.dump(), FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON));
     session_request.AddOwnedItem(std::make_unique<AudioItem>(std::vector<uint8_t>(file->begin(), file->end())));
     return nullptr;
+  }
+
+  if (media_type != "application/json") {
+    return ErrorResponse(Status::CODE_415,
+                         "Expected multipart/form-data with 'file' or application/json with 'filename'");
   }
 
   auto body = request.readBodyToString();
@@ -161,10 +247,15 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> AudioTranscriptionsHandler
   AudioTranscriptionRequest req;
   Request session_request;
   if (auto err = ParseAndValidateRequest(*request, req, session_request)) {
-    // A parser failure can leave unread bytes on the connection.
+    // oat++ 1.3.1 consults an explicit request Connection header before the response's close directive.
+    request->putOrReplaceHeader("Connection", "close");
     err->putHeader("Connection", "close");
     tracker->SetStatus(ActionStatus::kClientError);
-    return err;
+    auto tcp = std::dynamic_pointer_cast<oatpp::network::tcp::Connection>(request->getConnection());
+    if (!tcp) return err;
+
+    auto rejected = std::make_shared<RejectedUpload>(err, std::move(tcp));
+    return std::shared_ptr<OutgoingResponse>(rejected, err.get());
   }
 
   bool stream = req.stream.value_or(false);
@@ -197,18 +288,7 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> AudioTranscriptionsHandler
       return response;
     }
   } catch (const std::exception& ex) {
-    const auto [status, message] = AudioError(ex);
-    if (status.code == Status::CODE_400.code) {
-      if (tracker) {
-        tracker->SetStatus(ActionStatus::kClientError);
-      }
-    } else {
-      if (tracker) {
-        tracker->RecordException(ex);
-      }
-      ctx_.logger.Log(LogLevel::Error, fmt::format("Audio transcription inference failed: {}", ex.what()));
-    }
-
+    const auto [status, message] = RecordAudioError(ex, tracker.get(), ctx_.logger);
     return ErrorResponse(status, message);
   } catch (...) {
     ctx_.logger.Log(LogLevel::Error, "Audio transcription failed with unknown exception type");
@@ -297,16 +377,10 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> AudioTranscriptionsHandler
         route_tracker->SetStatus(ActionStatus::kSuccess);
       }
     } catch (const std::exception& ex) {
-      logger.Log(LogLevel::Error, fmt::format("Audio streaming transcription failed: {}", ex.what()));
-
       // Push error to stream so client doesn't hang
-      const auto [status, message] = AudioError(ex);
+      const auto [status, message] = RecordAudioError(ex, route_tracker.get(), logger);
       nlohmann::json error = {{"error", {{"message", message}, {"type", ErrorTypeForStatus(status)}}}};
       stream->Push("data: " + error.dump() + "\n\n");
-
-      if (route_tracker) {
-        route_tracker->RecordException(ex);
-      }
     }
 
     stream->Finish();
