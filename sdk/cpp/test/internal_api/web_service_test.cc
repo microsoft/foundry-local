@@ -1782,6 +1782,88 @@ TEST_F(WebServiceTest, AudioTranscriptionRejectsInvalidContentTypeOrBoundary) {
   EXPECT_NE(malformed->body.find("boundary"), std::string::npos) << malformed->body;
 }
 
+TEST_F(WebServiceTest, AudioTranscriptionReturnsEarlyErrorsWithPendingBody) {
+  httplib::Client client(base_url_);
+  const auto path = "/v1/audio/transcriptions";
+  // Larger than the server's header read buffer, so rejecting the headers alone leaves unread request bytes.
+  const std::string payload(48 * 1024, 'x');
+  auto unsupported = client.Post(path, payload, "audio/wav");
+  ASSERT_TRUE(unsupported) << httplib::to_string(unsupported.error());
+  EXPECT_EQ(unsupported->status, 415) << unsupported->body;
+
+  for (const auto* media : {"multipart/form-data", "multipart/form-data; boundary=audio"}) {
+    SCOPED_TRACE(media);
+    auto malformed = client.Post(path, [&](size_t, httplib::DataSink& sink) {
+      if (!sink.write(payload.data(), payload.size())) return false;
+      sink.done();
+      return true;
+    }, media);
+    ASSERT_TRUE(malformed) << httplib::to_string(malformed.error());
+    EXPECT_EQ(malformed->status, 400) << malformed->body;
+    EXPECT_NE(malformed->body.find("boundary"), std::string::npos) << malformed->body;
+  }
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionLimitsTotalMultipartBody) {
+  httplib::Client client(base_url_);
+  const auto path = "/v1/audio/transcriptions";
+  const auto media_type = "multipart/form-data; boundary=audio";
+  constexpr size_t limit = 64 * 1024 * 1024;
+  // Pad an ignored part so the request exercises the aggregate limit, not a file or text field limit.
+  // Stream it in small blocks to avoid buffering a 64 MiB upload on either side.
+  const std::string prefix =
+      "--audio\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nunknown-asr\r\n"
+      "--audio\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\r\nbytes\r\n"
+      "--audio\r\nContent-Disposition: form-data; name=\"padding\"\r\n\r\n";
+  const std::string suffix = "\r\n--audio--\r\n";
+  const std::string block(64 * 1024, '\0');
+
+  for (const auto size : {limit - 1, limit, limit + 1}) {
+    SCOPED_TRACE(size);
+    auto write_body = [&](httplib::DataSink& sink) {
+      if (!sink.write(prefix.data(), prefix.size())) return false;
+
+      size_t remaining = size - prefix.size() - suffix.size();
+      while (remaining > 0) {
+        const auto count = (std::min)(remaining, block.size());
+        if (!sink.write(block.data(), count)) return false;
+        remaining -= count;
+      }
+
+      return sink.write(suffix.data(), suffix.size());
+    };
+
+    const auto fixed_body = [&](size_t, size_t, httplib::DataSink& sink) { return write_body(sink); };
+    const auto chunked_body = [&](size_t, httplib::DataSink& sink) {
+      if (!write_body(sink)) return false;
+      sink.done();
+      return true;
+    };
+
+    for (const bool chunked : {false, true}) {
+      SCOPED_TRACE(chunked ? "chunked" : "Content-Length");
+      auto result = chunked ? client.Post(path, chunked_body, media_type)
+                            : client.Post(path, size, fixed_body, media_type);
+      ASSERT_TRUE(result) << httplib::to_string(result.error());
+      EXPECT_EQ(result->status, size > limit ? 413 : 404) << result->body;
+      EXPECT_NE(result->body.find(size > limit ? "64 MiB" : "Model not found"), std::string::npos) << result->body;
+    }
+  }
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionRejectsTruncatedClosingBoundary) {
+  httplib::Client client(base_url_);
+  // Both fields are complete, but the second '-' of the closing delimiter is missing.
+  const std::string body =
+      "--audio\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nunknown-asr\r\n"
+      "--audio\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\r\nbytes\r\n"
+      "--audio-";
+  auto result = client.Post("/v1/audio/transcriptions", body, "multipart/form-data; boundary=audio");
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 400) << result->body;
+  EXPECT_NE(result->body.find("closing boundary"), std::string::npos) << result->body;
+}
+
 TEST_F(WebServiceTest, AudioTranscriptionDefaultsToJsonWithoutContentType) {
   httplib::Client client(base_url_);
   const json body = {{"model", "unknown-asr"}, {"filename", test::GetTestDataPath("Recording.mp3").string()}};

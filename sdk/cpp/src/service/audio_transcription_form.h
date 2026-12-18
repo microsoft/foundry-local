@@ -7,9 +7,9 @@
 #include <nlohmann/json.hpp>
 #include <oatpp/web/mime/multipart/InMemoryDataProvider.hpp>
 #include <oatpp/web/mime/multipart/PartList.hpp>
-#include <oatpp/web/protocol/http/Http.hpp>
 
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -21,26 +21,42 @@ namespace multipart = oatpp::web::mime::multipart;
 // chunked transfers. The file's Content-Disposition filename is never used.
 class AudioTranscriptionForm final : public oatpp::data::stream::WriteCallback {
  public:
-  explicit AudioTranscriptionForm(const oatpp::web::protocol::http::Headers& headers)
-      : parts_(headers), parser_(parts_.getBoundary(), MakeListener(), nullptr) {
-    if (parts_.getBoundary()->empty()) {
-      throw std::invalid_argument("Missing multipart boundary");
+  explicit AudioTranscriptionForm(const oatpp::String& boundary) : parts_(boundary) {
+    if (boundary && !boundary->empty()) {
+      parser_.emplace(boundary, MakeListener(), nullptr);
     }
   }
 
   oatpp::v_io_size write(const void* data, v_buff_size count, oatpp::async::Action& action) override {
-    if (count > remaining_) {
-      throw std::length_error("Multipart audio request exceeds 64 MiB");
+    if (parser_) {
+      remaining_ -= count;
+      if (remaining_ >= 0) {
+        oatpp::data::buffer::InlineWriteData input(data, count);
+        try {
+          parser_->parseNext(input, action);
+          return count;
+        } catch (const std::runtime_error&) {
+          // Report malformed input in ReadFields after consuming the rejected tail.
+        }
+      }
+
+      parser_.reset();
     }
 
-    remaining_ -= count;
-    oatpp::data::buffer::InlineWriteData input(data, count);
-    parser_.parseNext(input, action);
-    return count;
+    // Closing with unread bytes can reset the connection on Windows before the client reads the error.
+    // Keep the same HTTP decoder for chunk framing, but discard only a bounded tail without buffering it.
+    discard_remaining_ -= count;
+    return discard_remaining_ < 0 ? 0 : count;
   }
 
   oatpp::String ReadFields(nlohmann::json& fields) {
-    if (!parser_.finished()) {
+    if (remaining_ < 0) {
+      throw std::length_error("Multipart audio request exceeds 64 MiB");
+    }
+    if (!parser_) {
+      throw std::invalid_argument("Check the multipart boundary and form fields");
+    }
+    if (!parser_->finished()) {
       throw std::invalid_argument("Incomplete multipart body: expected closing boundary");
     }
 
@@ -103,8 +119,9 @@ class AudioTranscriptionForm final : public oatpp::data::stream::WriteCallback {
   static constexpr const char* kTextFields[] = {
       "model", "language", "response_format", "prompt", "temperature", "stream"};
   v_buff_size remaining_ = 64 * 1024 * 1024;
+  v_buff_size discard_remaining_ = 64 * 1024;
   multipart::PartList parts_;
-  multipart::StatefulParser parser_;
+  std::optional<multipart::StatefulParser> parser_;
 };
 
 }  // namespace fl

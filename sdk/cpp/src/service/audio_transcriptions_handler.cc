@@ -63,30 +63,39 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> AudioTranscriptionsHandler
   const auto header = request.getHeader("Content-Type");
   const auto media_type = header ? ToLower(Trim(header->substr(0, header->find(';')))) : "application/json";
 
-  if (media_type == "multipart/form-data") {
+  if (media_type != "application/json") {
+    const bool is_form = media_type == "multipart/form-data";
     nlohmann::json fields;
     oatpp::String file;
     try {
-      AudioTranscriptionForm form(request.getHeaders());
-      request.transferBody(&form);
-      file = form.ReadFields(fields);
+      const auto boundary = is_form ? multipart::Multipart::parseBoundaryFromHeaders(request.getHeaders()) : nullptr;
+      AudioTranscriptionForm form(boundary);
+      if (request.getHeader("Content-Length") || request.getHeader("Transfer-Encoding")) {
+        request.transferBody(&form);
+      }
+
+      if (is_form) {
+        file = form.ReadFields(fields);
+      }
     } catch (const std::length_error& ex) {
       return ErrorResponse(Status::CODE_413, ex.what());
     } catch (const std::invalid_argument& ex) {
       return ErrorResponse(Status::CODE_400, "Invalid multipart request", ex.what());
     } catch (const std::runtime_error&) {
-      return ErrorResponse(Status::CODE_400, "Invalid multipart request", "Check the boundary and form fields");
+      if (is_form) {
+        return ErrorResponse(Status::CODE_400, "Invalid multipart request", "Check the boundary and form fields");
+      }
+    }
+
+    if (!is_form) {
+      return ErrorResponse(Status::CODE_415,
+                           "Expected multipart/form-data with 'file' or application/json with 'filename'");
     }
 
     req = fields.get<AudioTranscriptionRequest>();
     session_request.AddOwnedItem(std::make_unique<TextItem>(fields.dump(), FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON));
     session_request.AddOwnedItem(std::make_unique<AudioItem>(std::vector<uint8_t>(file->begin(), file->end())));
     return nullptr;
-  }
-
-  if (media_type != "application/json") {
-    return ErrorResponse(Status::CODE_415,
-                         "Expected multipart/form-data with 'file' or application/json with 'filename'");
   }
 
   auto body = request.readBodyToString();
