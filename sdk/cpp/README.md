@@ -932,11 +932,24 @@ curl "$endpoint/v1/audio/transcriptions" -F "file=@recording.wav" -F "model=$mod
 ```
 
 The `file` part can also contain bytes supplied from memory. The server ignores the upload name and processes
-the audio in memory. The multipart request limit is 64 MiB. Omit `response_format` or use `response_format=json`
-to receive a JSON object with `text`. Existing `application/json` callers can send `model` and `filename`
-instead; the file must be readable **on the server**. Requests without `Content-Type` still default to JSON.
-Other explicit media types, including `text/plain` and `application/x-www-form-urlencoded`, return HTTP 415.
-Multipart support here describes the source build, not a released CLI version.
+the audio in memory. Requests are limited to 64 MiB including multipart headers and boundaries. Forms accept up
+to 32 parts, including ignored parts, and 16 KiB per text field. Supply each recognized field only once.
+
+Only `response_format=json` (the default) is supported for both request forms. Other values, including `text`
+and `verbose_json`, return HTTP 400. A non-streaming response contains a JSON `text` field. With `stream=true`,
+the server sends JSON text chunks as server-sent events followed by `data: [DONE]`.
+
+**Release note (unreleased):** JSON callers can send `model` and `filename` instead of uploading bytes.
+The file must be readable **on the server**. Prefer `curl --json` to set `Content-Type: application/json`:
+
+```sh
+curl "$endpoint/v1/audio/transcriptions" --json '{"model":"<MODEL_ID>","filename":"<SERVER_PATH>","language":"en"}'
+```
+
+Requests without `Content-Type` still default to JSON. For compatibility with `curl -d` and plain-text clients,
+`application/x-www-form-urlencoded` and `text/plain` accept raw JSON bodies up to 64 KiB. The server does not
+URL-decode them. Other explicit media types and non-JSON bodies sent under these legacy types return HTTP 415.
+This describes the source build, not a released CLI version.
 
 Streaming chat completions, Responses, and audio transcriptions cancel their active inference when the SSE client
 disconnects. The service sends SSE keepalive comments during token silence so a dropped connection can be detected

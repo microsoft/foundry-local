@@ -17,6 +17,7 @@ class AudioSession;
 class Model;
 class GenAIModelInstance;
 class ActionTracker;
+class HttpRequestBody;
 struct Request;
 
 // ========================================================================
@@ -30,7 +31,7 @@ class AudioTranscriptionsHandler : public HttpRequestHandler {
   std::shared_ptr<OutgoingResponse> handle(const std::shared_ptr<IncomingRequest>& request) override;
 
  private:
-  std::shared_ptr<OutgoingResponse> ParseAndValidateRequest(const IncomingRequest& request,
+  std::shared_ptr<OutgoingResponse> ParseAndValidateRequest(const IncomingRequest& request, HttpRequestBody& body,
                                                            AudioTranscriptionRequest& req, Request& session_request);
 
   /// Look up model in catalog and verify it's loaded and supports audio.

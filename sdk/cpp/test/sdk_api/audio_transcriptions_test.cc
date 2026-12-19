@@ -312,6 +312,18 @@ TEST_F(AudioWebServiceFixture, NonStreamingTranscription) {
   ExpectTranscriptionContent(text);
 }
 
+TEST_F(AudioWebServiceFixture, LegacyJsonTranscription) {
+  auto client = MakeClient();
+  const json body = {{"model", audio_model_id()}, {"filename", audio_file_path()}, {"language", "en"}};
+  for (const auto* media : {"application/x-www-form-urlencoded", "text/plain"}) {
+    SCOPED_TRACE(media);
+    auto result = client.Post("/v1/audio/transcriptions", body.dump(), media);
+    ASSERT_TRUE(result) << httplib::to_string(result.error());
+    ASSERT_EQ(result->status, 200) << result->body;
+    ExpectTranscriptionContent(json::parse(result->body).at("text").get<std::string>());
+  }
+}
+
 TEST_F(AudioWebServiceFixture, NonStreamingTranscriptionWithTemperature) {
   auto client = MakeClient();
 
@@ -335,18 +347,7 @@ TEST_F(AudioWebServiceFixture, NonStreamingTranscriptionWithTemperature) {
   ExpectTranscriptionContent(text);
 }
 
-TEST_F(AudioWebServiceFixture, StreamingTranscription) {
-  auto client = MakeClient();
-
-  json request_body = {
-      {"model", audio_model_id()},
-      {"filename", audio_file_path()},
-      {"language", "en"},
-      {"stream", true},
-  };
-
-  auto result = client.Post("/v1/audio/transcriptions",
-                            request_body.dump(), "application/json");
+static void ExpectStreamingTranscription(const httplib::Result& result) {
   ASSERT_TRUE(result) << "HTTP request failed: " << httplib::to_string(result.error());
   ASSERT_EQ(result->status, 200) << result->body;
 
@@ -387,6 +388,25 @@ TEST_F(AudioWebServiceFixture, StreamingTranscription) {
   EXPECT_GT(chunk_count, 0) << "Expected at least one text chunk";
   EXPECT_FALSE(accumulated_text.empty()) << "Accumulated transcription should not be empty";
   ExpectTranscriptionContent(accumulated_text);
+}
+
+TEST_F(AudioWebServiceFixture, StreamingTranscription) {
+  auto client = MakeClient();
+  const json body = {
+      {"model", audio_model_id()}, {"filename", audio_file_path()}, {"language", "en"}, {"stream", true}};
+  ExpectStreamingTranscription(client.Post("/v1/audio/transcriptions", body.dump(), "application/json"));
+}
+
+TEST_F(AudioWebServiceFixture, StreamingMultipartTranscription) {
+  auto client = MakeClient();
+  const httplib::UploadFormDataItems fields = {
+      {"file", ReadFileContents(audio_file_path()), "upload.mp3", "audio/mpeg"},
+      {"model", audio_model_id(), "", ""},
+      {"language", "en", "", ""},
+      {"response_format", "json", "", ""},
+      {"stream", "true", "", ""},
+  };
+  ExpectStreamingTranscription(client.Post("/v1/audio/transcriptions", fields));
 }
 
 TEST_F(AudioWebServiceFixture, RejectsUnknownModel) {

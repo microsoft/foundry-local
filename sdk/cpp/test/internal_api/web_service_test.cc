@@ -1785,7 +1785,7 @@ TEST_F(WebServiceTest, AudioTranscriptionRejectsInvalidContentTypeOrBoundary) {
   httplib::Client client(base_url_);
   const auto path = "/v1/audio/transcriptions";
   for (const auto* media : {"audio/wav", "text/plain", "application/x-www-form-urlencoded"}) {
-    auto unsupported = client.Post(path, R"({"model":"alpha-model"})", media);
+    auto unsupported = client.Post(path, "not a JSON request", media);
     ASSERT_TRUE(unsupported) << httplib::to_string(unsupported.error());
     EXPECT_EQ(unsupported->status, 415) << media;
     EXPECT_NE(unsupported->body.find("multipart/form-data"), std::string::npos) << unsupported->body;
@@ -1803,7 +1803,7 @@ namespace {
 // Use the wire directly: httplib adds Expect to large fixed bodies and closes its own socket on Connection: close.
 // Neither behavior lets us check that the server actually consumes an in-flight upload and closes its side.
 void ExpectRejectedAudio(const std::string& base_url, const std::string& media, size_t size, int status,
-                         bool chunked, bool expect_continue) {
+                         bool chunked, bool expect_continue, std::string_view incomplete_body = {}) {
   SCOPED_TRACE(media + " " + std::to_string(size) + (chunked ? " chunked" : " fixed") +
                (expect_continue ? " Expect" : " no Expect"));
   using Socket = decltype(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
@@ -1829,7 +1829,15 @@ void ExpectRejectedAudio(const std::string& base_url, const std::string& media, 
   headers += chunked ? "Transfer-Encoding: chunked\r\n" : "Content-Length: " + std::to_string(size) + "\r\n";
   headers += expect_continue ? "Expect: 100-continue\r\n\r\n" : "\r\n";
   ASSERT_EQ(connection.writeExactSizeDataSimple(headers.data(), headers.size()), headers.size());
-  if (!expect_continue) {
+  if (!incomplete_body.empty()) {
+    const auto count = static_cast<v_buff_size>(incomplete_body.size());
+    ASSERT_EQ(connection.writeExactSizeDataSimple(incomplete_body.data(), count), count);
+#ifdef _WIN32
+    ASSERT_EQ(::shutdown(client, SD_SEND), 0);
+#else
+    ASSERT_EQ(::shutdown(client, SHUT_WR), 0);
+#endif
+  } else if (!expect_continue) {
     // A valid, unbuffered form part keeps the multipart parser active through the size limit.
     const std::string prefix = "--audio\r\nContent-Disposition: form-data; name=\"padding\"\r\n\r\n";
     const std::string block(64 * 1024, 'x');
@@ -1869,8 +1877,9 @@ void ExpectRejectedAudio(const std::string& base_url, const std::string& media, 
   ASSERT_TRUE(error.is_object()) << response;
   EXPECT_EQ(error.at("error").at("type"), "invalid_request_error");
   const auto message = error.at("error").at("message").get<std::string>();
-  EXPECT_NE(message.find(status == 400 ? "boundary" : status == 413 ? "64 MiB" : "multipart/form-data"),
-            std::string::npos) << response;
+  const auto* expected = status == 400 ? "boundary" : status == 413 ? "64 MiB" : "multipart/form-data";
+  EXPECT_NE(message.find(incomplete_body.empty() ? expected : "Incomplete HTTP request body"), std::string::npos)
+      << response;
 }
 
 }  // namespace
@@ -1894,22 +1903,35 @@ TEST_F(WebServiceTest, AudioTranscriptionClosesExplicitKeepAliveAfterRejection) 
   ExpectRejectedAudio(base_url_, "audio/wav", 16, 415, false, false);
 }
 
+TEST_F(WebServiceTest, AudioTranscriptionRejectsIncompleteHttpBodyAfterClosingBoundary) {
+  const std::string form =
+      "--audio\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nunknown-asr\r\n"
+      "--audio\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nbytes\r\n--audio--\r\n";
+  const auto media = "multipart/form-data; boundary=audio";
+  // Close only the client's sending direction. The complete form would reach the unknown-model 404 if accepted.
+  ExpectRejectedAudio(base_url_, media, form.size() + 1, 400, false, false, form);
+  std::ostringstream chunk;
+  chunk << std::hex << form.size() << "\r\n" << form << "\r\n";  // Omit the terminal 0 chunk.
+  ExpectRejectedAudio(base_url_, media, form.size(), 400, true, false, chunk.str());
+}
+
 TEST_F(WebServiceTest, AudioTranscriptionLimitsTotalMultipartBody) {
   httplib::Client client(base_url_);
   const auto path = "/v1/audio/transcriptions";
   const auto media_type = "multipart/form-data; boundary=audio";
   constexpr size_t limit = 64 * 1024 * 1024;
-  // Pad an ignored part so the request exercises the aggregate limit, not a file or text field limit.
-  // Stream it in small blocks to avoid buffering a 64 MiB upload on either side.
-  const std::string prefix =
+  const std::string file_header =
       "--audio\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nunknown-asr\r\n"
-      "--audio\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\r\nbytes\r\n"
-      "--audio\r\nContent-Disposition: form-data; name=\"padding\"\r\n\r\n";
+      "--audio\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\r\n";
   const std::string suffix = "\r\n--audio--\r\n";
   const std::string block(64 * 1024, '\0');
 
   for (const auto size : {limit - 1, limit, limit + 1}) {
     SCOPED_TRACE(size);
+    // Fill a real file just below the cap. At and above it, count ignored data toward the aggregate limit too.
+    const auto prefix = size < limit ? file_header
+                                     : file_header + "bytes\r\n--audio\r\nContent-Disposition: form-data; "
+                                                     "name=\"padding\"\r\n\r\n";
     auto write_body = [&](httplib::DataSink& sink) {
       if (!sink.write(prefix.data(), prefix.size())) return false;
 
@@ -1952,6 +1974,69 @@ TEST_F(WebServiceTest, AudioTranscriptionRejectsTruncatedClosingBoundary) {
   ASSERT_TRUE(result) << httplib::to_string(result.error());
   EXPECT_EQ(result->status, 400) << result->body;
   EXPECT_NE(result->body.find("closing boundary"), std::string::npos) << result->body;
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionLimitsPartsIncludingIgnoredFields) {
+  httplib::Client client(base_url_);
+  httplib::UploadFormDataItems fields = {{"model", "unknown-asr", "", ""}, {"file", "bytes", "clip.wav", ""}};
+  fields.resize(32, {"ignored", "x", "", ""});
+  auto accepted = client.Post("/v1/audio/transcriptions", fields);
+  ASSERT_TRUE(accepted) << httplib::to_string(accepted.error());
+  EXPECT_EQ(accepted->status, 404) << accepted->body;
+  EXPECT_NE(accepted->body.find("Model not found"), std::string::npos);
+
+  fields.resize(256, {"ignored", "x", "", ""});
+  auto rejected = client.Post("/v1/audio/transcriptions", fields);
+  ASSERT_TRUE(rejected) << httplib::to_string(rejected.error());
+  EXPECT_EQ(rejected->status, 400) << rejected->body;
+  EXPECT_NE(rejected->body.find("32 parts"), std::string::npos);
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionRejectsUnsupportedResponseFormatsAndReusesConnection) {
+  httplib::Client client(base_url_);
+  client.set_keep_alive(true);
+  const auto path = "/v1/audio/transcriptions";
+  const auto filename = test::GetTestDataPath("Recording.mp3").string();
+  auto initial = client.Get("/status");
+  ASSERT_TRUE(initial);
+  const auto socket = client.socket();
+  for (const auto* format : {"text", "verbose_json"}) {
+    SCOPED_TRACE(format);
+    const json body = {{"model", "unknown-asr"}, {"filename", filename}, {"response_format", format}};
+    const httplib::UploadFormDataItems form = {
+        {"model", "unknown-asr", "", ""}, {"file", "bytes", "clip.wav", ""}, {"response_format", format, "", ""}};
+    for (bool upload : {false, true}) {
+      auto response = upload ? client.Post(path, form) : client.Post(path, body.dump(), "application/json");
+      ASSERT_TRUE(response) << httplib::to_string(response.error());
+      EXPECT_EQ(response->status, 400) << response->body;
+      EXPECT_NE(response->body.find("response_format"), std::string::npos);
+      EXPECT_NE(response->body.find("json"), std::string::npos);
+      EXPECT_NE(response->get_header_value("Connection"), "close");
+      EXPECT_EQ(client.socket(), socket);
+    }
+  }
+
+  auto next = client.Get("/status");
+  ASSERT_TRUE(next);
+  EXPECT_EQ(next->status, 200);
+  EXPECT_EQ(client.socket(), socket);
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionBoundsLegacyJsonFallback) {
+  httplib::Client client(base_url_);
+  const json body = {{"model", "unknown-asr"}, {"filename", test::GetTestDataPath("Recording.mp3").string()}};
+  auto payload = body.dump();
+  payload.resize(64 * 1024, ' ');
+  for (const auto* media : {"text/plain; charset=utf-8", "application/x-www-form-urlencoded"}) {
+    auto accepted = client.Post("/v1/audio/transcriptions", payload, media);
+    ASSERT_TRUE(accepted) << httplib::to_string(accepted.error());
+    EXPECT_EQ(accepted->status, 404) << accepted->body;
+    EXPECT_NE(accepted->body.find("Model not found"), std::string::npos);
+
+    auto rejected = client.Post("/v1/audio/transcriptions", payload + " ", media);
+    ASSERT_TRUE(rejected) << httplib::to_string(rejected.error());
+    EXPECT_EQ(rejected->status, 415) << rejected->body;
+  }
 }
 
 TEST_F(WebServiceTest, AudioTranscriptionDefaultsToJsonWithoutContentType) {
@@ -3406,6 +3491,25 @@ TEST_F(AudioHandlerTest, HeaderRejectionsDoNotConsumeInputOrReuseTheConnection) 
     auto state = Communication::ConnectionState::ALIVE;
     Communication::considerConnectionState(request, response, state);
     EXPECT_EQ(state, Communication::ConnectionState::CLOSING);
+  }
+}
+
+TEST_F(AudioHandlerTest, RejectsDuplicatesAtPartHeadersBeforeReadingAnotherPayload) {
+  for (const auto* name : {"file", "model", "language"}) {
+    SCOPED_TRACE(name);
+    const std::string header = "--audio\r\nContent-Disposition: form-data; name=\"" + std::string(name) + "\"\r\n\r\n";
+    const auto body = header + "one\r\n" + header + std::string(64 * 1024, 'x') + "\r\n--audio--\r\n";
+    oatpp::web::protocol::http::Headers headers;
+    headers.put("Content-Type", "multipart/form-data; boundary=audio");
+    headers.put("Content-Length", oatpp::String(std::to_string(body.size())));
+    auto request = MakeRequest(headers, body);
+    auto response = handler.handle(request);
+    ASSERT_EQ(response->getStatus().code, 400);
+    const auto payload = response->getBody();
+    const std::string message(reinterpret_cast<const char*>(payload->getKnownData()), payload->getKnownSize());
+    EXPECT_NE(message.find("Duplicate multipart field: " + std::string(name)), std::string::npos) << message;
+    char byte;
+    EXPECT_EQ(request->getBodyStream()->readSimple(&byte, 1), 1) << "Second payload was fully consumed";
   }
 }
 

@@ -5,63 +5,47 @@
 #include "util/string_utils.h"
 
 #include <nlohmann/json.hpp>
-#include <oatpp/web/mime/multipart/InMemoryDataProvider.hpp>
-#include <oatpp/web/mime/multipart/PartList.hpp>
+#include <oatpp/web/mime/multipart/Multipart.hpp>
+#include <oatpp/web/mime/multipart/Part.hpp>
+#include <oatpp/web/mime/multipart/StatefulParser.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace fl {
 
 namespace multipart = oatpp::web::mime::multipart;
 
-// Use the oat++ parser directly so we can check the closing boundary and bound the whole request, including
-// chunked transfers. The file's Content-Disposition filename is never used.
+// Don't use PartList: it retains even ignored parts. Keep only recognized fields and the single file's bytes.
 class AudioTranscriptionForm final : public oatpp::data::stream::WriteCallback {
  public:
-  static constexpr v_buff_size kMaxBodyBytes = 64 * 1024 * 1024;
-  static constexpr const char* kTooLarge = "Multipart audio request exceeds 64 MiB";
-
   explicit AudioTranscriptionForm(const oatpp::String& boundary)
-      : parts_(boundary), parser_(boundary, MakeListener(), nullptr) {}
+      : parts_(std::make_shared<Parts>()), parser_(boundary, parts_, nullptr) {}
 
   oatpp::v_io_size write(const void* data, v_buff_size count, oatpp::async::Action& action) override {
-    if (count > remaining_) {
-      throw std::length_error(kTooLarge);
-    }
-
-    remaining_ -= count;
     oatpp::data::buffer::InlineWriteData input(data, count);
     parser_.parseNext(input, action);
     return count;
   }
 
-  oatpp::String ReadFields(nlohmann::json& fields) {
+  std::vector<uint8_t> ReadFields(nlohmann::json& fields) {
     if (!parser_.finished()) {
       throw std::invalid_argument("Incomplete multipart body: expected closing boundary");
     }
 
-    const auto file = parts_.getNamedPart("file");
-    if (!file || file->getPayload()->getKnownSize() == 0) {
+    if (parts_->file.empty()) {
       throw std::invalid_argument("Expected a non-empty 'file' upload");
     }
-    if (parts_.getNamedParts("file").size() != 1) {
-      throw std::invalid_argument("Expected exactly one 'file' upload");
-    }
 
-    for (const auto* name : kTextFields) {
-      const auto part = parts_.getNamedPart(name);
-      if (!part) {
-        continue;
+    fields = std::move(parts_->fields);
+    for (const auto& [name, field] : fields.items()) {
+      const auto& value = field.get_ref<const std::string&>();
+      if (!IsValidUtf8(value) || value.find('\0') != std::string::npos) {
+        throw std::invalid_argument("Invalid text in field: " + name);
       }
-
-      const auto value = part->getPayload()->getInMemoryData();
-      if (!IsValidUtf8(*value) || value->find('\0') != std::string::npos) {
-        throw std::invalid_argument(std::string("Invalid text in field: ") + name);
-      }
-
-      fields[name] = *value;
     }
 
     if (!fields.contains("model") || fields["model"] == "") {
@@ -83,25 +67,60 @@ class AudioTranscriptionForm final : public oatpp::data::stream::WriteCallback {
       fields["stream"] = fields["stream"] == "true";
     }
 
-    return file->getPayload()->getInMemoryData();
+    return std::move(parts_->file);
   }
 
  private:
-  std::shared_ptr<multipart::PartsParser> MakeListener() {
-    auto listener = std::make_shared<multipart::PartsParser>(&parts_);
-    listener->setPartReader("file", multipart::createInMemoryPartReader(remaining_));
-    auto text_reader = multipart::createInMemoryPartReader(16 * 1024);
-    for (const auto* name : kTextFields) {
-      listener->setPartReader(name, text_reader);
+  struct Parts final : multipart::StatefulParser::Listener {
+    void onPartHeaders(const Headers& headers) override {
+      if (++part_count > 32) {
+        throw std::invalid_argument("Multipart request exceeds 32 parts");
+      }
+
+      const auto name = multipart::Part(headers).getName();
+      reading_file = name && *name == "file";
+      text = nullptr;
+      if (reading_file) {
+        if (saw_file) {
+          throw std::invalid_argument("Duplicate multipart field: file");
+        }
+        saw_file = true;
+      } else if (name) {
+        for (const auto* key : {"model", "language", "response_format", "prompt", "temperature", "stream"}) {
+          if (*name != key) continue;
+          if (fields.contains(key)) {
+            throw std::invalid_argument(std::string("Duplicate multipart field: ") + key);
+          }
+
+          fields[key] = "";
+          text = &fields[key].get_ref<std::string&>();
+          break;
+        }
+      }
     }
 
-    return listener;
-  }
+    void onPartData(const char* data, v_buff_size size) override {
+      if (!size) return;
+      if (reading_file) {
+        file.insert(file.end(), data, data + size);
+      } else if (text) {
+        if (text->size() + static_cast<size_t>(size) > 16 * 1024) {
+          throw std::invalid_argument("Multipart text field exceeds 16 KiB");
+        }
 
-  static constexpr const char* kTextFields[] = {
-      "model", "language", "response_format", "prompt", "temperature", "stream"};
-  v_buff_size remaining_ = kMaxBodyBytes;
-  multipart::PartList parts_;
+        text->append(data, static_cast<size_t>(size));
+      }
+    }
+
+    nlohmann::json fields = nlohmann::json::object();
+    std::vector<uint8_t> file;
+    std::string* text = nullptr;
+    unsigned part_count = 0;
+    bool saw_file = false;
+    bool reading_file = false;
+  };
+
+  std::shared_ptr<Parts> parts_;
   multipart::StatefulParser parser_;
 };
 
