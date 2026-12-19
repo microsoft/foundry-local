@@ -19,6 +19,8 @@ struct OgaNamedTensors;
 
 namespace fl {
 
+struct AudioItem;
+
 namespace AudioInternal {
 
 bool IsWhisperLanguageSupported(const std::string& language);
@@ -44,14 +46,14 @@ class OnnxAudioGenerator : public AudioGenerator {
   int PromptTokenCount() const override;
   void Cancel() override;
 
-  /// Factory: create a fully configured generator for audio transcription from a file.
+  /// Factory: create a fully configured generator for a complete audio file.
   ///
-  /// @param audio_file_path  Path to the audio file on disk
+  /// @param audio            File path or encoded audio bytes, valid for the generator's lifetime
   /// @param temperature      Generation temperature. nullopt = use model default.
   /// @param model            The loaded ORT GenAI model (must outlive the generator)
   /// @param language         Optional ISO-639-1 language code (e.g. "en"). Empty = auto-detect.
   /// @throws fl::Exception on invalid request or configuration error
-  static std::unique_ptr<OnnxAudioGenerator> Create(const std::string& audio_file_path,
+  static std::unique_ptr<OnnxAudioGenerator> Create(const AudioItem& audio,
                                                     std::optional<float> temperature,
                                                     GenAIModelInstance& model,
                                                     const std::string& language = "");

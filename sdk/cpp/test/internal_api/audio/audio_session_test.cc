@@ -821,13 +821,15 @@ TEST_F(AudioSessionTest, NemotronOpenAIJsonRejectsUnsupportedSampleRateBeforeDat
       {
         try {
           session.ProcessRequest(request, response);
-        } catch (const fl::Exception& e) {
+        } catch (const AudioInternal::InvalidWav& e) {
           EXPECT_EQ(e.code(), FOUNDRY_LOCAL_ERROR_INVALID_USAGE);
-          EXPECT_NE(std::string(e.what()).find("16kHz"), std::string::npos);
+          EXPECT_NE(e.reason.find("16kHz"), std::string::npos);
+          EXPECT_NE(e.reason.find("8000Hz"), std::string::npos);
+          EXPECT_EQ(e.reason.find(temp.path().string()), std::string::npos);
           throw;
         }
       },
-      fl::Exception);
+      AudioInternal::InvalidWav);
 }
 
 TEST_F(AudioSessionTest, NemotronOpenAIJsonRejectsUnsupportedWavFormatInFmtChunk) {
@@ -1122,6 +1124,33 @@ TEST_F(AudioSessionNemotronInferenceTest, OpenAIJsonNemotronFileTranscriptionMul
   std::string text = resp_json["text"].get<std::string>();
   EXPECT_FALSE(text.empty()) << "Nemotron transcript should not be empty";
   ExpectTranscriptionContent(text);
+}
+
+TEST_F(AudioSessionNemotronInferenceTest, TranscribesUploadedWavBytes) {
+  if (!model_) {
+    GTEST_SKIP() << "Nemotron model not loaded";
+  }
+
+  std::ifstream wav(test::GetTestDataPath("Recording.wav"), std::ios::binary);
+  ASSERT_TRUE(wav);
+  std::vector<uint8_t> bytes(std::istreambuf_iterator<char>(wav), {});
+  ASSERT_FALSE(bytes.empty());
+
+  AudioUsageTelemetry telemetry;
+  AudioSession session(GetCatalogModel(), GetModel(), *logger_, telemetry);
+  const nlohmann::json fields = {{"model", nemotron_alias_}, {"language", "en"}};
+  Request request;
+  request.AddOwnedItem(std::make_unique<TextItem>(fields.dump(), FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON));
+  request.AddOwnedItem(std::make_unique<AudioItem>(std::move(bytes)));
+  Response response;
+  session.ProcessRequest(request, response);
+  ASSERT_EQ(response.items.size(), 1u);
+  ASSERT_EQ(response.items.front()->type, FOUNDRY_LOCAL_ITEM_TEXT);
+  const auto& output = static_cast<const TextItem&>(*response.items.front());
+  ExpectTranscriptionContent(nlohmann::json::parse(output.text).at("text").get<std::string>());
+  ASSERT_EQ(telemetry.audio.size(), 1u);
+  EXPECT_EQ(telemetry.audio.front().audio_source, "upload");
+  EXPECT_GT(telemetry.audio.front().audio_duration_ms, 0);
 }
 
 TEST_F(AudioSessionNemotronInferenceTest, OpenAIJsonNemotronFileTranscriptionAcceptsFloat32Wav) {

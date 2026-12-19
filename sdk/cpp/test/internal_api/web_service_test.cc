@@ -11,6 +11,7 @@
 #include "http/http_client.h"
 #include "inferencing/generative/chat/chat_session.h"
 #include "inferencing/generative/genai_model_instance.h"
+#include "inferencing/generative/openresponses/response_store.h"
 #include "inferencing/model_load_manager.h"
 #include "inferencing/predictive/non_generative_session.h"
 #include "inferencing/session/session_manager.h"
@@ -23,6 +24,7 @@
 #include "manager.h"
 #include "model.h"
 #include "model_info.h"
+#include "service/audio_transcriptions_handler.h"
 #include "service/handler_utils.h"
 #include "service/non_streaming_disconnect_monitor.h"
 #include "service/web_service.h"
@@ -37,6 +39,9 @@
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <oatpp/core/data/stream/BufferStream.hpp>
+#include <oatpp/web/protocol/http/incoming/SimpleBodyDecoder.hpp>
+#include <oatpp/web/protocol/http/utils/CommunicationUtils.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -124,6 +129,7 @@ class WebUsageTelemetry : public TelemetryLogger {
   struct Snapshot {
     std::vector<ActionCall> actions;
     std::vector<ModelUsageInfo> models;
+    std::vector<Action> exceptions;
   };
 
   void RecordAction(Action action, ActionStatus status, const InvocationContext& context,
@@ -135,6 +141,11 @@ class WebUsageTelemetry : public TelemetryLogger {
   void RecordModelUsage(const ModelUsageInfo& usage) override {
     std::lock_guard<std::mutex> lock(mutex_);
     events_.models.push_back(usage);
+  }
+
+  void RecordException(Action action, const std::exception&, const InvocationContext&) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    events_.exceptions.push_back(action);
   }
 
   Snapshot Events() const {
@@ -918,6 +929,31 @@ TEST_P(WebServiceModelManagementTest, GeneratorLoadReturnsConfiguredContextWitho
   }
 
   ExpectStatus("unload", "generator-model%3A1", "unloaded");
+}
+
+TEST_P(WebServiceModelManagementTest, AudioTranscriptionModelSetupFailureIsNotAnInputError) {
+  // Advertise ASR but load the bundled text generator, which has no audio processor.
+  auto& catalog = GetParam() ? local_catalog_ : public_catalog_;
+  auto info = test::MakeTestModelInfo("misconfigured-asr", "microsoft", "automatic-speech-recognition");
+  const auto path = test::GetTestDataModelPath(test::kLoadableTestModelAlias);
+  catalog.AddModel(Model::FromModelInfo(std::move(info), path,
+                                        bindings_.download_manager, bindings_.model_load_manager));
+  const auto loaded = client_->Get(prefix_ + "/models/load/misconfigured-asr%3A1");
+  ASSERT_TRUE(loaded);
+  ASSERT_EQ(loaded->status, 200) << loaded->body;
+
+  const json body = {{"model", "misconfigured-asr:1"}, {"filename", test::GetTestDataPath("Recording.mp3").string()}};
+  auto result = client_->Post(prefix_ + "/v1/audio/transcriptions", body.dump(), "application/json");
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 500) << result->body;
+  EXPECT_EQ(json::parse(result->body).at("error").at("type"), "server_error");
+  EXPECT_EQ(result->body.find("Recording.mp3"), std::string::npos);
+  const auto events = telemetry_.Events();
+  ASSERT_FALSE(events.actions.empty());
+  EXPECT_EQ(events.actions.back().action, Action::kOpenAIAudioTranscribe);
+  EXPECT_EQ(events.actions.back().status, ActionStatus::kFailure);
+  EXPECT_EQ(std::count(events.exceptions.begin(), events.exceptions.end(), Action::kOpenAIAudioTranscribe), 1);
+  ExpectStatus("unload", "misconfigured-asr%3A1", "unloaded");
 }
 
 TEST_P(WebServiceModelManagementTest, UnknownIdsRemainNotFoundAndCatalogScopesStayIsolated) {
@@ -1721,22 +1757,314 @@ TEST_F(WebServiceTest, AudioTranscriptionRejectsMissingModel) {
 }
 
 TEST_F(WebServiceTest, AudioTranscriptionRejectsMissingFile) {
-  json body = {
-      {"model", "alpha-model"},
+  httplib::Client client(base_url_);
+  const auto path = "/v1/audio/transcriptions";
+  auto result = client.Post(path, R"({"model":"alpha-model"})", "application/json");
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 400);
+  EXPECT_NE(result->body.find("filename"), std::string::npos) << result->body;
+
+  httplib::UploadFormDataItems fields = {
+      {"model", "alpha-model", "", ""},
+      {"filename", test::GetTestDataPath("Recording.mp3").string(), "", ""},
   };
 
-  EXPECT_THROW(TestHttpPost(base_url_ + "/v1/audio/transcriptions", body.dump()),
-               std::exception);
+  for (bool empty_file : {false, true}) {
+    if (empty_file) {
+      fields.push_back({"file", "", "empty.wav", "audio/wav"});
+    }
+
+    auto multipart = client.Post(path, fields);
+    ASSERT_TRUE(multipart) << httplib::to_string(multipart.error());
+    EXPECT_EQ(multipart->status, 400);
+    EXPECT_NE(multipart->body.find("'file'"), std::string::npos) << multipart->body;
+  }
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionRejectsInvalidContentTypeOrBoundary) {
+  httplib::Client client(base_url_);
+  const auto path = "/v1/audio/transcriptions";
+  for (const auto* media : {"audio/wav", "text/plain", "application/x-www-form-urlencoded"}) {
+    auto unsupported = client.Post(path, "not a JSON request", media);
+    ASSERT_TRUE(unsupported) << httplib::to_string(unsupported.error());
+    EXPECT_EQ(unsupported->status, 415) << media;
+    EXPECT_NE(unsupported->body.find("multipart/form-data"), std::string::npos) << unsupported->body;
+    EXPECT_NE(unsupported->body.find("application/json"), std::string::npos) << unsupported->body;
+  }
+
+  auto malformed = client.Post(path, "--missing", "multipart/form-data");
+  ASSERT_TRUE(malformed) << httplib::to_string(malformed.error());
+  EXPECT_EQ(malformed->status, 400);
+  EXPECT_NE(malformed->body.find("boundary"), std::string::npos) << malformed->body;
+}
+
+namespace {
+
+// Use the wire directly: httplib adds Expect to large fixed bodies and closes its own socket on Connection: close.
+// Neither behavior lets us check that the server actually consumes an in-flight upload and closes its side.
+void ExpectRejectedAudio(const std::string& base_url, const std::string& media, size_t size, int status,
+                         bool chunked, bool expect_continue, std::string_view incomplete_body = {}) {
+  SCOPED_TRACE(media + " " + std::to_string(size) + (chunked ? " chunked" : " fixed") +
+               (expect_continue ? " Expect" : " no Expect"));
+  using Socket = decltype(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+  const Socket client = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  ASSERT_NE(client, static_cast<Socket>(-1));
+  oatpp::network::tcp::Connection connection(client);
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = htons(static_cast<uint16_t>(std::stoi(base_url.substr(base_url.rfind(':') + 1))));
+  ASSERT_EQ(::connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+#ifdef _WIN32
+  const DWORD timeout = 5000;
+#else
+  const timeval timeout{5, 0};
+#endif
+  for (int option : {SO_RCVTIMEO, SO_SNDTIMEO}) {
+    ASSERT_EQ(::setsockopt(client, SOL_SOCKET, option, reinterpret_cast<const char*>(&timeout), sizeof(timeout)), 0);
+  }
+
+  std::string headers = "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n"
+                        "Content-Type: " + media + "\r\n";
+  headers += chunked ? "Transfer-Encoding: chunked\r\n" : "Content-Length: " + std::to_string(size) + "\r\n";
+  headers += expect_continue ? "Expect: 100-continue\r\n\r\n" : "\r\n";
+  ASSERT_EQ(connection.writeExactSizeDataSimple(headers.data(), headers.size()), headers.size());
+  if (!incomplete_body.empty()) {
+    const auto count = static_cast<v_buff_size>(incomplete_body.size());
+    ASSERT_EQ(connection.writeExactSizeDataSimple(incomplete_body.data(), count), count);
+#ifdef _WIN32
+    ASSERT_EQ(::shutdown(client, SD_SEND), 0);
+#else
+    ASSERT_EQ(::shutdown(client, SHUT_WR), 0);
+#endif
+  } else if (!expect_continue) {
+    // A valid, unbuffered form part keeps the multipart parser active through the size limit.
+    const std::string prefix = "--audio\r\nContent-Disposition: form-data; name=\"padding\"\r\n\r\n";
+    const std::string block(64 * 1024, 'x');
+    if (chunked) {
+      std::ostringstream chunk;
+      chunk << std::hex << size << "\r\n";
+      const auto line = chunk.str();
+      ASSERT_EQ(connection.writeExactSizeDataSimple(line.data(), line.size()), line.size());
+    }
+    if (status == 413) {
+      ASSERT_EQ(connection.writeExactSizeDataSimple(prefix.data(), prefix.size()), prefix.size());
+      size -= prefix.size();
+    }
+    while (size > 0) {
+      const auto count = (std::min)(size, block.size());
+      ASSERT_EQ(connection.writeExactSizeDataSimple(block.data(), count), count);
+      size -= count;
+    }
+    if (chunked) {
+      ASSERT_EQ(connection.writeExactSizeDataSimple("\r\n0\r\n\r\n", 7), 7);
+    }
+  }
+
+  std::string response;
+  char buffer[4096];
+  int received;
+  while ((received = static_cast<int>(::recv(client, buffer, sizeof(buffer), 0))) > 0) {
+    response.append(buffer, static_cast<size_t>(received));
+  }
+
+  EXPECT_EQ(received, 0) << "Expected server EOF, not a timeout or reset: " << response;
+  EXPECT_EQ(response.find("HTTP/1.1 " + std::to_string(status) + " "), 0u) << response;
+  EXPECT_NE(response.find("Connection: close\r\n"), std::string::npos) << response;
+  const auto body = response.find("\r\n\r\n");
+  ASSERT_NE(body, std::string::npos) << response;
+  const auto error = json::parse(response.substr(body + 4), nullptr, false);
+  ASSERT_TRUE(error.is_object()) << response;
+  EXPECT_EQ(error.at("error").at("type"), "invalid_request_error");
+  const auto message = error.at("error").at("message").get<std::string>();
+  const auto* expected = status == 400 ? "boundary" : status == 413 ? "64 MiB" : "multipart/form-data";
+  EXPECT_NE(message.find(incomplete_body.empty() ? expected : "Incomplete HTTP request body"), std::string::npos)
+      << response;
+}
+
+}  // namespace
+
+TEST_F(WebServiceTest, AudioTranscriptionReturnsEarlyErrorsWithPendingBody) {
+  for (bool chunked : {false, true}) {
+    ExpectRejectedAudio(base_url_, "audio/wav", 2 * 1024 * 1024, 415, chunked, false);
+    ExpectRejectedAudio(base_url_, "multipart/form-data", 2 * 1024 * 1024, 400, chunked, false);
+    ExpectRejectedAudio(base_url_, "multipart/form-data; boundary=audio", 2 * 1024 * 1024, 400, chunked, false);
+    ExpectRejectedAudio(base_url_, "multipart/form-data; boundary=audio", 66 * 1024 * 1024, 413, chunked, false);
+  }
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionRejectsHeadersBeforeContinue) {
+  ExpectRejectedAudio(base_url_, "audio/wav", 2 * 1024 * 1024, 415, false, true);
+  ExpectRejectedAudio(base_url_, "multipart/form-data", 2 * 1024 * 1024, 400, true, true);
+  ExpectRejectedAudio(base_url_, "multipart/form-data; boundary=audio", 66 * 1024 * 1024, 413, false, true);
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionClosesExplicitKeepAliveAfterRejection) {
+  ExpectRejectedAudio(base_url_, "audio/wav", 16, 415, false, false);
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionRejectsIncompleteHttpBodyAfterClosingBoundary) {
+  const std::string form =
+      "--audio\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nunknown-asr\r\n"
+      "--audio\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nbytes\r\n--audio--\r\n";
+  const auto media = "multipart/form-data; boundary=audio";
+  // Close only the client's sending direction. The complete form would reach the unknown-model 404 if accepted.
+  ExpectRejectedAudio(base_url_, media, form.size() + 1, 400, false, false, form);
+  std::ostringstream chunk;
+  chunk << std::hex << form.size() << "\r\n" << form << "\r\n";  // Omit the terminal 0 chunk.
+  ExpectRejectedAudio(base_url_, media, form.size(), 400, true, false, chunk.str());
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionLimitsTotalMultipartBody) {
+  httplib::Client client(base_url_);
+  const auto path = "/v1/audio/transcriptions";
+  const auto media_type = "multipart/form-data; boundary=audio";
+  constexpr size_t limit = 64 * 1024 * 1024;
+  const std::string file_header =
+      "--audio\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nunknown-asr\r\n"
+      "--audio\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\r\n";
+  const std::string suffix = "\r\n--audio--\r\n";
+  const std::string block(64 * 1024, '\0');
+
+  for (const auto size : {limit - 1, limit, limit + 1}) {
+    SCOPED_TRACE(size);
+    // Fill a real file just below the cap. At and above it, count ignored data toward the aggregate limit too.
+    const auto prefix = size < limit ? file_header
+                                     : file_header + "bytes\r\n--audio\r\nContent-Disposition: form-data; "
+                                                     "name=\"padding\"\r\n\r\n";
+    auto write_body = [&](httplib::DataSink& sink) {
+      if (!sink.write(prefix.data(), prefix.size())) return false;
+
+      size_t remaining = size - prefix.size() - suffix.size();
+      while (remaining > 0) {
+        const auto count = (std::min)(remaining, block.size());
+        if (!sink.write(block.data(), count)) return false;
+        remaining -= count;
+      }
+
+      return sink.write(suffix.data(), suffix.size());
+    };
+
+    const auto fixed_body = [&](size_t, size_t, httplib::DataSink& sink) { return write_body(sink); };
+    const auto chunked_body = [&](size_t, httplib::DataSink& sink) {
+      if (!write_body(sink)) return false;
+      sink.done();
+      return true;
+    };
+
+    for (const bool chunked : {false, true}) {
+      SCOPED_TRACE(chunked ? "chunked" : "Content-Length");
+      auto result = chunked ? client.Post(path, chunked_body, media_type)
+                            : client.Post(path, size, fixed_body, media_type);
+      ASSERT_TRUE(result) << httplib::to_string(result.error());
+      EXPECT_EQ(result->status, size > limit ? 413 : 404) << result->body;
+      EXPECT_NE(result->body.find(size > limit ? "64 MiB" : "Model not found"), std::string::npos) << result->body;
+    }
+  }
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionRejectsTruncatedClosingBoundary) {
+  httplib::Client client(base_url_);
+  // Both fields are complete, but the second '-' of the closing delimiter is missing.
+  const std::string body =
+      "--audio\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nunknown-asr\r\n"
+      "--audio\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\r\nbytes\r\n"
+      "--audio-";
+  auto result = client.Post("/v1/audio/transcriptions", body, "multipart/form-data; boundary=audio");
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 400) << result->body;
+  EXPECT_NE(result->body.find("closing boundary"), std::string::npos) << result->body;
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionLimitsPartsIncludingIgnoredFields) {
+  httplib::Client client(base_url_);
+  httplib::UploadFormDataItems fields = {{"model", "unknown-asr", "", ""}, {"file", "bytes", "clip.wav", ""}};
+  fields.resize(32, {"ignored", "x", "", ""});
+  auto accepted = client.Post("/v1/audio/transcriptions", fields);
+  ASSERT_TRUE(accepted) << httplib::to_string(accepted.error());
+  EXPECT_EQ(accepted->status, 404) << accepted->body;
+  EXPECT_NE(accepted->body.find("Model not found"), std::string::npos);
+
+  fields.resize(256, {"ignored", "x", "", ""});
+  auto rejected = client.Post("/v1/audio/transcriptions", fields);
+  ASSERT_TRUE(rejected) << httplib::to_string(rejected.error());
+  EXPECT_EQ(rejected->status, 400) << rejected->body;
+  EXPECT_NE(rejected->body.find("32 parts"), std::string::npos);
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionRejectsUnsupportedResponseFormatsAndReusesConnection) {
+  httplib::Client client(base_url_);
+  client.set_keep_alive(true);
+  const auto path = "/v1/audio/transcriptions";
+  const auto filename = test::GetTestDataPath("Recording.mp3").string();
+  auto initial = client.Get("/status");
+  ASSERT_TRUE(initial);
+  const auto socket = client.socket();
+  for (const auto* format : {"text", "verbose_json"}) {
+    SCOPED_TRACE(format);
+    const json body = {{"model", "unknown-asr"}, {"filename", filename}, {"response_format", format}};
+    const httplib::UploadFormDataItems form = {
+        {"model", "unknown-asr", "", ""}, {"file", "bytes", "clip.wav", ""}, {"response_format", format, "", ""}};
+    for (bool upload : {false, true}) {
+      auto response = upload ? client.Post(path, form) : client.Post(path, body.dump(), "application/json");
+      ASSERT_TRUE(response) << httplib::to_string(response.error());
+      EXPECT_EQ(response->status, 400) << response->body;
+      EXPECT_NE(response->body.find("response_format"), std::string::npos);
+      EXPECT_NE(response->body.find("json"), std::string::npos);
+      EXPECT_NE(response->get_header_value("Connection"), "close");
+      EXPECT_EQ(client.socket(), socket);
+    }
+  }
+
+  auto next = client.Get("/status");
+  ASSERT_TRUE(next);
+  EXPECT_EQ(next->status, 200);
+  EXPECT_EQ(client.socket(), socket);
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionBoundsLegacyJsonFallback) {
+  httplib::Client client(base_url_);
+  const json body = {{"model", "unknown-asr"}, {"filename", test::GetTestDataPath("Recording.mp3").string()}};
+  auto payload = body.dump();
+  payload.resize(64 * 1024, ' ');
+  for (const auto* media : {"text/plain; charset=utf-8", "application/x-www-form-urlencoded"}) {
+    auto accepted = client.Post("/v1/audio/transcriptions", payload, media);
+    ASSERT_TRUE(accepted) << httplib::to_string(accepted.error());
+    EXPECT_EQ(accepted->status, 404) << accepted->body;
+    EXPECT_NE(accepted->body.find("Model not found"), std::string::npos);
+
+    auto rejected = client.Post("/v1/audio/transcriptions", payload + " ", media);
+    ASSERT_TRUE(rejected) << httplib::to_string(rejected.error());
+    EXPECT_EQ(rejected->status, 415) << rejected->body;
+  }
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionDefaultsToJsonWithoutContentType) {
+  httplib::Client client(base_url_);
+  const json body = {{"model", "unknown-asr"}, {"filename", test::GetTestDataPath("Recording.mp3").string()}};
+  const auto payload = body.dump();
+  // The string-body overload adds text/plain; a content provider allows a genuinely absent Content-Type.
+  auto result = client.Post("/v1/audio/transcriptions", payload.size(),
+                            [&](size_t offset, size_t length, httplib::DataSink& sink) {
+                              return sink.write(payload.data() + offset, length);
+                            }, "");
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 404) << result->body;
+  EXPECT_NE(result->body.find("Model not found"), std::string::npos) << result->body;
 }
 
 TEST_F(WebServiceTest, AudioTranscriptionRejectsUnknownModel) {
-  json body = {
-      {"model", "nonexistent-model"},
-      {"file", "/some/audio.mp3"},
+  httplib::Client client(base_url_);
+  const httplib::UploadFormDataItems fields = {
+      {"file", std::string("a\0b", 3), "not-on-disk.wav", "application/octet-stream"},
+      {"model", "nonexistent-model", "", ""},
+      {"language", "en", "", ""},
   };
 
-  EXPECT_THROW(TestHttpPost(base_url_ + "/v1/audio/transcriptions", body.dump()),
-               std::exception);
+  auto result = client.Post("/v1/audio/transcriptions", fields);
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 404) << result->body;
+  EXPECT_NE(result->body.find("Model not found"), std::string::npos) << result->body;
 }
 
 TEST_F(WebServiceTest, AudioTranscriptionRejectsNonAudioModel) {
@@ -1744,23 +2072,37 @@ TEST_F(WebServiceTest, AudioTranscriptionRejectsNonAudioModel) {
   auto audio_path = fl::test::GetTestDataPath("Recording.mp3");
   json body = {
       {"model", "alpha-model:1"},
-      {"file", audio_path.string()},
+      {"filename", audio_path.string()},
   };
 
   EXPECT_THROW(TestHttpPost(base_url_ + "/v1/audio/transcriptions", body.dump()),
                std::exception);
 }
 
-TEST_F(WebServiceTest, AudioTranscriptionRejectsNonexistentFile) {
-  // Use tiny-random-gpt2 which has task="chat-completion" — will fail on task check.
-  // But even if an audio model were added, the file doesn't exist.
-  json body = {
-      {"model", "alpha-model:1"},
-      {"file", "/nonexistent/path/audio.mp3"},
+TEST_F(WebServiceTest, AudioTranscriptionRejectsUnreadablePath) {
+  httplib::Client client(base_url_);
+  const auto dir = test::GetTestDataPath("Recording.mp3").parent_path();
+  for (const auto& path : {dir, dir / "nonexistent-audio.mp3"}) {
+    const json body = {{"model", "alpha-model:1"}, {"filename", path.string()}};
+    auto result = client.Post("/v1/audio/transcriptions", body.dump(), "application/json; charset=utf-8");
+    ASSERT_TRUE(result) << httplib::to_string(result.error());
+    EXPECT_EQ(result->status, 400);
+    EXPECT_NE(result->body.find("unreadable"), std::string::npos) << result->body;
+  }
+}
+
+TEST_F(WebServiceTest, AudioTranscriptionRejectsInvalidMultipartOptions) {
+  httplib::Client client(base_url_);
+  const httplib::UploadFormDataItems fields = {
+      {"model", "alpha-model", "", ""},
+      {"file", "bytes", "clip.wav", "audio/wav"},
+      {"temperature", "0.5oops", "", ""},
   };
 
-  EXPECT_THROW(TestHttpPost(base_url_ + "/v1/audio/transcriptions", body.dump()),
-               std::exception);
+  auto result = client.Post("/v1/audio/transcriptions", fields);
+  ASSERT_TRUE(result) << httplib::to_string(result.error());
+  EXPECT_EQ(result->status, 400);
+  EXPECT_NE(result->body.find("temperature"), std::string::npos) << result->body;
 }
 
 // ========================================================================
@@ -3106,6 +3448,108 @@ TEST(WebServiceTelemetryStatusTest, HttpStatusMapsWithoutMaskingFailures) {
   EXPECT_EQ(ResponseToActionStatus(JsonResponse(Status::CODE_408, json::object())), ActionStatus::kTimeout);
   EXPECT_EQ(ResponseToActionStatus(JsonResponse(Status::CODE_504, json::object())), ActionStatus::kTimeout);
   EXPECT_EQ(ResponseToActionStatus(JsonResponse(Status::CODE_500, json::object())), ActionStatus::kFailure);
+}
+
+class AudioHandlerTest : public ::testing::Test {
+ protected:
+  test::FakeServiceBindings bindings;
+  test::MockCatalog catalog;
+  WebUsageTelemetry telemetry;
+  SessionManager sessions{bindings.logger};
+  ResponseStore store;
+  StreamingThreadTracker threads;
+  ServiceContext context{catalog, bindings.logger, "", {}, bindings.model_load_manager, sessions, store,
+                         telemetry, threads};
+  AudioTranscriptionsHandler handler{context};
+
+  void TearDown() override { threads.JoinAll(); }
+
+  static std::shared_ptr<HttpRequestHandler::IncomingRequest> MakeRequest(
+      const oatpp::web::protocol::http::Headers& headers, const oatpp::String& body) {
+    return HttpRequestHandler::IncomingRequest::createShared(
+        nullptr, {"POST", "/v1/audio/transcriptions", "HTTP/1.1"}, headers,
+        std::make_shared<oatpp::data::stream::BufferInputStream>(body),
+        std::make_shared<oatpp::web::protocol::http::incoming::SimpleBodyDecoder>());
+  }
+};
+
+TEST_F(AudioHandlerTest, HeaderRejectionsDoNotConsumeInputOrReuseTheConnection) {
+  using Communication = oatpp::web::protocol::http::utils::CommunicationUtils;
+  for (const auto& [type, status] : {std::pair{"audio/wav", 415}, std::pair{"multipart/form-data", 400},
+                                     std::pair{"multipart/form-data; boundary=audio", 413}}) {
+    SCOPED_TRACE(type);
+    oatpp::web::protocol::http::Headers headers;
+    headers.put("Content-Type", type);
+    headers.put("Content-Length", "67108865");
+    headers.put("Connection", "keep-alive");
+    auto request = MakeRequest(headers, "unread");
+    auto response = handler.handle(request);
+    EXPECT_EQ(response->getStatus().code, status);
+    char byte = 0;
+    ASSERT_EQ(request->getBodyStream()->readSimple(&byte, 1), 1);
+    EXPECT_EQ(byte, 'u');
+    auto state = Communication::ConnectionState::ALIVE;
+    Communication::considerConnectionState(request, response, state);
+    EXPECT_EQ(state, Communication::ConnectionState::CLOSING);
+  }
+}
+
+TEST_F(AudioHandlerTest, RejectsDuplicatesAtPartHeadersBeforeReadingAnotherPayload) {
+  for (const auto* name : {"file", "model", "language"}) {
+    SCOPED_TRACE(name);
+    const std::string header = "--audio\r\nContent-Disposition: form-data; name=\"" + std::string(name) + "\"\r\n\r\n";
+    const auto body = header + "one\r\n" + header + std::string(64 * 1024, 'x') + "\r\n--audio--\r\n";
+    oatpp::web::protocol::http::Headers headers;
+    headers.put("Content-Type", "multipart/form-data; boundary=audio");
+    headers.put("Content-Length", oatpp::String(std::to_string(body.size())));
+    auto request = MakeRequest(headers, body);
+    auto response = handler.handle(request);
+    ASSERT_EQ(response->getStatus().code, 400);
+    const auto payload = response->getBody();
+    const std::string message(reinterpret_cast<const char*>(payload->getKnownData()), payload->getKnownSize());
+    EXPECT_NE(message.find("Duplicate multipart field: " + std::string(name)), std::string::npos) << message;
+    char byte;
+    EXPECT_EQ(request->getBodyStream()->readSimple(&byte, 1), 1) << "Second payload was fully consumed";
+  }
+}
+
+TEST_F(AudioHandlerTest, StreamingAudioDecoderFailureIsAClientError) {
+  if (test::SafeGetEnv("FOUNDRY_TEST_DATA_DIR").empty()) {
+    GTEST_SKIP() << "No pre-cached Whisper fixture configured";
+  }
+
+  const auto model_path = test::GetTestModelPath(test::kTestAudioModelAlias).string();
+  auto info = test::MakeTestModelInfo("telemetry-audio", "microsoft", "automatic-speech-recognition");
+  const auto loaded = bindings.model_load_manager.LoadModel(model_path, info.model_id);
+  ASSERT_EQ(loaded.status, ModelLoadManager::LoadStatus::kSuccess);
+  catalog.AddModel(Model::FromModelInfo(std::move(info), model_path, bindings.download_manager,
+                                        bindings.model_load_manager));
+  const std::string body =
+      "--audio\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ntelemetry-audio:1\r\n"
+      "--audio\r\nContent-Disposition: form-data; name=\"file\"; filename=\"private.wav\"\r\n\r\nnot audio\r\n"
+      "--audio\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n--audio--\r\n";
+  oatpp::web::protocol::http::Headers headers;
+  headers.put("Content-Type", "multipart/form-data; boundary=audio");
+  headers.put("Content-Length", oatpp::String(std::to_string(body.size())));
+  auto response = handler.handle(MakeRequest(headers, body));
+  ASSERT_EQ(response->getStatus().code, 200);
+  std::string wire;
+  char buffer[1024];
+  while (const auto count = response->getBody()->readSimple(buffer, sizeof(buffer))) {
+    ASSERT_GT(count, 0);
+    wire.append(buffer, static_cast<size_t>(count));
+  }
+
+  threads.JoinAll();
+  EXPECT_NE(wire.find("invalid_request_error"), std::string::npos) << wire;
+  EXPECT_EQ(wire.find("private.wav"), std::string::npos);
+  EXPECT_EQ(wire.find("not audio"), std::string::npos);
+
+  const auto events = telemetry.Events();
+  ASSERT_FALSE(events.actions.empty());
+  EXPECT_EQ(events.actions.back().action, Action::kOpenAIAudioTranscribe);
+  EXPECT_EQ(events.actions.back().status, ActionStatus::kClientError);
+  EXPECT_EQ(std::count(events.exceptions.begin(), events.exceptions.end(), Action::kOpenAIAudioTranscribe), 0);
 }
 
 class WebServiceTelemetryInferenceTest : public ::testing::TestWithParam<std::tuple<bool, bool>> {};

@@ -923,6 +923,34 @@ to files at the same artifact path.
 The HTTP worker only requests shutdown: a standalone host must observe `Manager::IsShutdownRequested()` and release
 the manager on its owner thread, which stops the service, drains sessions, and unloads models.
 
+With a Whisper model loaded, `POST /v1/audio/transcriptions` accepts the
+[documented multipart request](https://learn.microsoft.com/en-us/azure/foundry-local/reference/reference-rest#post-v1audiotranscriptions).
+Use the service endpoint and the loaded model ID:
+
+```sh
+curl "$endpoint/v1/audio/transcriptions" -F "file=@recording.wav" -F "model=$model" -F "language=en"
+```
+
+The `file` part can also contain bytes supplied from memory. The server ignores the upload name and processes
+the audio in memory. Requests are limited to 64 MiB including multipart headers and boundaries. Forms accept up
+to 32 parts, including ignored parts, and 16 KiB per text field. Supply each recognized field only once.
+
+Only `response_format=json` (the default) is supported for both request forms. Other values, including `text`
+and `verbose_json`, return HTTP 400. A non-streaming response contains a JSON `text` field. With `stream=true`,
+the server sends JSON text chunks as server-sent events followed by `data: [DONE]`.
+
+**Release note (unreleased):** JSON callers can send `model` and `filename` instead of uploading bytes.
+The file must be readable **on the server**. Prefer `curl --json` to set `Content-Type: application/json`:
+
+```sh
+curl "$endpoint/v1/audio/transcriptions" --json '{"model":"<MODEL_ID>","filename":"<SERVER_PATH>","language":"en"}'
+```
+
+Requests without `Content-Type` still default to JSON. For compatibility with `curl -d` and plain-text clients,
+`application/x-www-form-urlencoded` and `text/plain` accept raw JSON bodies up to 64 KiB. The server does not
+URL-decode them. Other explicit media types and non-JSON bodies sent under these legacy types return HTTP 415.
+This describes the source build, not a released CLI version.
+
 Streaming chat completions, Responses, and audio transcriptions cancel their active inference when the SSE client
 disconnects. The service sends SSE keepalive comments during token silence so a dropped connection can be detected
 without waiting for the next token. Undrained streams are limited to 1 MiB of buffered events; exceeding the limit

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #include "inferencing/generative/audio/onnx_audio_generator.h"
 #include "exception.h"
+#include "items/audio_item.h"
 
 #include <ort_genai.h>
 #include <unordered_set>
@@ -128,38 +129,42 @@ void OnnxAudioGenerator::Cancel() {
 // Factory
 // ---------------------------------------------------------------------------
 
-std::unique_ptr<OnnxAudioGenerator> OnnxAudioGenerator::Create(const std::string& audio_file_path,
+std::unique_ptr<OnnxAudioGenerator> OnnxAudioGenerator::Create(const AudioItem& audio,
                                                                std::optional<float> temperature,
                                                                GenAIModelInstance& model,
                                                                const std::string& language) {
-  if (audio_file_path.empty()) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "audio_file_path must not be empty");
+  if (audio.uri.empty() && (!audio.data || !audio.data_size)) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Expected an audio file path or encoded audio bytes");
   }
 
   if (!model.GetPreprocessor().HasMultiModalProcessor()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "model does not support audio processing");
   }
 
-  // 1. Load audio from disk
-  std::vector<const char*> paths = {audio_file_path.c_str()};
-  auto audios = OgaAudios::Load(paths);
-
   // Whisper reads Payload::prompts, so retain the batch overload even for a single utterance.
   // Parakeet consumes only audio features and must not receive a Whisper task prompt.
   const std::string prompt = model.ModelType() == "parakeet_tdt" ? "" : BuildWhisperPrompt(language);
   std::vector<const char*> prompts = {prompt.c_str()};
 
-  // 3. Process audio through the multimodal processor to get model inputs
+  std::unique_ptr<OgaAudios> audios;
+  if (audio.uri.empty()) {
+    const void* data = audio.data;
+    audios = OgaAudios::Load(&data, &audio.data_size, 1);
+  } else {
+    std::vector<const char*> paths = {audio.uri.c_str()};
+    audios = OgaAudios::Load(paths);
+  }
+
   auto inputs = model.GetPreprocessor().ProcessAudios(prompts, audios.get());
 
-  // 4. Create generator params and configure temperature (only override model default if explicitly set)
+  // Only override the model's default temperature if explicitly set.
   auto gen_params = OgaGeneratorParams::Create(model.GetOgaModel());
 
   if (temperature.has_value()) {
     gen_params->SetSearchOption("temperature", *temperature);
   }
 
-  // 5. Create the generator and feed it the processed inputs
+  // Create the generator and feed it the processed inputs.
   std::unique_ptr<OgaGenerator> generator;
 
   try {
@@ -169,10 +174,10 @@ std::unique_ptr<OnnxAudioGenerator> OnnxAudioGenerator::Create(const std::string
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, std::string("failed to create audio generator: ") + e.what());
   }
 
-  // 6. Capture prompt token count after inputs are set
+  // Capture prompt token count after inputs are set.
   int prompt_token_count = static_cast<int>(generator->GetSequenceCount(0));
 
-  // 7. Create tokenizer stream for decoding (no special-token stream needed for audio)
+  // Create tokenizer stream for decoding (no special-token stream needed for audio).
   auto stream = model.GetPreprocessor().CreateTokenizerStream();
 
   // `std::make_unique` cannot access the private constructor, so use `new` directly.
