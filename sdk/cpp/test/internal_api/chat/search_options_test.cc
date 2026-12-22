@@ -130,6 +130,22 @@ TEST(SearchOptionsParsingTest, GeneratorBudgetValidatorMatchesPreflightBoundarie
   EXPECT_THROW(ValidateGeneratorRequestBudget(10, (std::numeric_limits<int>::max)(), 100), fl::Exception);
 }
 
+TEST(SearchOptionsParsingTest, StoredPromptTokensCountSlidingWindowPadding) {
+  GenAIConfig config;
+  auto& decoder = config.model.emplace().decoder.emplace();
+  EXPECT_EQ(StoredPromptTokens(config, 30), 30);
+
+  decoder.sliding_window.emplace().window_size = 64;
+  EXPECT_EQ(StoredPromptTokens(config, 1), 64);
+  EXPECT_EQ(StoredPromptTokens(config, 64), 64);
+  EXPECT_EQ(StoredPromptTokens(config, 65), 128);
+  // A negative count stays negative, so ComputeRequestBudget still rejects it.
+  EXPECT_EQ(StoredPromptTokens(config, -1), -1);
+
+  decoder.sliding_window->slide_inputs = false;
+  EXPECT_EQ(StoredPromptTokens(config, 30), 30);
+}
+
 TEST(SearchOptionsParsingTest, OutputReserveMatchesBackendGenerationPolicy) {
   SearchOptions explicit_limit;
   explicit_limit.max_output_tokens = 64;
@@ -662,6 +678,23 @@ class ModelSamplingOptionsTest : public SearchOptionsTest {
     model_ = result.model;
   }
 };
+
+TEST_F(ModelSamplingOptionsTest, SlidingWindowMaxLengthCountsPaddedPrompt) {
+  auto config = GetConfig();
+  config.model.emplace().context_length = 256;
+  config.model->decoder.emplace().sliding_window.emplace().window_size = 64;
+  SearchOptions options;
+  options.max_output_tokens = 12;
+
+  // ORT GenAI stores a 30-token prompt as 64 tokens, so 30 + 12 = 42 would reject the append.
+  auto params = MakeParams();
+  EXPECT_EQ(ApplySearchOptions(options, 30, config, *params, ExecutionProvider::kCPU), 64 + 12);
+  EXPECT_EQ(params->GetSearchNumber("max_length"), 64 + 12);
+
+  // The padded prompt has to fit as well: 200 tokens are stored as 256, leaving no room for output.
+  params = MakeParams();
+  EXPECT_THROW(ApplySearchOptions(options, 200, config, *params, ExecutionProvider::kCPU), fl::ContextLengthException);
+}
 
 TEST_F(ModelSamplingOptionsTest, PreservesExplicitModelDefaultWithoutCallerPolicy) {
   auto config = GetConfig();

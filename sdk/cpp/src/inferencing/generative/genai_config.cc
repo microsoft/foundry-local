@@ -6,6 +6,7 @@
 #include "util/utf8_path.h"
 #include "utils.h"
 
+#include <cmath>
 #include <fstream>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -212,6 +213,25 @@ GenAIConfig GenAIConfig::LoadFromFile(const std::filesystem::path& path) {
         }
 
         decoder.session_options = std::move(session_options);
+      }
+
+      if (jd.contains("sliding_window") && jd["sliding_window"].is_object()) {
+        const auto& jsw = jd["sliding_window"];
+        OnnxModel::Decoder::SlidingWindow sliding_window;
+        // ORT GenAI reads numbers as doubles, so 64.0 is as valid as 64.
+        if (jsw.contains("window_size") && jsw["window_size"].is_number()) {
+          const double window_size = jsw["window_size"].get<double>();
+          if (window_size >= 1 && window_size <= (std::numeric_limits<int>::max)() &&
+              window_size == std::floor(window_size)) {
+            sliding_window.window_size = static_cast<int>(window_size);
+          }
+        }
+
+        if (jsw.contains("slide_inputs") && jsw["slide_inputs"].is_boolean()) {
+          sliding_window.slide_inputs = jsw["slide_inputs"].get<bool>();
+        }
+
+        decoder.sliding_window = sliding_window;
       }
 
       model.decoder = std::move(decoder);

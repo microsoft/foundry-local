@@ -14,11 +14,15 @@
 #include "logger.h"
 #include "internal_api/test_helpers.h"
 #include "internal_api/test_model_cache.h"
+#include "utils/temp_path.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -280,6 +284,99 @@ TEST_F(ChatGeneratorTest, RespectsMaxOutputTokens) {
       << "Token count should be bounded";
 
   std::cout << "Short output (" << result.size() << " chars): " << result << "\n";
+}
+
+// ---------------------------------------------------------------------------
+// Sliding-window prompt padding (QNN NPU packages set decoder.sliding_window)
+// ---------------------------------------------------------------------------
+
+class SlidingWindowChatGeneratorTest : public ::testing::Test {
+ protected:
+  static void SetUpTestSuite() {
+    model_directory_ = test::MakeUniqueTempPath("sliding_window_generator_");
+    ASSERT_TRUE(std::filesystem::create_directory(model_directory_));
+    const auto source = test::GetTestDataPath("tiny-random-gpt2-fp32-1");
+    for (const auto& entry : std::filesystem::directory_iterator(source)) {
+      if (entry.is_regular_file()) {
+        std::filesystem::copy_file(entry.path(), model_directory_ / entry.path().filename());
+      }
+    }
+
+    const auto config_path = model_directory_ / "genai_config.json";
+    nlohmann::json config;
+    {
+      std::ifstream in(config_path);
+      in >> config;
+    }
+
+    // Same layout as the QNN NPU packages.
+    config["model"]["decoder"]["sliding_window"] = {{"window_size", 64}, {"pad_value", 0}, {"alignment", "left"}};
+    {
+      std::ofstream out(config_path, std::ios::trunc);
+      out << config.dump(2);
+    }
+
+    // The GPT-2 fixture has no chat template, and its tokenizer is larger than its 1000-token vocabulary, so keep
+    // the prompt to byte tokens.
+    const auto tokenizer_config_path = model_directory_ / "tokenizer_config.json";
+    nlohmann::json tokenizer_config;
+    {
+      std::ifstream in(tokenizer_config_path);
+      in >> tokenizer_config;
+    }
+
+    tokenizer_config["chat_template"] = "{% for message in messages %}{{ message['content'] }}{% endfor %}";
+    {
+      std::ofstream out(tokenizer_config_path, std::ios::trunc);
+      out << tokenizer_config.dump(2);
+    }
+
+    logger_ = std::make_unique<StderrLogger>();
+    ep_detector_ = std::make_unique<test::CpuOnlyEpDetector>();
+    load_manager_ = std::make_unique<ModelLoadManager>(*ep_detector_, *logger_);
+    const auto result = load_manager_->LoadModel(model_directory_.string(), kModelId, ExecutionProvider::kCPU);
+    ASSERT_EQ(result.status, ModelLoadManager::LoadStatus::kSuccess);
+    model_ = result.model;
+  }
+
+  static void TearDownTestSuite() {
+    if (load_manager_) {
+      load_manager_->UnloadModel(kModelId);
+    }
+
+    load_manager_.reset();
+    ep_detector_.reset();
+    model_ = nullptr;
+    std::error_code ec;
+    std::filesystem::remove_all(model_directory_, ec);
+  }
+
+  static constexpr const char* kModelId = "sliding-window-gpt2";
+  static inline std::filesystem::path model_directory_;
+  static inline std::unique_ptr<StderrLogger> logger_;
+  static inline std::unique_ptr<test::CpuOnlyEpDetector> ep_detector_;
+  static inline std::unique_ptr<ModelLoadManager> load_manager_;
+  static inline GenAIModelInstance* model_ = nullptr;
+};
+
+TEST_F(SlidingWindowChatGeneratorTest, ShortPromptGeneratesWithoutCountingPadding) {
+  std::vector<TranscriptMessage> messages = {{FOUNDRY_LOCAL_ROLE_USER, "a"}};
+  SearchOptions opts;
+  opts.max_output_tokens = 12;
+  opts.temperature = 0.0f;
+
+  // The prompt is stored padded to 64 tokens, which must fit in max_length.
+  auto gen = OnnxChatGenerator::Create(messages, opts, *model_);
+  ASSERT_LT(gen->PromptTokenCount(), 64);
+  gen->GenerateAll();
+
+  // Padding is part of the stored sequence but not output.
+  const auto usage = gen->GetTurnUsage();
+  ASSERT_TRUE(usage.has_value());
+  EXPECT_EQ(usage->prompt_tokens, gen->PromptTokenCount());
+  EXPECT_GT(usage->generated_tokens, 0);
+  EXPECT_LE(usage->generated_tokens, 12);
+  EXPECT_EQ(gen->TokenCount(), 64 + usage->generated_tokens);
 }
 
 // ---------------------------------------------------------------------------
