@@ -7,6 +7,7 @@
 #include "http/http_client.h"
 #include "logger.h"
 #include "util/path_safety.h"
+#include "util/scope_guard.h"
 #include "util/string_utils.h"
 #include "util/utf8_path.h"
 
@@ -365,10 +366,17 @@ void AzureBlobDownloader::DownloadBlob(const std::string& sas_uri,
         Azure::DateTime(std::chrono::system_clock::now() + std::chrono::hours{3}));
     // Workers cannot observe an external flag while blocked in HEAD, Send, or Read. Azure Context has no callback
     // registration, so one bounded monitor links that flag for the entire blob, including the initial HEAD.
-    std::jthread cancellation_monitor;
+    std::atomic<bool> stop_monitor{false};
+    std::thread cancellation_monitor;
+    const ScopeGuard monitor_guard{[&]() noexcept {
+      stop_monitor.store(true, std::memory_order_relaxed);
+      if (cancellation_monitor.joinable()) {
+        cancellation_monitor.join();
+      }
+    }};
     if (cancelled) {
-      cancellation_monitor = std::jthread([cancelled, context = azure_ctx](std::stop_token stop) mutable {
-        while (!stop.stop_requested()) {
+      cancellation_monitor = std::thread([cancelled, &stop_monitor, context = azure_ctx]() mutable {
+        while (!stop_monitor.load(std::memory_order_relaxed)) {
           if (cancelled->load(std::memory_order_relaxed)) {
             context.Cancel();
             return;
