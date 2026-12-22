@@ -32,6 +32,14 @@ struct GenAIConfig {
         std::vector<std::map<std::string, std::string>> provider_options;
       };
       std::optional<SessionOptions> session_options;
+
+      /// decoder.sliding_window. ORT GenAI pads each prompt to whole windows when slide_inputs is set,
+      /// which is its default once the block exists.
+      struct SlidingWindow {
+        int window_size = 0;
+        bool slide_inputs = true;
+      };
+      std::optional<SlidingWindow> sliding_window;
     };
     std::optional<Decoder> decoder;
 
