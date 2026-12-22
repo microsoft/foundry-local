@@ -269,13 +269,6 @@ struct FakeTransport {
   std::shared_ptr<http::ModelHttpTransport> Make() { return std::make_shared<http::ModelHttpTransport>(Table()); }
 };
 
-class CpuDetector final : public IEpDetector {
- public:
-  std::map<std::string, std::vector<std::string>> GetAvailableDevicesToEPs() const override {
-    return {{"CPU", {"CPUExecutionProvider"}}};
-  }
-};
-
 TEST(ModelHttpTransportTest, VersionFiveAddsSetterWithoutChangingOlderNegotiation) {
   EXPECT_EQ(FOUNDRY_LOCAL_API_VERSION, 5);
   const auto* old = FoundryLocalGetApi(3);
@@ -670,7 +663,7 @@ TEST(ModelHttpTransportTest, CatalogPostUsesCustomTransportAndParsesEmptyCatalog
   FakeTransport fake;
   fake.body = R"({"value":[]})";
   const auto transport = fake.Make();
-  CpuDetector detector;
+  test::CpuOnlyEpDetector detector;
   AzureCatalogClient client("https://offline.invalid/catalog", "", detector, test::NullLog(),
                             {}, {}, transport);
   EXPECT_TRUE(client.FetchAllModels().empty());
@@ -685,7 +678,7 @@ TEST(ModelHttpTransportTest, CatalogRetryPolicyRecreatesCustomOperationsWithoutB
   FakeTransport fake;
   fake.body = R"({"value":[]})";
   fake.transient_sends = 1;
-  CpuDetector detector;
+  test::CpuOnlyEpDetector detector;
   AzureCatalogClient client("https://offline.invalid/catalog", "", detector, test::NullLog(), {},
                             {.max_retries = 1, .base_delay = 0ms, .max_total = 1s}, fake.Make());
   EXPECT_TRUE(client.FetchAllModels().empty());
