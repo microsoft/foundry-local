@@ -137,6 +137,24 @@ void DemonstrateCancellation(const flHttpTransport& transport, const flApi* api)
   }
 }
 
+void DemonstrateSharedHostRejection(const flHttpTransport& transport, const std::filesystem::path& data_dir) {
+  foundry_local::Configuration config("custom_transport_host_example");
+  config.SetAppDataDir(data_dir.string());
+  config.SetUseSharedHost(true);
+  config.SetModelHttpTransport(&transport);
+  try {
+    foundry_local::Manager manager(std::move(config));
+  } catch (const foundry_local::Error& error) {
+    if (error.Code() != FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED) {
+      throw;
+    }
+
+    return;
+  }
+
+  throw std::runtime_error("shared hosting must reject custom transports before host initialization");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -176,12 +194,13 @@ int main(int argc, char** argv) {
     }
 
     DemonstrateCancellation(transport, api);
+    DemonstrateSharedHostRejection(transport, data_dir / "shared-host-rejected");
     if (state->operations.load() != 0 || state->references.load() != 1) {
       throw std::runtime_error("the SDK did not release its transport ownership");
     }
 
     std::cout << "Native transport: " << state->requests.load() << " catalog requests, " << state->reads.load()
-              << " partial reads, pre-send cancellation, and balanced ownership\n";
+              << " partial reads, pre-send cancellation, shared-host rejection, and balanced ownership\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "Custom transport example failed: " << error.what() << '\n';

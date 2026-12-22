@@ -2,7 +2,7 @@
 
 The native example registers an application-owned transport through the public C++ configuration wrapper.
 It requires a native runtime with API v5 or newer.
-It supplies an empty catalog through short in-memory reads, then checks cancellation and ownership.
+It supplies an empty catalog through short in-memory reads, then checks cancellation, shared-host rejection, and ownership.
 It does not download model weights or demonstrate resume behavior.
 An optional first argument selects the sample data directory; the default stays beside the executable.
 See the [contract and binding guide](../../docs/model-http-transport.md) for ownership and cancellation rules.

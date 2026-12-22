@@ -6,7 +6,10 @@ It does depend on the Foundry C callback contract.
 
 The interface covers catalog requests, registry resolution, blob enumeration, HEAD requests, and range downloads.
 It does not cover telemetry, inference traffic, or execution-provider downloads.
-In shared-host mode, model acquisition and its callbacks stay in the client process.
+Shared hosting does not yet support custom transports.
+Manager creation returns `FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED` before host initialization or network requests.
+The host cannot use process-local callbacks for its catalog requests.
+Use in-process execution when you configure a custom transport.
 
 Azure Registry catalogs (`CatalogType::AzureRegistry`, introduced in API 4) do not yet support a custom transport.
 Creation returns `FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED` before credentials or network requests.

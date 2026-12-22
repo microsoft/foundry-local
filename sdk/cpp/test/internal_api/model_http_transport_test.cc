@@ -447,6 +447,40 @@ TEST(ModelHttpTransportTest, AzureSendAndReadErrorsUseTransportExceptionsForExis
 }
 
 #if FOUNDRY_LOCAL_HAS_SHARED_HOST
+TEST(ModelHttpTransportTest, SharedHostManagerRejectsCustomTransportBeforeInitializingHostedLifecycle) {
+  FakeTransport fake;
+  const auto directory = test::TempPath::CreateTempDir("foundry-custom-host-rejected-");
+  const auto data = directory.path() / "data";
+  const auto* api = FoundryLocalGetApi(FOUNDRY_LOCAL_API_VERSION);
+  const auto* configuration = api->GetConfigurationApi();
+  flConfiguration* config = nullptr;
+  ASSERT_EQ(configuration->Create("transport-host-test", &config), nullptr);
+  ASSERT_EQ(configuration->SetAppDataDir(config, data.string().c_str()), nullptr);
+  ASSERT_EQ(configuration->SetUseSharedHost(config, true), nullptr);
+  auto table = fake.Table();
+  ASSERT_EQ(configuration->SetModelHttpTransport(config, &table), nullptr);
+
+  flManager* manager = nullptr;
+  auto* status = api->Manager_Create(config, &manager);
+  EXPECT_NE(status, nullptr);
+  if (status) {
+    EXPECT_EQ(api->Status_GetErrorCode(status), FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED) << api->Status_GetErrorMessage(status);
+    EXPECT_NE(std::string(api->Status_GetErrorMessage(status)).find("custom model HTTP transports"), std::string::npos);
+    api->Status_Release(status);
+  }
+
+  if (manager) {
+    api->Manager_Release(manager);
+  }
+
+  configuration->Configuration_Release(config);
+  EXPECT_EQ(manager, nullptr);
+  EXPECT_FALSE(std::filesystem::exists(data));
+  EXPECT_EQ(fake.created, 0);
+  EXPECT_EQ(fake.sent, 0);
+  EXPECT_EQ(fake.retains, fake.releases);
+}
+
 TEST(ModelHttpTransportTest, SharedHostProfileRetainsClientTransportWithoutSerializingItOrChangingCompatibility) {
   FakeTransport fake;
   const auto directory = test::TempPath::CreateTempDir("foundry-custom-profile-");

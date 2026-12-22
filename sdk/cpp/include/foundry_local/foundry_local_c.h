@@ -1131,6 +1131,7 @@ struct flConfigurationApi {
   /// The caller may then discard the table itself. Replacement/clearing releases the configuration's previous context.
   /// Managers retain their own transport snapshot: this setter does not change any already-created manager.
   /// Validation failure leaves the existing configuration unchanged. Request/response lifetimes are in flHttpTransport.
+  /// Manager_Create returns NOT_IMPLEMENTED with shared hosting; host catalog requests cannot use these callbacks.
   FL_API_STATUS(SetModelHttpTransport, _In_ flConfiguration* config, _In_opt_ const flHttpTransport* transport);
 
   // End V5
