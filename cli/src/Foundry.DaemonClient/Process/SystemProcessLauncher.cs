@@ -8,9 +8,8 @@ namespace Foundry.DaemonClient.Process;
 
 /// <summary>
 /// Production <see cref="IProcessLauncher"/>. Spawns the <c>foundrylocald</c>
-/// daemon using <see cref="System.Diagnostics.Process"/>. On Windows it is
-/// launched so it does not inherit — and so cannot hold open — the CLI's
-/// stdout/stderr.
+/// daemon using <see cref="System.Diagnostics.Process"/> without retaining the
+/// CLI's standard streams.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -22,10 +21,8 @@ namespace Foundry.DaemonClient.Process;
 /// leaks the CLI's stdout handle to the daemon on Windows.)
 /// </para>
 /// <para>
-/// Non-Windows: launched with <c>UseShellExecute=false</c>. ShellExecute targets
-/// document/URL handlers rather than background processes, and <c>CreateNoWindow</c>
-/// has no effect outside Windows. This launcher does not move the daemon into a new
-/// session on Unix.
+/// Non-Windows: a fixed shell wrapper redirects the standard streams, then
+/// replaces itself with the daemon. The returned PID is the daemon PID.
 /// </para>
 /// <para>
 /// When the executable does not exist (corrupt install), the
@@ -67,11 +64,6 @@ internal sealed class SystemProcessLauncher : IProcessLauncher
             FileName = executablePath,
             WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden,
         };
-        foreach (var arg in arguments)
-        {
-            psi.ArgumentList.Add(arg);
-        }
-
         if (OperatingSystem.IsWindows())
         {
             // Launch through ShellExecute so the daemon does not inherit the
@@ -84,11 +76,16 @@ internal sealed class SystemProcessLauncher : IProcessLauncher
         }
         else
         {
-            // Non-Windows: ShellExecute isn't the right mechanism for a background
-            // daemon, so launch directly. CreateNoWindow only affects Windows, so
-            // it is harmless here.
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
+            psi.FileName = "/bin/sh";
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add("exec \"$@\" </dev/null >/dev/null 2>&1");
+            psi.ArgumentList.Add("foundrylocald");
+            psi.ArgumentList.Add(executablePath);
+        }
+
+        foreach (var arg in arguments)
+        {
+            psi.ArgumentList.Add(arg);
         }
 
         SysProcess? child = null;

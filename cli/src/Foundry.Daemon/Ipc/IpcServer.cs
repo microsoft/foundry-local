@@ -24,7 +24,7 @@ namespace Foundry.Daemon.Ipc;
 /// Per-connection work is delegated to <see cref="IpcConnectionHandler"/>.
 /// </para>
 /// <para>
-///: the IPC bind itself IS the daemon-singleton guard — a second
+/// An endpoint lifetime lock is the daemon-singleton guard — a second
 /// daemon process attempting to bind the same address fails fast at
 /// <see cref="StartAsync"/>, and that's how callers know "another daemon
 /// is already running."
@@ -43,6 +43,7 @@ public sealed class IpcServer : IIpcServer
 
     private Task? _acceptLoop;
     private Socket? _unixListener;
+    private FileStream? _unixSingleton;
     private Mutex? _windowsSingletonMutex;
     private bool _ownsWindowsSingleton;
     private bool _started;
@@ -122,14 +123,21 @@ public sealed class IpcServer : IIpcServer
         }
         else
         {
+            AcquireUnixSingleton();
             try
             {
                 _unixListener = BindUnixSocket(Address.Value);
             }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
             {
+                _unixSingleton?.Dispose();
                 throw new DaemonBindContentionException(
                     $"Another daemon already owns Unix socket '{Address.Value}'.", ex);
+            }
+            catch
+            {
+                _unixSingleton?.Dispose();
+                throw;
             }
             _acceptLoop = Task.Run(() => RunUnixAcceptLoopAsync(_unixListener, _shutdownCts.Token), _shutdownCts.Token);
         }
@@ -233,6 +241,10 @@ public sealed class IpcServer : IIpcServer
         catch
         {
             // best-effort
+        }
+        finally
+        {
+            _unixSingleton?.Dispose();
         }
     }
 
@@ -345,31 +357,70 @@ public sealed class IpcServer : IIpcServer
 
     // ---- Unix: domain socket accept loop -------------------------------
 
-    private static Socket BindUnixSocket(string socketPath)
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    private void AcquireUnixSingleton()
     {
-        // Defensive: stale socket files left over from a crashed previous
-        // daemon must be removed before bind succeeds. the singleton
-        // guard works because the matching DaemonLockFile catches a still-
-        // running prior daemon BEFORE we get here.
-        if (File.Exists(socketPath))
-        {
-            try { File.Delete(socketPath); } catch { /* best-effort */ }
-        }
-
-        var directory = Path.GetDirectoryName(socketPath);
+        var path = Address.Value + ".lock";
+        var directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(directory))
         {
             Directory.CreateDirectory(directory);
         }
 
-        var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-        listener.Bind(new UnixDomainSocketEndPoint(socketPath));
-        listener.Listen(backlog: 64);
+        try
+        {
+            // Keep the lock file on disk: deleting it would let another process lock a different inode.
+            _unixSingleton = new FileStream(path, new FileStreamOptions
+            {
+                Mode = FileMode.OpenOrCreate,
+                Access = FileAccess.ReadWrite,
+                Share = FileShare.None,
+                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
+            });
+        }
+        catch (IOException ex)
+        {
+            throw new DaemonBindContentionException($"Could not acquire the lifetime lock for '{Address.Value}'.", ex);
+        }
+    }
 
-        // 0600 on the socket file. Socket inherits the umask,
-        // so set it explicitly on Unix; on Windows this is moot.
-        TrySetSocketFileMode(socketPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        return listener;
+    private static Socket BindUnixSocket(string socketPath)
+    {
+        var endpoint = new UnixDomainSocketEndPoint(socketPath);
+        if (File.Exists(socketPath))
+        {
+            // A daemon started by an older CLI may still own the socket without the lock.
+            using var probe = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            probe.Blocking = false;
+            try
+            {
+                probe.Connect(endpoint);
+                throw new SocketException((int)SocketError.AddressAlreadyInUse);
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionRefused)
+            {
+                File.Delete(socketPath);
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.WouldBlock or SocketError.InProgress)
+            {
+                throw new SocketException((int)SocketError.AddressAlreadyInUse);
+            }
+        }
+
+        var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        try
+        {
+            listener.Bind(endpoint);
+            listener.Listen(backlog: 64);
+
+            TrySetSocketFileMode(socketPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            return listener;
+        }
+        catch
+        {
+            listener.Dispose();
+            throw;
+        }
     }
 
     private static void TrySetSocketFileMode(string path, UnixFileMode mode)

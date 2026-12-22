@@ -111,7 +111,7 @@ public class DaemonProcessLauncherTests
         // EOF until the daemon exits. On Windows we therefore spawn via ShellExecute
         // (which passes no handles) and never redirect stdio (redirection forces
         // bInheritHandles and leaks the CLI's stdout handle to the daemon). On
-        // non-Windows we launch directly with UseShellExecute=false.
+        // non-Windows a shell wrapper detaches the daemon's standard streams.
         System.Diagnostics.ProcessStartInfo? captured = null;
         var sut = new SystemProcessLauncher(psi => { captured = psi; return null; });
         var existingFile = Path.GetTempFileName();
@@ -131,7 +131,8 @@ public class DaemonProcessLauncherTests
             else
             {
                 Assert.False(captured.UseShellExecute);
-                Assert.True(captured.CreateNoWindow);
+                Assert.Equal("/bin/sh", captured.FileName);
+                Assert.Equal(existingFile, captured.ArgumentList[^1]);
             }
         }
         finally

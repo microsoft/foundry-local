@@ -13,9 +13,8 @@ namespace Foundry.Core.Daemon;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>The daemon never acquires this lock.</b> the daemon-singleton
-/// guard is the IPC server bind itself: a second daemon that tries to bind
-/// the same address fails immediately and exits. This file's only job is to
+/// <b>The daemon never acquires this lock.</b> The IPC server holds a separate
+/// lifetime lock for the endpoint. This file's only job is to
 /// stop two simultaneously-launched CLI processes from each spawning their
 /// own daemon.
 /// </para>

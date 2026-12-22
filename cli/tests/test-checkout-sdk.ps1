@@ -14,6 +14,7 @@ function Get-CanonicalPath([string]$Path) {
     }
 
     $item = Get-Item -LiteralPath $Path
+    if (![IO.Path]::GetDirectoryName($item.FullName)) { return $item.FullName }
     $target = $item.ResolveLinkTarget($true)
     if ($target) { $item = $target }
     $parent = Split-Path -Path $item.FullName -Parent
@@ -50,6 +51,10 @@ dotnet restore foundry-local-cli.sln @properties
 dotnet build foundry-local-cli.sln -c Release --no-restore @properties
 
 $results = (New-Item -ItemType Directory -Force TestResults).FullName
+if ($IsMacOS) {
+    # Index tests reject symlink ancestors; IPC fixtures need a short socket path.
+    $env:TMPDIR = Get-CanonicalPath '/tmp'
+}
 $bin = "release_$Rid"
 $deps = Get-Content "artifacts/bin/Foundry.Daemon/$bin/foundrylocald.deps.json" -Raw | ConvertFrom-Json -AsHashtable
 if (@($deps.libraries.Keys | Where-Object { $_ -like 'Microsoft.AI.Foundry.Local/*' -and
@@ -120,18 +125,29 @@ try {
         XDG_RUNTIME_DIR = $null
     }
 
-    # The daemon inherits the CLI's stdio on Unix. A pipe reader would wait for the daemon too.
     $stdout = Join-Path $results 'smoke-start.stdout.log'
     $stderr = Join-Path $results 'smoke-start.stderr.log'
-    $process = Start-Process -FilePath $cli -ArgumentList 'server start --port 0 --idle-timeout 1' -PassThru `
-        -Environment $smokeEnvironment -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    $startInfo = [Diagnostics.ProcessStartInfo]::new($cli, '--output json server start --port 0 --idle-timeout 1')
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    foreach ($entry in $smokeEnvironment.GetEnumerator()) {
+        if ($null -eq $entry.Value) { [void]$startInfo.Environment.Remove($entry.Key) }
+        else { $startInfo.Environment[$entry.Key] = $entry.Value }
+    }
+    $process = [Diagnostics.Process]::Start($startInfo)
     try {
-        if (!$process.WaitForExit(60000)) {
-            $process.Kill()
-            throw 'Timed out waiting for foundry server start'
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit(60000) -or ![Threading.Tasks.Task]::WaitAll(@($output, $errors), 5000)) {
+            if (!$process.HasExited) { $process.Kill() }
+            throw 'Timed out waiting for foundry server start or its captured output'
         }
+        Set-Content -LiteralPath $stdout -Value $output.Result
+        Set-Content -LiteralPath $stderr -Value $errors.Result
         Get-Content -LiteralPath $stdout, $stderr | Out-Host
         if ($process.ExitCode -ne 0) { throw "foundry server start exited with code $($process.ExitCode)" }
+        $null = $output.Result | ConvertFrom-Json
     } finally {
         $process.Dispose()
     }
@@ -164,6 +180,34 @@ try {
     foreach ($expected in $expectedLibraries) {
         $found = if ($IsWindows) { $mappedLibraries -contains $expected } else { $mappedLibraries -ccontains $expected }
         if (!$found) { throw "Daemon did not map SDK archive library $expected." }
+    }
+    if (!$IsWindows) {
+        $duplicateInfo = [Diagnostics.ProcessStartInfo]::new($daemonPath, '--port 0')
+        $duplicateInfo.UseShellExecute = $false
+        foreach ($entry in $smokeEnvironment.GetEnumerator()) {
+            if ($null -eq $entry.Value) { [void]$duplicateInfo.Environment.Remove($entry.Key) }
+            else { $duplicateInfo.Environment[$entry.Key] = $entry.Value }
+        }
+        $duplicate = [Diagnostics.Process]::Start($duplicateInfo)
+        try {
+            if (!$duplicate.WaitForExit(5000)) { $duplicate.Kill(); throw 'Duplicate daemon did not exit promptly.' }
+            if ($duplicate.ExitCode -ne 75 -or !$daemon -or $daemon.HasExited -or
+                (Get-Content -LiteralPath (Join-Path $homeDir 'daemon.json') -Raw | ConvertFrom-Json).pid -ne $daemon.Id) {
+                throw 'Duplicate daemon did not preserve the active daemon and its discovery file.'
+            }
+        } finally {
+            $duplicate.Dispose()
+        }
+        /bin/kill -TERM $daemon.Id
+        $deadline = [DateTime]::UtcNow.AddSeconds(35)
+        while (((Test-Path -LiteralPath (Join-Path $homeDir 'daemon.json')) -or
+                (Test-Path -LiteralPath (Join-Path $homeDir 'daemon.sock'))) -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 100
+        }
+        if ((Test-Path -LiteralPath (Join-Path $homeDir 'daemon.json')) -or
+            (Test-Path -LiteralPath (Join-Path $homeDir 'daemon.sock'))) {
+            throw 'SIGTERM did not complete daemon shutdown and clear discovery and socket files.'
+        }
     }
     "PASS: CLI started the staged daemon, queried the native local catalog, and loaded the SDK archive for $Rid." |
         Tee-Object -FilePath (Join-Path $results 'checkout-sdk-smoke.log')

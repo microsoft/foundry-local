@@ -191,14 +191,8 @@ public class IpcServerTests
     }
 
     [Fact]
-    public async Task Windows_Second_StartAsync_against_same_address_throws_DaemonBindContention()
+    public async Task Second_StartAsync_against_same_address_preserves_first_listener()
     {
-        // Unix enforces the singleton with the daemon lock file, not the socket file.
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         var address = CreateIsolatedAddress();
         var dispatcher = new IpcDispatcher(new StubStateProvider());
 
@@ -209,6 +203,8 @@ public class IpcServerTests
             await using var second = new IpcServer(address, dispatcher, "daemon-1.0");
             await Assert.ThrowsAsync<Foundry.Daemon.Lifecycle.Contracts.DaemonBindContentionException>(
                 async () => await second.StartAsync());
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await using var client = await ConnectClientAsync(address, cts.Token);
         }
         finally
         {
@@ -217,13 +213,8 @@ public class IpcServerTests
     }
 
     [Fact]
-    public async Task Windows_StopAsync_retains_singleton_until_server_is_disposed()
+    public async Task StopAsync_retains_singleton_until_server_is_disposed()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         var address = CreateIsolatedAddress();
         var dispatcher = new IpcDispatcher(new StubStateProvider());
         var first = new IpcServer(address, dispatcher, "daemon-1.0");
