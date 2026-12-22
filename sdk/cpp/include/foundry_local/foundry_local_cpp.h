@@ -297,7 +297,7 @@ class Configuration {
   /// Requires an API v3 runtime when enabled. Cannot be combined with SetExternalServiceUrl.
   Configuration& SetUseSharedHost(bool enabled);
 
-  /// Optional. Override model HTTP transport; nullptr restores the default. Requires an API v4 runtime.
+  /// Optional. Override model HTTP transport; nullptr restores the default. Requires an API v5 runtime.
   /// Copies the validated table and retains its context; already-created managers keep their transport snapshot.
   /// See flHttpTransport for callback, cancellation, timeout, and request/response lifetime requirements.
   Configuration& SetModelHttpTransport(const flHttpTransport* transport);

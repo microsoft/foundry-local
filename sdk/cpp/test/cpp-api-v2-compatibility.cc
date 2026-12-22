@@ -96,7 +96,7 @@ int main(int argc, char** argv) {
     try {
       foundry_local::detail::api();
     } catch (const std::runtime_error&) {
-      return requested_versions == std::vector<uint32_t>{4, 3, 2} ? 0 : 1;
+      return requested_versions == std::vector<uint32_t>{5, 4, 3, 2} ? 0 : 1;
     }
     return 1;
   }
@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
       }
 
       if (!rejected) {
-        throw std::runtime_error("v2 runtime must reject the v4-only transport setter without reading its table tail");
+        throw std::runtime_error("pre-v5 runtime must reject the v5-only transport setter without reading its table tail");
       }
     }
 

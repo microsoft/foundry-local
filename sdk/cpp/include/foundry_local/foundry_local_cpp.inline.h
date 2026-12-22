@@ -202,8 +202,8 @@ inline Configuration& Configuration::SetUseSharedHost(bool enabled) {
 }
 
 inline Configuration& Configuration::SetModelHttpTransport(const flHttpTransport* transport) {
-  if (detail::api_version() < 4) {
-    throw Error("custom model HTTP transport requires an API v4 Foundry Local runtime",
+  if (detail::api_version() < 5) {
+    throw Error("custom model HTTP transport requires an API v5 Foundry Local runtime",
                 FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED);
   }
 
