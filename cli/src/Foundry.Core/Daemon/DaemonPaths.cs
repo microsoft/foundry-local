@@ -25,6 +25,9 @@ namespace Foundry.Core.Daemon;
 /// </remarks>
 public static class DaemonPaths
 {
+    /// <summary>Internal launch marker for a Unix daemon started by the CLI.</summary>
+    public const string DetachSessionEnvironmentVariable = "FOUNDRY_DAEMON_DETACH_SESSION";
+
     /// <summary>Environment variable that overrides the default home directory.</summary>
     public const string HomeEnvironmentVariable = "FOUNDRY_HOME";
 

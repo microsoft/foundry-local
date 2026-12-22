@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System.Runtime.InteropServices;
+using Foundry.Core.Daemon;
 
 namespace Foundry.Daemon;
 
@@ -15,10 +16,26 @@ namespace Foundry.Daemon;
 /// SIGTERM on Linux/macOS follows the same awaited shutdown path.
 /// </para>
 /// </summary>
-public static class Program
+public static partial class Program
 {
+    [LibraryImport("libc", EntryPoint = "setsid", SetLastError = true)]
+    private static partial int CreateSession();
+
+    [LibraryImport("/usr/lib/libSystem.B.dylib", EntryPoint = "setsid", SetLastError = true)]
+    private static partial int CreateMacSession();
+
     public static async Task<int> Main(string[] args)
     {
+        if (!OperatingSystem.IsWindows() &&
+            Environment.GetEnvironmentVariable(DaemonPaths.DetachSessionEnvironmentVariable) == "1")
+        {
+            Environment.SetEnvironmentVariable(DaemonPaths.DetachSessionEnvironmentVariable, null);
+            if ((OperatingSystem.IsMacOS() ? CreateMacSession() : CreateSession()) < 0)
+            {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError(), "Could not detach the daemon session.");
+            }
+        }
+
         using var cts = new CancellationTokenSource();
 
         ConsoleCancelEventHandler onCancel = (_, eventArgs) =>

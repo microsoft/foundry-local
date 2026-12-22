@@ -156,6 +156,9 @@ try {
     $daemon = Get-Process -Id $info.pid -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -and (Get-CanonicalPath $_.Path) -eq $daemonPath }
     if (!$daemon) { throw 'The CLI did not start the staged daemon.' }
+    if (!$IsWindows -and [int](/bin/ps -o pgid= -p $daemon.Id) -ne $daemon.Id) {
+        throw 'CLI-launched daemon did not detach from the CLI process group.'
+    }
     $url = $info.web_urls[0]
     if (!$url) { throw 'The daemon did not start the SDK web service.' }
     $models = Invoke-RestMethod "${url}/catalogs/local/v1/models" -TimeoutSec 20 -NoProxy

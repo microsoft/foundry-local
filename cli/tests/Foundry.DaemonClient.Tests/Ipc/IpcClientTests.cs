@@ -131,6 +131,24 @@ public class IpcClientTests
             await IpcClient.WrapStream(clientStream, "client-1.0.0"));
     }
 
+    [Fact]
+    public async Task WrapStream_cancels_when_server_does_not_reply_to_handshake()
+    {
+        var (clientStream, serverStream) = DuplexPipePair.Create();
+        await using var server = serverStream;
+        using var cancellation = new CancellationTokenSource();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var connect = IpcClient.WrapStream(clientStream, "client-1.0.0", cancellationToken: cancellation.Token);
+
+        await using var frames = NdjsonFramer.ReadFramesAsync(server, deadline.Token).GetAsyncEnumerator(deadline.Token);
+        Assert.True(await frames.MoveNextAsync());
+        cancellation.Cancel();
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => connect.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+    }
+
     // ---- Request / Response --------------------------------------------
 
     [Fact]

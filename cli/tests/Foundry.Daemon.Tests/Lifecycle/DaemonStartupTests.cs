@@ -93,6 +93,30 @@ public class DaemonStartupTests
         Assert.Equal(DaemonState.Ready, fakes.State.Current);
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_CancellationDuringEpRegistration_StopsIpcWithoutPublishingDiscovery()
+    {
+        var (startup, fakes) = Build();
+        var downloading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        fakes.Sdk.DownloadAndRegisterEpsAsync(Arg.Any<IProgress<DaemonStartupEvent>>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                downloading.SetResult();
+                return Task.Delay(Timeout.InfiniteTimeSpan, call.Arg<CancellationToken>());
+            });
+
+        var start = startup.RunAsync(cancellation.Token);
+        await downloading.Task.WaitAsync(cancellation.Token);
+        await cancellation.CancelAsync();
+
+        Assert.Equal(DaemonExitCodes.StartupFailed, await start.WaitAsync(TimeSpan.FromSeconds(5)));
+        await fakes.Ipc.Received(1).StopAsync(Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>());
+        await fakes.Sdk.DidNotReceive().StartWebServiceAsync(Arg.Any<CancellationToken>());
+        await fakes.Discovery.DidNotReceive().WriteAsync(Arg.Any<DaemonDiscoveryInfo>(), Arg.Any<CancellationToken>());
+    }
+
     [Theory]
     [InlineData("CUDAExecutionProvider")]
     [InlineData("OpenVINOExecutionProvider")]

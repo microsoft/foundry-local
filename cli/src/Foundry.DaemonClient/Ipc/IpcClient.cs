@@ -116,15 +116,29 @@ internal sealed class IpcClient : IIpcClient
         int protocolVersion,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var cancelRegistration = RegisterCancellationTearDown(cancellationToken, closeStream: _ownsStream);
         var clientHandshake = new DaemonHandshakeMessage(
             HandshakeRoles.Client,
             protocolVersion,
             clientAppVersion);
 
-        await SendAsync(clientHandshake, IpcJsonContext.Default.IpcMessage, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await SendAsync(clientHandshake, IpcJsonContext.Default.IpcMessage, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (cancellationToken.IsCancellationRequested &&
+                                   ex is ObjectDisposedException or DaemonUnreachableException)
+        {
+            throw new OperationCanceledException(null, ex, cancellationToken);
+        }
 
-        var reply = await ReadOneAsync(cancellationToken).ConfigureAwait(false)
-            ?? throw new DaemonUnreachableException("Daemon closed the connection during handshake.");
+        var reply = await ReadOneAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (reply is null)
+        {
+            throw new DaemonUnreachableException("Daemon closed the connection during handshake.");
+        }
 
         if (reply is not DaemonHandshakeMessage serverHandshake)
         {
@@ -313,21 +327,23 @@ internal sealed class IpcClient : IIpcClient
     /// (and `NetworkStream` over a UDS) would happily ignore the cancellation
     /// token and block until the daemon eventually replies.
     /// </summary>
-    private IDisposable RegisterCancellationTearDown(CancellationToken cancellationToken)
+    private IDisposable RegisterCancellationTearDown(CancellationToken cancellationToken, bool closeStream = true)
     {
         if (!cancellationToken.CanBeCanceled)
         {
             return EmptyDisposable.Instance;
         }
-        return cancellationToken.Register(static state =>
+        return cancellationToken.Register(() =>
         {
-            var self = (IpcClient)state!;
             // Best-effort: cancel the connection-level CTS so the framer's
             // MoveNextAsync throws OperationCanceledException; close the
             // stream as a hard fallback for transports that ignore tokens.
-            try { self._connectionCts.Cancel(); } catch (ObjectDisposedException) { }
-            try { self._stream.Close(); } catch { /* best-effort */ }
-        }, this);
+            try { _connectionCts.Cancel(); } catch (ObjectDisposedException) { }
+            if (closeStream)
+            {
+                try { _stream.Close(); } catch { /* best-effort */ }
+            }
+        });
     }
 
     private sealed class EmptyDisposable : IDisposable

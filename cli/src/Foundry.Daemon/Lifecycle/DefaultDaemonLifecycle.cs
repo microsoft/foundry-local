@@ -179,7 +179,7 @@ internal static class DefaultDaemonLifecycle
                 LogFlush = loggerProvider.Flush,
             });
 
-        var startupCode = await startup.RunAsync(cancellationToken).ConfigureAwait(false);
+        var startupCode = await startup.RunAsync(shutdownTrigger.Token).ConfigureAwait(false);
         if (startupCode != DaemonExitCodes.Success)
         {
             // Startup failed (or AlreadyRunning) — return immediately without

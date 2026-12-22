@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+using Foundry.Core.Daemon;
 using Foundry.Core.Errors;
 using SysProcess = System.Diagnostics.Process;
 
@@ -22,7 +23,8 @@ namespace Foundry.DaemonClient.Process;
 /// </para>
 /// <para>
 /// Non-Windows: a fixed shell wrapper redirects the standard streams, then
-/// replaces itself with the daemon. The returned PID is the daemon PID.
+/// replaces itself with the daemon, which detaches from the CLI's session.
+/// The returned PID is the daemon PID.
 /// </para>
 /// <para>
 /// When the executable does not exist (corrupt install), the
@@ -76,6 +78,7 @@ internal sealed class SystemProcessLauncher : IProcessLauncher
         }
         else
         {
+            psi.Environment[DaemonPaths.DetachSessionEnvironmentVariable] = "1";
             psi.FileName = "/bin/sh";
             psi.ArgumentList.Add("-c");
             psi.ArgumentList.Add("exec \"$@\" </dev/null >/dev/null 2>&1");
@@ -104,9 +107,6 @@ internal sealed class SystemProcessLauncher : IProcessLauncher
         }
         finally
         {
-            // Release the handle so we don't accidentally keep the process
-            // group bound to the CLI. The daemon owns its own lifecycle from
-            // here on (idle timeout, `server stop`).
             child?.Dispose();
         }
     }
