@@ -14,7 +14,7 @@ inputs:
     description: Report directory, relative to the workspace
     required: true
   format:
-    description: Report format (junit or logs)
+    description: Report format (junit, trx, or logs)
     default: junit
 runs:
   using: composite
@@ -48,20 +48,30 @@ runs:
           }
         } else {
           if ($env:REPORT_URL) { $summary += "[Download test reports]($env:REPORT_URL)", '' }
-          $rows = foreach ($file in Get-ChildItem -LiteralPath $env:REPORT_DIR -Filter '*.xml' -File -ErrorAction SilentlyContinue |
+          $trx = $env:REPORT_FORMAT -eq 'trx'
+          $filter = if ($trx) { '*.trx' } else { '*.xml' }
+          $rows = foreach ($file in Get-ChildItem -LiteralPath $env:REPORT_DIR -Filter $filter -File -ErrorAction SilentlyContinue |
             Sort-Object Name) {
             [xml]$xml = Get-Content -LiteralPath $file.FullName -Raw
-            $cases = $xml.SelectNodes('//testcase[not(@status="notrun")]')
-            $failed = $xml.SelectNodes('//testcase[failure or error]').Count
-            $skipped = $xml.SelectNodes('//testcase[skipped]').Count
-            $passed = $cases.Count - $failed - $skipped
+            if ($trx) {
+              $counts = $xml.TestRun.ResultSummary.Counters
+              $passed = [int]$counts.passed
+              $skipped = [int]$counts.notExecuted
+              $failed = [int]$counts.total - $passed - $skipped
+            } else {
+              $cases = $xml.SelectNodes('//testcase[not(@status="notrun")]')
+              $failed = $xml.SelectNodes('//testcase[failure or error]').Count
+              $skipped = $xml.SelectNodes('//testcase[skipped]').Count
+              $passed = $cases.Count - $failed - $skipped
+            }
             "| $($file.BaseName) | $passed | $failed | $skipped |"
           }
           if ($rows) {
             $summary += '| Report | Passed | Failed | Skipped |', '| --- | ---: | ---: | ---: |'
             $summary += $rows
           } else {
-            $summary += 'No JUnit report was generated. See the job log for details.'
+            $format = if ($trx) { 'TRX' } else { 'JUnit' }
+            $summary += "No $format report was generated. See the job log for details."
           }
         }
         $summary += ''

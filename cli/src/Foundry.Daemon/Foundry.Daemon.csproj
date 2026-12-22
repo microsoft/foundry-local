@@ -1,0 +1,65 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>foundrylocald</AssemblyName>
+    <RootNamespace>Foundry.Daemon</RootNamespace>
+    <PublishAot Condition="'$(FoundryLocalNativeBinDir)' == ''">true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <NoWarn Condition="$([MSBuild]::IsOSPlatform('Windows'))">$(NoWarn);NU1504</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Foundry.Core\Foundry.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Foundry.Daemon.Tests" />
+    <!-- Required by NSubstitute (Castle DynamicProxy) to mock internal interfaces. -->
+    <InternalsVisibleTo Include="DynamicProxyGenAssembly2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.CommandLine" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(FoundryLocalNativeBinDir)' != ''">
+    <ProjectReference Include="../../../sdk/cs/src/Microsoft.AI.Foundry.Local.csproj" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(FoundryLocalNativeBinDir)' == ''">
+    <PackageReference Include="Microsoft.AI.Foundry.Local" />
+    <PackageReference Include="Microsoft.AI.Foundry.Local.Runtime" GeneratePathProperty="true" />
+    <!-- Override the transitive packages' legacy build props so native assets
+         are selected by the target RID instead of the host PlatformTarget. -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" ExcludeAssets="build" GeneratePathProperty="true" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntimeGenAI.Foundry" ExcludeAssets="build" GeneratePathProperty="true" />
+
+    <None Include="$(PkgMicrosoft_AI_Foundry_Local_Runtime)/ThirdPartyNotices.txt"
+          Link="notices/Microsoft.AI.Foundry.Local.Runtime-$([System.IO.Path]::GetFileName('$(PkgMicrosoft_AI_Foundry_Local_Runtime)')).txt"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_ML_OnnxRuntime)/ThirdPartyNotices.txt"
+          Link="notices/Microsoft.ML.OnnxRuntime-$([System.IO.Path]::GetFileName('$(PkgMicrosoft_ML_OnnxRuntime)')).txt"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_ML_OnnxRuntimeGenAI_Foundry)/ThirdPartyNotices.txt"
+          Link="notices/Microsoft.ML.OnnxRuntimeGenAI.Foundry-$([System.IO.Path]::GetFileName('$(PkgMicrosoft_ML_OnnxRuntimeGenAI_Foundry)')).txt"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <Target Name="StripUnusedNativePayload" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+                             Condition="'%(Filename)%(Extension)' == 'DirectML.dll'" />
+    </ItemGroup>
+  </Target>
+
+</Project>

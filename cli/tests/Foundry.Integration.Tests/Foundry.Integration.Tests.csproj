@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <!-- The test-only host has no solution configuration mapping; inherit ours. -->
+    <ShouldUnsetParentConfigurationAndPlatform>false</ShouldUnsetParentConfigurationAndPlatform>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Foundry.Cli\Foundry.Cli.csproj" />
+    <ProjectReference Include="..\..\src\Foundry.Core\Foundry.Core.csproj" />
+    <ProjectReference Include="ConsoleCtrlCRecoveryHost\ConsoleCtrlCRecoveryHost.csproj"
+                      ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="ConsoleCtrlCRecoveryHost\**\*.cs" />
+  </ItemGroup>
+
+  <!-- Bake the actual host path into the tests so no-build runs cannot use a stale host. -->
+  <Target Name="ResolveConsoleCtrlCRecoveryHostPath">
+    <MSBuild Projects="ConsoleCtrlCRecoveryHost\ConsoleCtrlCRecoveryHost.csproj"
+             Targets="GetTargetPath"
+             Properties="Configuration=$(Configuration);RuntimeIdentifier=$(RuntimeIdentifier);TargetFramework=$(TargetFramework)">
+      <Output TaskParameter="TargetOutputs" ItemName="_ConsoleCtrlCRecoveryHostTargetPath" />
+    </MSBuild>
+    <PropertyGroup>
+      <_ConsoleCtrlCRecoveryHostDll>@(_ConsoleCtrlCRecoveryHostTargetPath)</_ConsoleCtrlCRecoveryHostDll>
+      <ConsoleCtrlCRecoveryHostExe>$([System.IO.Path]::ChangeExtension($(_ConsoleCtrlCRecoveryHostDll), '.exe'))</ConsoleCtrlCRecoveryHostExe>
+    </PropertyGroup>
+  </Target>
+
+  <Target Name="EmitConsoleCtrlCRecoveryHostPath"
+          BeforeTargets="GetAssemblyAttributes"
+          DependsOnTargets="ResolveConsoleCtrlCRecoveryHostPath">
+    <ItemGroup>
+      <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+        <_Parameter1>ConsoleCtrlCRecoveryHostPath</_Parameter1>
+        <_Parameter2>$(ConsoleCtrlCRecoveryHostExe)</_Parameter2>
+      </AssemblyAttribute>
+    </ItemGroup>
+  </Target>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <PackageReference Include="NSubstitute" />
+    <PackageReference Include="Verify.Xunit" />
+    <PackageReference Include="coverlet.collector" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+</Project>

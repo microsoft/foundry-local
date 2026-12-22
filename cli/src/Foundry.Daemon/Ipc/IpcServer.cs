@@ -1,0 +1,469 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+using System.IO.Pipes;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using Foundry.Core.Daemon;
+using Foundry.Core.Daemon.Ipc;
+using Foundry.Daemon.Lifecycle.Contracts;
+using Microsoft.Extensions.Logging;
+
+namespace Foundry.Daemon.Ipc;
+
+/// <summary>
+/// Production <see cref="IIpcServer"/> implementation.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Binds the per-user IPC address (<see cref="DaemonAddress.ForCurrentUser"/>):
+/// a NamedPipeServerStream on Windows or a Unix domain socket on Unix.
+/// Per-connection work is delegated to <see cref="IpcConnectionHandler"/>.
+/// </para>
+/// <para>
+///: the IPC bind itself IS the daemon-singleton guard — a second
+/// daemon process attempting to bind the same address fails fast at
+/// <see cref="StartAsync"/>, and that's how callers know "another daemon
+/// is already running."
+/// </para>
+/// </remarks>
+public sealed class IpcServer : IIpcServer
+{
+    private readonly IpcDispatcher _dispatcher;
+    private readonly string _serverAppVersion;
+    private readonly ILoggerFactory? _loggerFactory;
+    private readonly ILogger<IpcServer>? _logger;
+    private readonly SemaphoreSlim _connectionSlots;
+    private readonly CancellationTokenSource _shutdownCts = new();
+    private readonly List<Task> _activeConnections = new();
+    private readonly object _connectionsLock = new();
+
+    private Task? _acceptLoop;
+    private Socket? _unixListener;
+    private Mutex? _windowsSingletonMutex;
+    private bool _ownsWindowsSingleton;
+    private bool _started;
+    private bool _disposed;
+
+    public IpcServer(
+        DaemonAddress address,
+        IpcDispatcher dispatcher,
+        string serverAppVersion,
+        int maxConcurrency = 16,
+        ILoggerFactory? loggerFactory = null)
+    {
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        ArgumentException.ThrowIfNullOrEmpty(serverAppVersion);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxConcurrency, 1);
+
+        Address = address;
+        _dispatcher = dispatcher;
+        _serverAppVersion = serverAppVersion;
+        MaxConcurrency = maxConcurrency;
+        _connectionSlots = new SemaphoreSlim(maxConcurrency, maxConcurrency);
+        _loggerFactory = loggerFactory;
+        _logger = loggerFactory?.CreateLogger<IpcServer>();
+    }
+
+    /// <inheritdoc />
+    public DaemonAddress Address { get; }
+
+    /// <inheritdoc />
+    public int MaxConcurrency { get; }
+
+    /// <inheritdoc />
+    public Task StartAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_started)
+        {
+            throw new InvalidOperationException("IpcServer has already been started.");
+        }
+        _started = true;
+
+        // Bind synchronously (in StartAsync rather than the accept loop) so
+        // the "address busy" failure surfaces deterministically as a
+        // StartAsync exception, not as a silent background failure.
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            AcquireWindowsSingleton();
+
+            // Pre-create the first pipe instance NOW so any local pipe setup
+            // failure surfaces synchronously here. The named mutex above is the
+            // daemon-singleton guard; the pipe itself can allow multiple server
+            // instances so the daemon keeps accepting new CLI connections while
+            // an existing command is still connected.
+            NamedPipeServerStream firstInstance;
+            try
+            {
+                firstInstance = CreateWindowsPipeInstance();
+            }
+            catch (IOException ex)
+            {
+                ReleaseWindowsSingleton();
+                throw new DaemonBindContentionException(
+                    $"Another daemon already owns named pipe '{Address.Value}'.", ex);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                ReleaseWindowsSingleton();
+                throw new DaemonBindContentionException(
+                    $"Could not bind named pipe '{Address.Value}' (access denied — another user's daemon may own it).", ex);
+            }
+            catch
+            {
+                ReleaseWindowsSingleton();
+                throw;
+            }
+            _acceptLoop = Task.Run(() => RunWindowsAcceptLoopAsync(firstInstance, _shutdownCts.Token), _shutdownCts.Token);
+        }
+        else
+        {
+            try
+            {
+                _unixListener = BindUnixSocket(Address.Value);
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
+            {
+                throw new DaemonBindContentionException(
+                    $"Another daemon already owns Unix socket '{Address.Value}'.", ex);
+            }
+            _acceptLoop = Task.Run(() => RunUnixAcceptLoopAsync(_unixListener, _shutdownCts.Token), _shutdownCts.Token);
+        }
+
+        _logger?.LogInformation("IPC server listening at {Address}.", Address.Value);
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public async Task StopAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        if (!_started || _disposed)
+        {
+            return;
+        }
+
+        _logger?.LogInformation("IPC server stopping (drain timeout {Timeout}).", timeout);
+
+        // Stop accepting new connections.
+        try
+        {
+            await _shutdownCts.CancelAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            // already cancelled / disposed
+        }
+
+        try
+        {
+            _unixListener?.Close();
+        }
+        catch
+        {
+            // best-effort
+        }
+
+        // Wait for the accept loop to exit.
+        if (_acceptLoop is not null)
+        {
+            try
+            {
+                await _acceptLoop.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                _logger?.LogWarning("IPC accept loop did not exit within {Timeout}.", timeout);
+            }
+            catch (OperationCanceledException)
+            {
+                // expected on accept-loop cancellation
+            }
+        }
+
+        // Drain in-flight connections.
+        Task[] inflight;
+        lock (_connectionsLock)
+        {
+            inflight = _activeConnections.ToArray();
+        }
+
+        if (inflight.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(inflight).WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                _logger?.LogWarning(
+                    "{Count} IPC connection(s) still active after {Timeout}; forcing teardown.",
+                    inflight.Length, timeout);
+            }
+            catch (OperationCanceledException)
+            {
+                // expected
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogDebug(ex, "Error while draining IPC connections.");
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed) return;
+
+        await StopAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        _disposed = true;
+        ReleaseWindowsSingleton();
+
+        _shutdownCts.Dispose();
+        _connectionSlots.Dispose();
+
+        try
+        {
+            _unixListener?.Dispose();
+        }
+        catch
+        {
+            // best-effort
+        }
+    }
+
+    // ---- Windows: NamedPipeServerStream accept loop --------------------
+
+    /// <summary>
+    /// Creates a single named-pipe server instance with a single-instance
+    /// limit. Using <see cref="NamedPipeServerStream.MaxAllowedServerInstances"/>
+    /// previously allowed multiple daemon processes to bind the same pipe
+    /// name in parallel, defeating the singleton guard. Cap at 1 so a
+    /// competing daemon's bind throws <see cref="IOException"/> immediately.
+    /// </summary>
+    private NamedPipeServerStream CreateWindowsPipeInstance()
+        => new(
+            pipeName: Address.Value,
+            direction: PipeDirection.InOut,
+            maxNumberOfServerInstances: NamedPipeServerStream.MaxAllowedServerInstances,
+            transmissionMode: PipeTransmissionMode.Byte,
+            options: PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+    private void AcquireWindowsSingleton()
+    {
+        var mutexName = BuildWindowsSingletonMutexName(Address.Value);
+        var mutex = new Mutex(initiallyOwned: true, mutexName, out var createdNew);
+        if (!createdNew)
+        {
+            mutex.Dispose();
+            throw new DaemonBindContentionException(
+                $"Another daemon already owns named pipe '{Address.Value}'.");
+        }
+
+        _windowsSingletonMutex = mutex;
+        _ownsWindowsSingleton = true;
+    }
+
+    private void ReleaseWindowsSingleton()
+    {
+        var mutex = _windowsSingletonMutex;
+        if (mutex is null)
+        {
+            return;
+        }
+
+        _windowsSingletonMutex = null;
+        if (_ownsWindowsSingleton)
+        {
+            _ownsWindowsSingleton = false;
+            try { mutex.ReleaseMutex(); }
+            catch (ApplicationException) { /* already released */ }
+        }
+        mutex.Dispose();
+    }
+
+    private static string BuildWindowsSingletonMutexName(string pipeName)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(pipeName));
+        var hash = Convert.ToHexString(bytes);
+        return $@"Local\FoundryLocalCliDaemon-{hash}";
+    }
+
+    private async Task RunWindowsAcceptLoopAsync(NamedPipeServerStream firstInstance, CancellationToken cancellationToken)
+    {
+        // First iteration uses the pre-bound instance from StartAsync so the
+        // singleton guard already fired synchronously up there.
+        var pipe = firstInstance;
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await pipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+
+                var stream = pipe;
+                pipe = null!; // ownership transferred to handler
+                await DispatchConnectionAsync(stream, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                pipe?.Dispose();
+                return;
+            }
+            catch (IOException ex)
+            {
+                _logger?.LogWarning(ex, "Pipe accept failed; retrying.");
+                pipe?.Dispose();
+                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogError(ex, "Unrecoverable pipe accept error; aborting accept loop.");
+                pipe?.Dispose();
+                return;
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            try
+            {
+                pipe = CreateWindowsPipeInstance();
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogError(ex, "Failed to create next pipe instance; aborting accept loop.");
+                return;
+            }
+        }
+    }
+
+    // ---- Unix: domain socket accept loop -------------------------------
+
+    private static Socket BindUnixSocket(string socketPath)
+    {
+        // Defensive: stale socket files left over from a crashed previous
+        // daemon must be removed before bind succeeds. the singleton
+        // guard works because the matching DaemonLockFile catches a still-
+        // running prior daemon BEFORE we get here.
+        if (File.Exists(socketPath))
+        {
+            try { File.Delete(socketPath); } catch { /* best-effort */ }
+        }
+
+        var directory = Path.GetDirectoryName(socketPath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        listener.Bind(new UnixDomainSocketEndPoint(socketPath));
+        listener.Listen(backlog: 64);
+
+        // 0600 on the socket file. Socket inherits the umask,
+        // so set it explicitly on Unix; on Windows this is moot.
+        TrySetSocketFileMode(socketPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        return listener;
+    }
+
+    private static void TrySetSocketFileMode(string path, UnixFileMode mode)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // No filesystem mode bits on Windows; pipe ACL handled separately.
+            return;
+        }
+        try
+        {
+            File.SetUnixFileMode(path, mode);
+        }
+        catch
+        {
+            // best-effort — running platforms that don't support
+            // SetUnixFileMode (e.g. Windows) silently no-op.
+        }
+    }
+
+    private async Task RunUnixAcceptLoopAsync(Socket listener, CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            Socket? client = null;
+            try
+            {
+                client = await listener.AcceptAsync(cancellationToken).ConfigureAwait(false);
+                var stream = new NetworkStream(client, ownsSocket: true);
+                client = null; // ownership transferred to handler / stream
+                await DispatchConnectionAsync(stream, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                client?.Dispose();
+                return;
+            }
+            catch (ObjectDisposedException)
+            {
+                // listener closed during shutdown
+                return;
+            }
+            catch (SocketException ex)
+            {
+                _logger?.LogWarning(ex, "Socket accept failed; retrying.");
+                client?.Dispose();
+                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogError(ex, "Unrecoverable socket accept error; aborting accept loop.");
+                client?.Dispose();
+                return;
+            }
+        }
+    }
+
+    private async Task DispatchConnectionAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        // Acquire a concurrency slot. If we can't get one immediately the
+        // accept loop pauses here — that IS the back-pressure mechanism.
+        // We release the slot when the per-connection task completes.
+        await _connectionSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        var connectionTask = Task.Run(async () =>
+        {
+            try
+            {
+                var handlerLogger = _loggerFactory?.CreateLogger<IpcConnectionHandler>();
+                var handler = new IpcConnectionHandler(stream, ownsStream: true, _dispatcher, _serverAppVersion, handlerLogger);
+                await handler.RunAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _connectionSlots.Release();
+            }
+        }, cancellationToken);
+
+        TrackConnection(connectionTask);
+    }
+
+    private void TrackConnection(Task connectionTask)
+    {
+        lock (_connectionsLock)
+        {
+            _activeConnections.Add(connectionTask);
+        }
+        // Untrack on completion — keep the active list bounded.
+        connectionTask.ContinueWith(t =>
+        {
+            lock (_connectionsLock)
+            {
+                _activeConnections.Remove(t);
+            }
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+}

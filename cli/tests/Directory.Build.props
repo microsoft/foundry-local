@@ -1,0 +1,36 @@
+<Project>
+  <!--
+    Tests-only analyzer relaxations. These rules are valuable in production
+    code but produce false positives or pointless churn in test fixtures.
+    Inherits everything else from the repo-root Directory.Build.props.
+  -->
+  <Import Project="..\Directory.Build.props" />
+
+  <PropertyGroup>
+    <!--
+      CA1707: underscores in identifiers. xUnit's de-facto naming convention
+             is Method_Scenario_ExpectedBehavior; renaming all test methods
+             would harm readability for no benefit.
+      CA1711: type suffix 'Collection'. xUnit's [CollectionDefinition] type
+             literally ships with the documented `*Collection` name.
+      CA1305: missing IFormatProvider. Test data and assertions are not
+             culture-sensitive; the rule is signal-free in tests.
+      CA1816: GC.SuppressFinalize on dispose. Test cleanup objects rarely
+             need finalizer suppression; the rule's safety value is low here.
+      CA1861: constant array allocation. Tests run once per invocation; the
+             perf hint is not relevant.
+      CA1852: type can be sealed. Test fixtures often subclass internal
+             helpers; sealing every helper just to silence the rule churns.
+      CA2201: reserved exception type. Tests deliberately construct exact
+             exception instances (e.g. OutOfMemoryException) to exercise
+             the classifier; the rule's safety value is low in tests.
+      CA1865 / CA2249: string.StartsWith(char) and string.Contains
+             preferences. Tests favour the explicit overloads used in the
+             assertion call sites; not worth a churn pass.
+      CA1001: disposable-owner discipline. Test fakes routinely hold
+             disposable inners that the test harness manages outside the
+             type's own lifetime.
+    -->
+    <NoWarn>$(NoWarn);CA1707;CA1711;CA1305;CA1816;CA1861;CA1852;CA2201;CA1865;CA2249;CA1001</NoWarn>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,239 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+using System.Text;
+using Foundry.Cli.Commands.Server;
+
+namespace Foundry.Cli.Tests.Commands.Server;
+
+[Trait("Category", "Unit")]
+public class FileLogTailerTests
+{
+    [Theory]
+    [InlineData(1, "")]
+    [InlineData(2, "")]
+    [InlineData(1, "new\n")]
+    [InlineData(2, "new\n")]
+    public async Task ReadLastLinesAsync_RestartsWhenFileIsTruncated(int truncateOnRead, string replacement)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"foundry-tail-{Guid.NewGuid():N}.log");
+        try
+        {
+            await File.WriteAllTextAsync(path, "discard\nprevious\nlast\n", new UTF8Encoding(false));
+            await using var stream = new BeforeReadFileStream(path, read =>
+            {
+                if (read == truncateOnRead)
+                {
+                    using var writer = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+                    writer.Write(Encoding.UTF8.GetBytes(replacement));
+                }
+            });
+
+            var result = await FileLogTailer.ReadLastLinesAsync(stream, 2, CancellationToken.None);
+
+            Assert.Equal(replacement.Length == 0 ? Array.Empty<string>() : new[] { "new" }, result);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task ReadLastLinesAsync_LimitsRetriesWhenFileKeepsShrinking()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"foundry-tail-{Guid.NewGuid():N}.log");
+        try
+        {
+            await File.WriteAllTextAsync(path, "continually shrinking log", new UTF8Encoding(false));
+            await using var stream = new BeforeReadFileStream(path, _ =>
+            {
+                using var writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                writer.SetLength(writer.Length - 1);
+            });
+
+            await Assert.ThrowsAsync<EndOfStreamException>(
+                () => FileLogTailer.ReadLastLinesAsync(stream, 2, CancellationToken.None));
+
+            // Each of the three attempts performs a short read followed by an EOF read.
+            Assert.Equal(6, stream.ReadCount);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task ReadLastLinesAsync_PropagatesCancellationAfterTruncation()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"foundry-tail-{Guid.NewGuid():N}.log");
+        using var cts = new CancellationTokenSource();
+        try
+        {
+            await File.WriteAllTextAsync(path, "previous\nlast\n", new UTF8Encoding(false));
+            await using var stream = new BeforeReadFileStream(path, _ =>
+            {
+                using var writer = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+                cts.Cancel();
+            });
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => FileLogTailer.ReadLastLinesAsync(stream, 2, cts.Token));
+
+            Assert.Equal(1, stream.ReadCount);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReadLastLinesAsync_DoesNotRetryUnrelatedReadErrors(bool endOfStream)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"foundry-tail-{Guid.NewGuid():N}.log");
+        IOException error = endOfStream ? new EndOfStreamException("Read failed.") : new IOException("Read failed.");
+        try
+        {
+            await File.WriteAllTextAsync(path, "previous\nlast\n", new UTF8Encoding(false));
+            await using var stream = new BeforeReadFileStream(path, _ => throw error);
+
+            var actual = await Assert.ThrowsAnyAsync<IOException>(
+                () => FileLogTailer.ReadLastLinesAsync(stream, 2, CancellationToken.None));
+
+            Assert.Same(error, actual);
+            Assert.Equal(1, stream.ReadCount);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    private sealed class BeforeReadFileStream(string path, Action<int> beforeRead)
+        : FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 1, useAsync: true)
+    {
+        public int ReadCount { get; private set; }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            beforeRead(++ReadCount);
+            return base.ReadAsync(buffer, cancellationToken);
+        }
+    }
+
+    [Theory]
+    [InlineData("", 5, new string[0])]
+    [InlineData("a\nb\n", 1, new[] { "b" })]
+    [InlineData("a\r\nb\r\n", 2, new[] { "a", "b" })]
+    [InlineData("a\n\n", 1, new[] { "" })]
+    [InlineData("\n", 3, new[] { "" })]
+    [InlineData("a\nb", 5, new[] { "a", "b" })]
+    [InlineData("a\nb", 1, new[] { "b" })]
+    public async Task ReadLastLinesAsync_PreservesLineBoundaries(string text, int count, string[] expected)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"foundry-tail-{Guid.NewGuid():N}.log");
+        try
+        {
+            await File.WriteAllTextAsync(path, text, new UTF8Encoding(false));
+            var result = await new FileLogTailer().ReadLastLinesAsync(path, count, CancellationToken.None);
+            Assert.Equal(expected, result);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task ReadLastLinesAsync_PreservesLongUnicodeLinesAcrossBlocks()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"foundry-tail-{Guid.NewGuid():N}.log");
+        var longLine = new string('\u4e2d', 30_001);
+        try
+        {
+            await File.WriteAllTextAsync(path, $"discard\n{longLine}\r\nlast\n", new UTF8Encoding(false));
+            var result = await new FileLogTailer().ReadLastLinesAsync(path, 2, CancellationToken.None);
+            Assert.Equal(new[] { longLine, "last" }, result);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task FollowAsync_LargeAppend_IsDeliveredInBoundedChunks()
+    {
+        // Regression: FollowAsync used to allocate `new byte[info.Length - lastLength]`
+        // in one shot, which could allocate hundreds of MB if an SDK log
+        // dumped a giant stack trace. The chunked version yields multiple
+        // smaller strings whose total length matches the appended bytes.
+        var path = Path.Combine(Path.GetTempPath(), "foundry-tailer-test-" + Guid.NewGuid().ToString("N") + ".log");
+        try
+        {
+            await File.WriteAllTextAsync(path, string.Empty);
+
+            var tailer = new FileLogTailer(TimeSpan.FromMilliseconds(10));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await using var reader = tailer.FollowAsync(path, cts.Token).GetAsyncEnumerator();
+
+            // MoveNextAsync seeds the initial file length before its first await.
+            // A background task plus a sleep can instead start after the append.
+            var next = reader.MoveNextAsync().AsTask();
+            var payload = new string('x', 200_000);
+            var collected = new StringBuilder();
+            var chunkCount = 0;
+            try
+            {
+                await File.AppendAllTextAsync(path, payload);
+                while (await next)
+                {
+                    Assert.InRange(Encoding.UTF8.GetByteCount(reader.Current), 1, 64 * 1024);
+                    collected.Append(reader.Current);
+                    chunkCount++;
+                    if (collected.Length >= payload.Length)
+                    {
+                        break;
+                    }
+                    next = reader.MoveNextAsync().AsTask();
+                }
+            }
+            finally
+            {
+                await cts.CancelAsync();
+                await next;
+            }
+
+            Assert.Equal(payload, collected.ToString());
+            Assert.True(chunkCount >= 4, $"Expected at least four chunks for a large append, got {chunkCount}");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task ReadLastLinesAsync_ReturnsTrailingLines()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "foundry-tailer-test-" + Guid.NewGuid().ToString("N") + ".log");
+        try
+        {
+            await File.WriteAllLinesAsync(path, new[] { "a", "b", "c", "d", "e" });
+            var tailer = new FileLogTailer();
+
+            var lines = await tailer.ReadLastLinesAsync(path, lines: 2, CancellationToken.None);
+
+            Assert.Equal(new[] { "d", "e" }, lines);
+        }
+        finally
+        {
+            try { File.Delete(path); } catch { /* best effort */ }
+        }
+    }
+}
