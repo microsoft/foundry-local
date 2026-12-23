@@ -82,6 +82,7 @@ ServiceProvider BuildServices(OutputMode outputMode)
         Interactive = InteractionSupport.Yes,
         ColorSystem = ColorSystemSupport.NoColors,
         Out = new AnsiConsoleOutput(Console.Out),
+        Enrichment = new() { UseDefaultEnrichers = false },
     });
     services.AddSingleton<IPromptService>(mode switch
     {
