@@ -9,6 +9,8 @@
 #include "inferencing/generative/chat/chat_template.h"
 #include "inferencing/generative/chat/onnx_chat_generator.h"
 #include "inferencing/generative/chat/onnx_chat_engine.h"
+#include "inferencing/generative/chat/onnx_engine_chat_stream.h"
+#include "inferencing/generative/chat/prepared_chat_prompt.h"
 #include "inferencing/generative/chat/stop_strings.h"
 #include "inferencing/generative/openresponses/response_converter.h"
 #include "inferencing/generative/openresponses/response_store.h"
@@ -55,20 +57,6 @@
 #include <vector>
 
 using namespace fl;
-
-namespace fl {
-struct OnnxChatEngineTestAccess {
-  explicit OnnxChatEngineTestAccess(OnnxChatEngine& engine)
-      : engine_(engine), original_(engine.supports_greedy_whole_turn_guidance_) {
-    engine_.supports_greedy_whole_turn_guidance_ = true;
-  }
-  ~OnnxChatEngineTestAccess() { engine_.supports_greedy_whole_turn_guidance_ = original_; }
-
- private:
-  OnnxChatEngine& engine_;
-  bool original_;
-};
-}  // namespace fl
 
 namespace {
 
@@ -1891,13 +1879,16 @@ class QwenNativeProductionIntegrationTest : public ::testing::Test {
       bool authoritative_controls = true) {
     return [output = std::move(output), counters = std::move(counters), cause, chunk_size, first_chunk_size,
             authoritative_controls](
-               const auto&, const auto&, auto& model, const auto&, bool) -> std::unique_ptr<ChatGenerator> {
+               const auto&, const auto&, auto& model, const auto& context, bool) -> std::unique_ptr<ChatGenerator> {
       auto generator = std::make_unique<FixedOutputGenerator>(
           output, cause, /*prompt_opens_reasoning=*/false, counters,
           /*prompt_tokens=*/4, /*generated_tokens=*/1, std::function<void()>{},
           /*trace=*/nullptr, chunk_size, first_chunk_size);
       generator->EnableAuthoritativeControls(
           model.GetGenAIConfig().GetChatBackendKind() == ChatBackendKind::kEngine ? 0 : kClassicControlOffset);
+      if (context.native_retry_grammar && !model.GetPreprocessor().GetEosTokenIds().empty()) {
+        generator->SetTerminalTokenId(model.GetPreprocessor().GetEosTokenIds().front());
+      }
       if (!authoritative_controls) {
         generator->OmitTextTokenIds();
       }
@@ -2471,7 +2462,7 @@ TEST_F(QwenNativeProductionIntegrationTest, NativeSchemaRefusalSelectsSupportedF
   }
 }
 
-TEST_F(QwenNativeProductionIntegrationTest, BoundedNativeRecoveryPreservesPrefixWithoutRequestingGuidance) {
+TEST_F(QwenNativeProductionIntegrationTest, BoundedNativeRecoveryPreservesPrefixAcrossBackends) {
   for (auto* model : qualified_models_) {
     auto catalog = MakeCatalogModel(true);
     int attempts = 0;
@@ -2483,11 +2474,14 @@ TEST_F(QwenNativeProductionIntegrationTest, BoundedNativeRecoveryPreservesPrefix
           EXPECT_TRUE(context.guidance_disabled);
           EXPECT_FALSE(context.HasAnyExplicitGuidance());
           EXPECT_EQ(context.native_qwen_xml_tool_calls, attempt == 0);
+          EXPECT_EQ(context.native_retry_grammar.has_value(), attempt == 1 && model->GetChatEngine() != nullptr);
           EXPECT_EQ(context.native_tagged_json_tool_calls, attempt == 1);
           const auto wire = attempt == 0
                                 ? "visible <tool_call>\n<function=lookup>\n<parameter=wrong>\nParis\n"
                                   "</parameter>\n</function>\n</tool_call>"
-                                : R"("lookup","arguments":{"city":"Paris"}}</tool_call>)";
+                                : context.native_retry_grammar
+                                    ? R"({"name":"lookup","arguments":{"city":"Paris"}}</tool_call>)"
+                                    : R"("lookup","arguments":{"city":"Paris"}}</tool_call>)";
           return OutputFactory(wire)(messages, options, instance, context, retry);
         });
     AddFunctionTools(session);
@@ -2536,7 +2530,15 @@ TEST_F(QwenNativeProductionIntegrationTest, PrefilledNativeRecoveryRequiresValid
             const int attempt = attempts++;
             EXPECT_LT(attempt, 2);
             if (attempt != 0) {
-              auto generator = std::make_unique<FixedOutputGenerator>(test_case.suffix, test_case.cause);
+              std::string wire = test_case.suffix;
+              if (context.native_retry_grammar) {
+                wire.insert(0, R"({"name":)");
+                if (wire.find("</tool_call>") == std::string::npos) wire += "</tool_call>";
+              }
+              auto generator = std::make_unique<FixedOutputGenerator>(std::move(wire), test_case.cause);
+              if (context.native_retry_grammar) {
+                generator->SetTerminalTokenId(instance.GetPreprocessor().GetEosTokenIds().front());
+              }
               generator->EnableAuthoritativeControls(
                   instance.GetGenAIConfig().GetChatBackendKind() == ChatBackendKind::kEngine
                       ? 0 : kClassicControlOffset);
@@ -2568,7 +2570,6 @@ TEST_F(QwenNativeProductionIntegrationTest, PrefilledNativeRecoveryRequiresValid
 TEST_F(QwenNativeProductionIntegrationTest, GuidedNativeRecoveryRequiresOwnedCloseAndEngineEos) {
   auto& model = *qualified_models_[1];
   ASSERT_NE(model.GetChatEngine(), nullptr);
-  const OnnxChatEngineTestAccess enable_guidance(*model.GetChatEngine());
   const auto& eos = model.GetPreprocessor().GetEosTokenIds();
   ASSERT_FALSE(eos.empty());
   const auto city = std::string{"caf\xc3\xa9 </tool_call> C:\\receipts\n"};
@@ -2628,9 +2629,8 @@ TEST_F(QwenNativeProductionIntegrationTest, GuidedNativeRecoveryRequiresOwnedClo
 TEST_F(QwenNativeProductionIntegrationTest, GuidedNativeBackendFailureReportsBothErrorsWithoutAnotherRetry) {
   auto& model = *qualified_models_[1];
   ASSERT_NE(model.GetChatEngine(), nullptr);
-  const OnnxChatEngineTestAccess enable_guidance(*model.GetChatEngine());
-  for (const bool fail_during_usage : {false, true}) {
-    SCOPED_TRACE(fail_during_usage);
+  for (const auto phase : {"admission", "decode", "usage"}) {
+    SCOPED_TRACE(phase);
     auto catalog = MakeCatalogModel();
     int attempts = 0;
     constexpr auto failure = "No finite token satisfies the guidance grammar";
@@ -2652,7 +2652,13 @@ TEST_F(QwenNativeProductionIntegrationTest, GuidedNativeBackendFailureReportsBot
                 messages, options, instance, context, use_full_context);
           }
           EXPECT_TRUE(context.native_retry_grammar);
-          if (fail_during_usage) {
+          if (std::string_view(phase) == "admission") {
+            auto invalid_context = context;
+            invalid_context.native_retry_grammar = "start: missing_rule";
+            return OnnxEngineChatStream::CreatePrepared(
+                PrepareTextChatPrompt(messages, instance, invalid_context), options, instance, invalid_context);
+          }
+          if (std::string_view(phase) == "usage") {
             return std::make_unique<FailedUsage>("", BackendTerminationCause::kNaturalEnd);
           }
           return std::make_unique<FixedOutputGenerator>(
@@ -2669,7 +2675,15 @@ TEST_F(QwenNativeProductionIntegrationTest, GuidedNativeBackendFailureReportsBot
       const std::string_view message = ex.what();
       EXPECT_NE(message.find("Original tool-call error: Native function arguments"), std::string_view::npos)
           << message;
-      EXPECT_NE(message.find(std::string("Recovery error: ") + failure), std::string_view::npos) << message;
+      const auto recovery = message.find("Recovery error: ");
+      ASSERT_NE(recovery, std::string_view::npos) << message;
+      const auto detail = message.substr(recovery);
+      if (std::string_view(phase) == "admission") {
+        EXPECT_TRUE(detail.find("missing_rule") != std::string_view::npos ||
+                    detail.find("Guidance is unavailable in this build") != std::string_view::npos) << message;
+      } else {
+        EXPECT_NE(detail.find(failure), std::string_view::npos) << message;
+      }
     }
     EXPECT_EQ(attempts, 2);
     EXPECT_TRUE(Calls(response).empty());
@@ -2710,7 +2724,10 @@ TEST_F(QwenNativeProductionIntegrationTest, PrefilledNativeRecoveryRetainsOrigin
               catalog, *model, *logger_, telemetry_, {},
               [&](const auto& messages, const auto& options, auto& instance, const auto& context, bool retry) {
                 const bool recovery = attempts++ != 0;
-                const auto wire = recovery ? R"("lookup","arguments":{"city":123}})" : initial.output;
+                const auto wire = !recovery ? initial.output
+                                  : context.native_retry_grammar
+                                      ? R"({"name":"lookup","arguments":{"city":123}}</tool_call>)"
+                                      : R"("lookup","arguments":{"city":123}})";
                 return OutputFactory(wire, {}, recovery ? cause : BackendTerminationCause::kNaturalEnd)(
                     messages, options, instance, context, retry);
               });
@@ -2769,10 +2786,11 @@ TEST_F(QwenNativeProductionIntegrationTest, PrefilledNativeRecoveryPreservesLite
       ChatSession session(
           catalog, *model, *logger_, telemetry_, {},
           [&](const auto& messages, const auto& options, auto& instance, const auto& context, bool retry) {
-            const auto wire = attempts++ == 0
+            auto wire = attempts++ == 0
                                   ? std::string("<tool_call>\n<function=lookup>\n<parameter=wrong>\nParis\n"
                                                 "</parameter>\n</function>\n</tool_call>")
                                   : R"("lookup","arguments":)" + nlohmann::json({{"city", source}}).dump() + "}";
+            if (context.native_retry_grammar) wire = R"({"name":)" + wire + "</tool_call>";
             return OutputFactory(wire, {}, BackendTerminationCause::kNaturalEnd, chunk_size)(
                 messages, options, instance, context, retry);
           });
@@ -2796,11 +2814,12 @@ TEST_F(QwenNativeProductionIntegrationTest, NativeRecoveryValidatesWholeBatchAga
         ChatSession session(
             catalog, *model, *logger_, telemetry_, {},
             [&](const auto& messages, const auto& options, auto& instance, const auto& context, bool retry) {
-              const auto wire = attempts++ == 0
+              std::string wire = attempts++ == 0
                                     ? "<tool_call>\n<function=lookup>\n<parameter=wrong>\nParis\n"
                                       "</parameter>\n</function>\n</tool_call>"
                                     : R"("lookup","arguments":{"city":"Paris"}}</tool_call>)"
                                       R"(<tool_call>{"name":"clock","arguments":{"zone":"UTC"}}</tool_call>)";
+              if (context.native_retry_grammar) wire.insert(0, R"({"name":)");
               return OutputFactory(wire)(messages, options, instance, context, retry);
             });
         std::vector<nlohmann::json> chunks;
@@ -2832,7 +2851,9 @@ TEST_F(QwenNativeProductionIntegrationTest, RequiredNativeRecoveryPreservesPrefi
             const int attempt = attempts++;
             EXPECT_LT(attempt, 2);
             const auto wire = attempt == 0 ? "<think>checking</think>visible"
-                                           : R"("lookup","arguments":{"city":"Paris"}})";
+                              : context.native_retry_grammar
+                                  ? R"({"name":"lookup","arguments":{"city":"Paris"}}</tool_call>)"
+                                  : R"("lookup","arguments":{"city":"Paris"}})";
             return OutputFactory(wire)(messages, options, instance, context, retry);
           });
       if (json_api) {

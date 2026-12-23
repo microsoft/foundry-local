@@ -1046,10 +1046,9 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
   }
 
   const bool native_retry = tool_ctx.native_qwen_xml_tool_calls || tool_ctx.native_tagged_json_tool_calls;
-  const auto* engine = model.GetChatEngine();
   const auto& eos_ids = model.GetPreprocessor().GetEosTokenIds();
   const bool guided_native_retry =
-      native_retry && !tool_ctx.harmony && engine && engine->SupportsGreedyWholeTurnGuidance() &&
+      native_retry && !tool_ctx.harmony && model.GetChatEngine() &&
       !tool_ctx.HasAnyExplicitGuidance() && !tool_ctx.ActiveRawEnvelope() && !tool_ctx.fenced_tool_call_output &&
       tool_ctx.tool_call_start_token_id && tool_ctx.tool_call_end_token_id &&
       *tool_ctx.tool_call_start_token_id >= 0 && *tool_ctx.tool_call_end_token_id >= 0 &&
