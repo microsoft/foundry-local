@@ -134,6 +134,9 @@ int64_t ResolveOutputReserve(const SearchOptions& options,
 
 std::optional<TurnGuidanceOptions> ResolveTurnGuidanceOptions(const ToolCallContext& tool_ctx,
                                                               bool prompt_opens_reasoning) {
+  if (tool_ctx.native_retry_grammar) {
+    return TurnGuidanceOptions{"lark_grammar", *tool_ctx.native_retry_grammar, false};
+  }
   if (tool_ctx.guidance_disabled ||
       (tool_ctx.ActiveRawEnvelope() && !tool_ctx.HasExplicitGuidance()) ||
       (tool_ctx.tool_body_grammar && !tool_ctx.HasExplicitGuidance())) {

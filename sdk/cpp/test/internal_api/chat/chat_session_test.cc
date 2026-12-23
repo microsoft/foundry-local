@@ -56,6 +56,20 @@
 
 using namespace fl;
 
+namespace fl {
+struct OnnxChatEngineTestAccess {
+  explicit OnnxChatEngineTestAccess(OnnxChatEngine& engine)
+      : engine_(engine), original_(engine.supports_greedy_whole_turn_guidance_) {
+    engine_.supports_greedy_whole_turn_guidance_ = true;
+  }
+  ~OnnxChatEngineTestAccess() { engine_.supports_greedy_whole_turn_guidance_ = original_; }
+
+ private:
+  OnnxChatEngine& engine_;
+  bool original_;
+};
+}  // namespace fl
+
 namespace {
 
 using Segment = ReasoningStreamSplitter::Segment;
@@ -253,6 +267,8 @@ class FixedOutputGenerator : public ChatGenerator {
         cause_ == BackendTerminationCause::kNaturalEnd ? FOUNDRY_LOCAL_FINISH_STOP
                                                        : FOUNDRY_LOCAL_FINISH_LENGTH,
         canceled_ ? BackendTerminationCause::kCancellation : cause_,
+        0,
+        terminal_token_id_,
     };
   }
 
@@ -264,6 +280,8 @@ class FixedOutputGenerator : public ChatGenerator {
     authoritative_controls_ = true;
     control_token_offset_ = control_token_offset;
   }
+
+  void SetTerminalTokenId(std::optional<int32_t> token) { terminal_token_id_ = token; }
 
   void OmitTextTokenIds() {
     missing_text_token_ids_ = true;
@@ -285,6 +303,7 @@ class FixedOutputGenerator : public ChatGenerator {
   }
 
  private:
+  std::optional<int32_t> terminal_token_id_;
   std::string output_;
   BackendTerminationCause cause_;
   bool prompt_opens_reasoning_;
@@ -2543,6 +2562,117 @@ TEST_F(QwenNativeProductionIntegrationTest, PrefilledNativeRecoveryRequiresValid
       }
       EXPECT_EQ(attempts, 2);
     }
+  }
+}
+
+TEST_F(QwenNativeProductionIntegrationTest, GuidedNativeRecoveryRequiresOwnedCloseAndEngineEos) {
+  auto& model = *qualified_models_[1];
+  ASSERT_NE(model.GetChatEngine(), nullptr);
+  const OnnxChatEngineTestAccess enable_guidance(*model.GetChatEngine());
+  const auto& eos = model.GetPreprocessor().GetEosTokenIds();
+  ASSERT_FALSE(eos.empty());
+  const auto city = std::string{"caf\xc3\xa9 </tool_call> C:\\receipts\n"};
+  const auto body = nlohmann::json{{"arguments", {{"city", city}}}, {"name", "lookup"}}.dump();
+  for (const bool supply_eos : {false, true}) {
+    for (const bool supply_close : {false, true}) {
+      SCOPED_TRACE(supply_eos);
+      SCOPED_TRACE(supply_close);
+      auto catalog = MakeCatalogModel();
+      int attempts = 0;
+      ChatSession session(
+          catalog, model, *logger_, telemetry_, {},
+          [&](const auto& messages, const auto& options, auto& instance, const auto& context,
+              bool use_full_context) -> std::unique_ptr<ChatGenerator> {
+            if (++attempts == 1) {
+              EXPECT_EQ(options.do_sample, true);
+              EXPECT_FALSE(context.native_retry_grammar);
+              return OutputFactory("<tool_call>\n<function=lookup>\n<parameter=wrong>\nParis\n"
+                                   "</parameter>\n</function>\n</tool_call>")(
+                  messages, options, instance, context, use_full_context);
+            }
+            EXPECT_EQ(attempts, 2);
+            EXPECT_EQ(options.do_sample, false);
+            EXPECT_FALSE(options.temperature);
+            EXPECT_FALSE(options.top_k);
+            EXPECT_FALSE(options.top_p);
+            EXPECT_FALSE(options.seed);
+            EXPECT_TRUE(context.native_retry_grammar.has_value());
+            auto generator = std::make_unique<FixedOutputGenerator>(
+                body + (supply_close ? "</tool_call>" : ""), BackendTerminationCause::kNaturalEnd);
+            generator->EnableAuthoritativeControls();
+            if (supply_eos) generator->SetTerminalTokenId(eos.front());
+            return generator;
+          });
+      AddFunctionTools(session, true);
+      auto request = MakeStatefulRequest("Look up the requested value.");
+      request.options.Add(FOUNDRY_LOCAL_PARAM_DO_SAMPLE, "true");
+      request.options.Add(FOUNDRY_LOCAL_PARAM_TEMPERATURE, "0.7");
+      request.options.Add(FOUNDRY_LOCAL_PARAM_TOP_K, "5");
+      request.options.Add(FOUNDRY_LOCAL_PARAM_TOP_P, "0.9");
+      request.options.Add(FOUNDRY_LOCAL_PARAM_SEED, "42");
+      Response response;
+      if (supply_eos && supply_close) {
+        session.ProcessRequest(request, response);
+        const auto calls = Calls(response);
+        ASSERT_EQ(calls.size(), 1u);
+        EXPECT_EQ(nlohmann::json::parse(calls.front()->arguments).at("city"), city);
+      } else {
+        EXPECT_THROW(session.ProcessRequest(request, response), fl::Exception);
+        EXPECT_TRUE(Calls(response).empty());
+      }
+      EXPECT_EQ(attempts, 2);
+    }
+  }
+}
+
+TEST_F(QwenNativeProductionIntegrationTest, GuidedNativeBackendFailureReportsBothErrorsWithoutAnotherRetry) {
+  auto& model = *qualified_models_[1];
+  ASSERT_NE(model.GetChatEngine(), nullptr);
+  const OnnxChatEngineTestAccess enable_guidance(*model.GetChatEngine());
+  for (const bool fail_during_usage : {false, true}) {
+    SCOPED_TRACE(fail_during_usage);
+    auto catalog = MakeCatalogModel();
+    int attempts = 0;
+    constexpr auto failure = "No finite token satisfies the guidance grammar";
+    class FailedUsage final : public FixedOutputGenerator {
+     public:
+      using FixedOutputGenerator::FixedOutputGenerator;
+      bool IsDone() const override { return true; }
+      std::optional<ChatTurnUsage> GetTurnUsage() const override {
+        throw std::runtime_error("No finite token satisfies the guidance grammar");
+      }
+    };
+    ChatSession session(
+        catalog, model, *logger_, telemetry_, {},
+        [&](const auto& messages, const auto& options, auto& instance, const auto& context,
+            bool use_full_context) -> std::unique_ptr<ChatGenerator> {
+          if (++attempts == 1) {
+            return OutputFactory("<tool_call>\n<function=lookup>\n<parameter=wrong>\nParis\n"
+                                 "</parameter>\n</function>\n</tool_call>")(
+                messages, options, instance, context, use_full_context);
+          }
+          EXPECT_TRUE(context.native_retry_grammar);
+          if (fail_during_usage) {
+            return std::make_unique<FailedUsage>("", BackendTerminationCause::kNaturalEnd);
+          }
+          return std::make_unique<FixedOutputGenerator>(
+              "", BackendTerminationCause::kNaturalEnd, false, nullptr, 4, 1,
+              [failure] { throw std::runtime_error(failure); });
+        });
+    AddFunctionTools(session, true);
+    auto request = MakeStatefulRequest("Look up Paris.");
+    Response response;
+    try {
+      session.ProcessRequest(request, response);
+      FAIL() << "Expected guided native recovery to fail";
+    } catch (const fl::Exception& ex) {
+      const std::string_view message = ex.what();
+      EXPECT_NE(message.find("Original tool-call error: Native function arguments"), std::string_view::npos)
+          << message;
+      EXPECT_NE(message.find(std::string("Recovery error: ") + failure), std::string_view::npos) << message;
+    }
+    EXPECT_EQ(attempts, 2);
+    EXPECT_TRUE(Calls(response).empty());
   }
 }
 

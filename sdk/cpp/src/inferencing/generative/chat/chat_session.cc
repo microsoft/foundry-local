@@ -1046,7 +1046,34 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
   }
 
   const bool native_retry = tool_ctx.native_qwen_xml_tool_calls || tool_ctx.native_tagged_json_tool_calls;
+  const auto* engine = model.GetChatEngine();
+  const auto& eos_ids = model.GetPreprocessor().GetEosTokenIds();
+  const bool guided_native_retry =
+      native_retry && !tool_ctx.harmony && engine && engine->SupportsGreedyWholeTurnGuidance() &&
+      !tool_ctx.HasAnyExplicitGuidance() && !tool_ctx.ActiveRawEnvelope() && !tool_ctx.fenced_tool_call_output &&
+      tool_ctx.tool_call_start_token_id && tool_ctx.tool_call_end_token_id &&
+      *tool_ctx.tool_call_start_token_id >= 0 && *tool_ctx.tool_call_end_token_id >= 0 &&
+      tool_ctx.tool_call_start_token_id != tool_ctx.tool_call_end_token_id && !eos_ids.empty() &&
+      std::ranges::find(eos_ids, *tool_ctx.tool_call_start_token_id) == eos_ids.end() &&
+      std::ranges::find(eos_ids, *tool_ctx.tool_call_end_token_id) == eos_ids.end() &&
+      std::ranges::none_of(tool_ctx.tool_plan->AllowedNames(), [&](const auto& name) {
+        return tool_ctx.UsesNativeRawBody(name);
+      });
   tool_ctx.ConfigureForGuidedToolRetry();
+  auto retry_options = options;
+  if (guided_native_retry) {
+    tool_ctx.native_retry_grammar = tool_ctx.tool_plan->NativeTaggedJsonRecoveryGrammar(
+        *tool_ctx.tool_call_start_token_id, *tool_ctx.tool_call_end_token_id);
+    retry_options.do_sample = false;
+    retry_options.temperature.reset();
+    retry_options.top_k.reset();
+    retry_options.top_p.reset();
+    retry_options.seed.reset();
+  }
+  if (native_retry) {
+    model.GetLogger().Log(LogLevel::Debug, guided_native_retry ? "Native tool recovery: guided"
+                                                              : "Native tool recovery: legacy");
+  }
   if (!native_retry) {
     tool_ctx.native_qwen_xml_tool_calls = false;
     tool_ctx.native_tagged_json_tool_calls = false;
@@ -1078,7 +1105,22 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
       " The previous unexecuted tool call was rejected: " + diagnostic +
       ". Emit a corrected tool call satisfying the original tool schema and the user's requested values. "
       "Emit only the corrected call without repeating earlier reasoning or text. ";
-  if (native_retry) {
+  if (guided_native_retry) {
+    correction +=
+        R"(Complete the supplied native JSON tool call using {"name":"tool_name","arguments":{...}}, )"
+        R"(using the actual tool name and original argument values. Close the tool call. )"
+        R"(Do not emit function or parameter tags, Markdown fences, or explanations. )"
+        R"(Emit strictly valid JSON. Inside strings encode line feeds as '\n', carriage returns as '\r', )"
+        R"(and backslashes as '\\'. Never emit an unescaped line break inside a string. )"
+        R"(Preserve the exact requested string. Preserve a terminal newline only if the requested value has one; )"
+        R"(never add or remove whitespace or line endings. )";
+    if (tool_ctx.parallel_tool_calls) {
+      correction += "If additional calls are required, emit each as a separate complete tagged JSON call. ";
+    } else {
+      correction += "Do not emit another opening token. ";
+    }
+    correction += "End the turn after the corrected output. ";
+  } else if (native_retry) {
     correction +=
         R"(Complete the supplied native JSON tool call using {"name":"tool_name","arguments":{...}}, )"
         R"(using the actual tool name and original argument values. Close the tool call and end the turn. )"
@@ -1092,7 +1134,7 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
   const auto* data = sequences->SequenceData(0);
   retry_prompt->token_ids.insert(retry_prompt->token_ids.end(), data, data + sequences->SequenceCount(0));
   retry_prompt->prompt += correction;
-  constexpr auto native_json_prefix = R"({"name":)";
+  const std::string native_json_prefix = guided_native_retry ? "" : R"({"name":)";
   std::string native_prefix;
   if (native_retry) {
     const auto markers = ResolveReasoningMarkers(tool_ctx, model);
@@ -1110,10 +1152,12 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
     tool_ctx.native_qwen_xml_tool_calls = false;
     tool_ctx.native_tagged_json_tool_calls = true;
     retry_prompt->token_ids.push_back(*tool_ctx.tool_call_start_token_id);
-    const auto prefix_sequences = model.GetPreprocessor().EncodeLiteral(native_json_prefix);
-    const auto* prefix_data = prefix_sequences->SequenceData(0);
-    retry_prompt->token_ids.insert(retry_prompt->token_ids.end(), prefix_data,
-                                   prefix_data + prefix_sequences->SequenceCount(0));
+    if (!native_json_prefix.empty()) {
+      const auto prefix_sequences = model.GetPreprocessor().EncodeLiteral(native_json_prefix.c_str());
+      const auto* prefix_data = prefix_sequences->SequenceData(0);
+      retry_prompt->token_ids.insert(retry_prompt->token_ids.end(), prefix_data,
+                                     prefix_data + prefix_sequences->SequenceCount(0));
+    }
     native_prefix = tool_ctx.tool_call_start + native_json_prefix;
     retry_prompt->prompt += native_prefix;
   }
@@ -1121,7 +1165,7 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
 
   std::unique_ptr<ChatGenerator> generator;
   try {
-    generator = CreatePreparedTextChatGenerator(messages, std::move(*retry_prompt), options, model, tool_ctx,
+    generator = CreatePreparedTextChatGenerator(messages, std::move(*retry_prompt), retry_options, model, tool_ctx,
                                                 /*use_full_context=*/false, factory);
   } catch (const ContextLengthException& ex) {
     if (request.IsCancellationRequested()) {
@@ -1131,12 +1175,13 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
     }
     ThrowInvalidGuidedToolRetry(validation_error,
                                 "Private tool-call recovery exceeded context capacity: " + std::string(ex.what()));
-  } catch (const std::exception&) {
+  } catch (const std::exception& ex) {
     if (request.IsCancellationRequested()) {
       GuidedToolRetryResult canceled;
       canceled.canceled = true;
       return canceled;
     }
+    if (guided_native_retry) ThrowInvalidGuidedToolRetry(validation_error, ex.what());
     throw;
   }
   auto splitter = CreateReasoningSplitter(tool_ctx, model, generator->PromptOpensReasoning());
@@ -1144,6 +1189,7 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
   GuidedToolRetryResult result;
   std::string structured_output = native_prefix;
   std::string token_boundary_error;
+  std::optional<int32_t> terminal_token;
   ToolCallStreamAccumulator boundary_validator(tool_ctx.tool_call_start, tool_ctx.tool_call_end);
   if (native_retry) {
     boundary_validator.ObserveTokenBoundaries(tool_ctx.tool_call_start, true, false);
@@ -1186,13 +1232,14 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
       chat_session_internal::DeliverDecodedFragment(std::move(token), token_id, splitter, process_segments,
                                                     tool_payload_started);
     }
-  } catch (const std::exception&) {
+  } catch (const std::exception& ex) {
     generator->Cancel();
     if (request.IsCancellationRequested()) {
       result.canceled = true;
       result.events.clear();
       return result;
     }
+    if (guided_native_retry) ThrowInvalidGuidedToolRetry(validation_error, ex.what());
     throw;
   }
 
@@ -1222,14 +1269,16 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
       result.cached_prompt_tokens = usage->cached_prompt_tokens;
       result.finish_reason = usage->finish_reason;
       result.termination_cause = usage->termination_cause;
+      terminal_token = usage->terminal_token_id;
     }
-  } catch (const std::exception&) {
+  } catch (const std::exception& ex) {
     generator->Cancel();
     if (result.canceled || request.IsCancellationRequested()) {
       result.canceled = true;
       result.events.clear();
       return result;
     }
+    if (guided_native_retry) ThrowInvalidGuidedToolRetry(validation_error, ex.what());
     throw;
   }
 
@@ -1262,6 +1311,11 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
 
   if (!natural_end) {
     ThrowInvalidGuidedToolRetry(validation_error, "Incomplete or interrupted tool-call output");
+  }
+  if (guided_native_retry &&
+      (!terminal_token || std::ranges::find(eos_ids, *terminal_token) == eos_ids.end() ||
+       !boundary_validator.HasCompleteTokenOwnedEnvelope())) {
+    ThrowInvalidGuidedToolRetry(validation_error, "Guided native recovery requires a token-owned close and Engine EOS");
   }
 
   std::vector<ParsedToolCall> calls;
@@ -1303,7 +1357,6 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
   if (calls.empty()) {
     ThrowInvalidGuidedToolRetry(validation_error, "Incomplete tool-call output");
   }
-
   for (auto& call : calls) {
     ToolCallStreamAccumulator::Output output;
     output.events.emplace_back(std::move(call));
@@ -1315,6 +1368,9 @@ GuidedToolRetryResult RunGuidedToolRetry(const chat_internal::PreparedChatMessag
     result.events.emplace_back(std::move(std::get<ParsedToolCall>(output.events.front())));
   }
 
+  if (guided_native_retry) {
+    model.GetLogger().Log(LogLevel::Debug, "Native tool recovery: guided batch accepted");
+  }
   return result;
 }
 

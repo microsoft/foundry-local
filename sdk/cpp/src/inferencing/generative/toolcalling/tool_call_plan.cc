@@ -391,6 +391,24 @@ std::string ToolCallPlan::ObjectGrammar(std::string_view root_rule) const {
   return std::string(root_rule) + ": tool_json_ws tool_json_object tool_json_ws\n" + JsonGrammar();
 }
 
+std::string ToolCallPlan::NativeTaggedJsonRecoveryGrammar(int32_t opener, int32_t closer) const {
+  const auto token = [](int32_t id) { return "<[" + std::to_string(id) + "]>"; };
+  std::string grammar = "start: native_call";
+  if (impl_->parallel) grammar += " (" + token(opener) + " native_call)*";
+  grammar += "\nnative_call: tool_json_ws native_object tool_json_ws " + token(closer) + "\n";
+  grammar += R"lark(native_object: "{" tool_json_ws native_fields tool_json_ws "}"
+native_fields: native_name tool_json_comma native_args | native_args tool_json_comma native_name
+native_name: "\"name\"" tool_json_colon native_tool_name
+native_args: "\"arguments\"" tool_json_colon tool_json_object
+native_tool_name: )lark";
+  const auto names = AllowedNames();
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (i != 0) grammar += " | ";
+    grammar += Json(Json(names[i]).dump()).dump();
+  }
+  return grammar + "\n" + JsonGrammar();
+}
+
 std::vector<std::string> ToolCallPlan::AllowedNames() const {
   std::vector<std::string> names;
   for (const auto& entry : impl_->validators) {

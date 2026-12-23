@@ -13,6 +13,18 @@
 #include <utility>
 #include <vector>
 
+#if FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN
+#ifdef _WIN32
+#include <bit>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#endif
+
 namespace fl {
 
 namespace {
@@ -24,6 +36,38 @@ std::optional<bool> ReadGuidanceSupport(const Capabilities& capabilities) {
   }
   return std::nullopt;
 }
+
+#if FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN
+bool ReadGreedyWholeTurnGuidanceSupport(const OgaEngineCapabilities& capabilities) {
+  using Query = bool(OGA_API_CALL*)(const OgaEngineCapabilities*);
+  constexpr auto symbol = "OgaEngineCapabilitiesSupportsGreedyWholeTurnGuidance";
+#ifdef _WIN32
+  HMODULE module{};
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCWSTR>(&OgaCreateModel), &module)) {
+    return false;
+  }
+  const auto query = std::bit_cast<Query>(GetProcAddress(module, symbol));
+  return query && query(&capabilities);
+#else
+  // Search our dependency scope even if Foundry itself was loaded with RTLD_LOCAL.
+  static const char anchor = 0;
+  Dl_info info{};
+  const auto module = dladdr(&anchor, &info) && info.dli_fname
+                          ? dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD)
+                          : nullptr;
+  const auto scope = module ? module : RTLD_DEFAULT;
+  const auto address = dlsym(scope, symbol);
+  Dl_info required{}, optional{};
+  const bool supported = address && dladdr(address, &optional) &&
+                         dladdr(dlsym(scope, "OgaCreateModel"), &required) &&
+                         optional.dli_fbase == required.dli_fbase &&
+                         reinterpret_cast<Query>(address)(&capabilities);
+  if (module) dlclose(module);
+  return supported;
+#endif
+}
+#endif
 
 // Only options the caller expressed are set. Upstream treats an unset turn option as "use the model-configured
 // default for this Turn", so forwarding a Foundry-invented default would silently override model policy — and an
@@ -349,6 +393,9 @@ void OnnxChatEngine::WorkerLoop(std::promise<void> initialized) {
     auto capabilities = engine_->GetCapabilities();
     max_request_length_ = capabilities->MaxRequestLength();
     supports_guidance_ = ReadGuidanceSupport(*capabilities);
+#if FOUNDRY_LOCAL_OGA_HAS_TERMINAL_TOKEN
+    supports_greedy_whole_turn_guidance_ = ReadGreedyWholeTurnGuidanceSupport(*capabilities);
+#endif
     if (!supports_guidance_) {
       model_.GetLogger().Log(
           LogLevel::Warning,
@@ -469,9 +516,14 @@ void OnnxChatEngine::RouteEvents() {
         conversation->turn_finished = true;
       }
       if ((flags & OgaEngineEventFlag_Failed) != 0) {
-        conversation->error = std::make_exception_ptr(
-            std::runtime_error("ORT GenAI Engine request failed with error code " +
-                               std::to_string(event->ErrorCode())));
+        const auto error = event->ErrorCode();
+        auto detail = "ORT GenAI Engine request failed with error code " + std::to_string(error);
+#ifdef OgaErrorCode_GuidanceDeadEnd
+        if (error == OgaErrorCode_GuidanceDeadEnd) {
+          detail = "No finite token satisfies the guidance grammar";
+        }
+#endif
+        conversation->error = std::make_exception_ptr(std::runtime_error(detail));
         conversation->turn_finished = true;
       }
     }
