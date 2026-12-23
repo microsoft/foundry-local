@@ -97,11 +97,13 @@ public class IpcServerTests
         await using var server = new IpcServer(address, new IpcDispatcher(new StubStateProvider()), "daemon-1.0");
         await server.StartAsync();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        await using var pipe = new NamedPipeClientStream(".", address.Value, PipeDirection.InOut, PipeOptions.CurrentUserOnly);
+        await using var pipe = new NamedPipeClientStream(".", address.Value, PipeDirection.InOut, PipeOptions.Asynchronous);
         await pipe.ConnectAsync(cts.Token);
 
         using var identity = WindowsIdentity.GetCurrent();
-        var rules = pipe.GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier));
+        var security = pipe.GetAccessControl();
+        Assert.Equal(identity.User, security.GetOwner(typeof(SecurityIdentifier)));
+        var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier));
         var rule = Assert.Single(rules.OfType<PipeAccessRule>());
         Assert.Equal(AccessControlType.Allow, rule.AccessControlType);
         Assert.Equal(identity.User, rule.IdentityReference);

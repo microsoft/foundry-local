@@ -5,7 +5,10 @@ using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using Foundry.Core.Daemon;
 using Foundry.Core.Daemon.Ipc;
@@ -250,20 +253,25 @@ public sealed class IpcServer : IIpcServer
 
     // ---- Windows: NamedPipeServerStream accept loop --------------------
 
-    /// <summary>
-    /// Creates a single named-pipe server instance with a single-instance
-    /// limit. Using <see cref="NamedPipeServerStream.MaxAllowedServerInstances"/>
-    /// previously allowed multiple daemon processes to bind the same pipe
-    /// name in parallel, defeating the singleton guard. Cap at 1 so a
-    /// competing daemon's bind throws <see cref="IOException"/> immediately.
-    /// </summary>
+    [SupportedOSPlatform("windows")]
     private NamedPipeServerStream CreateWindowsPipeInstance()
-        => new(
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var user = identity.User ?? throw new InvalidOperationException("Unable to determine the daemon's Windows user SID.");
+        // CurrentUserOnly uses the token owner, which can be a group on elevated Windows.
+        var security = new PipeSecurity();
+        security.SetOwner(user);
+        security.AddAccessRule(new PipeAccessRule(user, PipeAccessRights.FullControl, AccessControlType.Allow));
+        return NamedPipeServerStreamAcl.Create(
             pipeName: Address.Value,
             direction: PipeDirection.InOut,
             maxNumberOfServerInstances: NamedPipeServerStream.MaxAllowedServerInstances,
             transmissionMode: PipeTransmissionMode.Byte,
-            options: PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            options: PipeOptions.Asynchronous,
+            inBufferSize: 0,
+            outBufferSize: 0,
+            pipeSecurity: security);
+    }
 
     private void AcquireWindowsSingleton()
     {
@@ -307,6 +315,8 @@ public sealed class IpcServer : IIpcServer
 
     private async Task RunWindowsAcceptLoopAsync(NamedPipeServerStream firstInstance, CancellationToken cancellationToken)
     {
+        System.Diagnostics.Debug.Assert(OperatingSystem.IsWindows());
+
         // First iteration uses the pre-bound instance from StartAsync so the
         // singleton guard already fired synchronously up there.
         var pipe = firstInstance;

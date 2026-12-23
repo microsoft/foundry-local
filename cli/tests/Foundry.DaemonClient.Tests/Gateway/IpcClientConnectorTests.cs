@@ -3,6 +3,9 @@
 
 using System.IO.Pipes;
 using System.Net.Sockets;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json;
 using Foundry.Core.Daemon;
 using Foundry.Core.Daemon.Ipc;
@@ -32,6 +35,33 @@ public class IpcClientConnectorTests
         var result = await connector.TryConnectAsync(address, CancellationToken.None);
 
         Assert.Null(result);
+    }
+
+    [Fact]
+    public async Task TryConnectAsync_Windows_RejectsPipeOwnedByTokenOwnerGroupBeforeHandshake()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var identity = WindowsIdentity.GetCurrent();
+        if (identity.User is not { } user || identity.Owner is not { } owner || owner.Equals(user))
+        {
+            return; // Requires an elevated token whose default owner is a group.
+        }
+
+        var address = SyntheticAddress();
+        using var server = CreateWindowsTestPipe(address.Value, owner);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var accepted = server.WaitForConnectionAsync(deadline.Token);
+        var connector = new IpcClientConnector { ConnectTimeout = TimeSpan.FromSeconds(2) };
+        await using var client = await connector.TryConnectAsync(address, deadline.Token);
+
+        Assert.Null(client);
+        await accepted;
+        var buffer = new byte[1];
+        Assert.Equal(0, await server.ReadAsync(buffer, deadline.Token));
     }
 
     [Fact]
@@ -192,14 +222,9 @@ public class IpcClientConnectorTests
 
     private static async Task<Stream> AcceptOneAsync(DaemonAddress address, ManualResetEventSlim ready, CancellationToken ct)
     {
-        if (address.Kind == DaemonAddress.AddressKind.WindowsNamedPipe)
+        if (OperatingSystem.IsWindows() && address.Kind == DaemonAddress.AddressKind.WindowsNamedPipe)
         {
-            var server = new NamedPipeServerStream(
-                pipeName: address.Value,
-                direction: PipeDirection.InOut,
-                maxNumberOfServerInstances: 1,
-                transmissionMode: PipeTransmissionMode.Byte,
-                options: PipeOptions.Asynchronous);
+            var server = CreateWindowsTestPipe(address.Value);
             ready.Set();
             await server.WaitForConnectionAsync(ct);
             return server;
@@ -228,6 +253,18 @@ public class IpcClientConnectorTests
                 try { File.Delete(address.Value); } catch { /* best-effort */ }
             }
         }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static NamedPipeServerStream CreateWindowsTestPipe(string name, SecurityIdentifier? owner = null)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var user = identity.User!;
+        var security = new PipeSecurity();
+        security.SetOwner(owner ?? user);
+        security.AddAccessRule(new PipeAccessRule(user, PipeAccessRights.FullControl, AccessControlType.Allow));
+        return NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous, 0, 0, security);
     }
 }
 

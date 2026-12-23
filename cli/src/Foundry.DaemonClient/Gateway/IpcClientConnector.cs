@@ -3,6 +3,7 @@
 
 using System.IO.Pipes;
 using System.Net.Sockets;
+using System.Security.Principal;
 using Foundry.Core.Daemon;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Errors;
@@ -125,18 +126,26 @@ internal sealed class IpcClientConnector : IIpcClientConnector
     {
         switch (address.Kind)
         {
-            case DaemonAddress.AddressKind.WindowsNamedPipe:
+            case DaemonAddress.AddressKind.WindowsNamedPipe when OperatingSystem.IsWindows():
             {
                 var pipe = new NamedPipeClientStream(
                     serverName: ".",
                     pipeName: address.Value,
                     direction: PipeDirection.InOut,
-                    options: PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                    options: PipeOptions.Asynchronous,
+                    impersonationLevel: TokenImpersonationLevel.Identification);
                 try
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     timeout.CancelAfter(ConnectTimeout);
                     await pipe.ConnectAsync(timeout.Token).ConfigureAwait(false);
+                    using var identity = WindowsIdentity.GetCurrent();
+                    if (identity.User is not { } user ||
+                        pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner ||
+                        !user.Equals(owner))
+                    {
+                        throw new UnauthorizedAccessException("The daemon pipe is not owned by the current Windows user.");
+                    }
                     return pipe;
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
