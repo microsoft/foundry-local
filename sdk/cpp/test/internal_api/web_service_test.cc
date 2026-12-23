@@ -40,6 +40,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <oatpp/core/data/stream/BufferStream.hpp>
+#include <oatpp/network/virtual_/Socket.hpp>
 #include <oatpp/web/protocol/http/incoming/SimpleBodyDecoder.hpp>
 #include <oatpp/web/protocol/http/utils/CommunicationUtils.hpp>
 
@@ -1803,7 +1804,8 @@ namespace {
 // Use the wire directly: httplib adds Expect to large fixed bodies and closes its own socket on Connection: close.
 // Neither behavior lets us check that the server actually consumes an in-flight upload and closes its side.
 void ExpectRejectedAudio(const std::string& base_url, const std::string& media, size_t size, int status,
-                         bool chunked, bool expect_continue, std::string_view incomplete_body = {}) {
+                         bool chunked, bool expect_continue, std::string_view incomplete_body = {},
+                         std::string_view extra_headers = {}, std::string_view expected_error = {}) {
   SCOPED_TRACE(media + " " + std::to_string(size) + (chunked ? " chunked" : " fixed") +
                (expect_continue ? " Expect" : " no Expect"));
   using Socket = decltype(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
@@ -1827,6 +1829,7 @@ void ExpectRejectedAudio(const std::string& base_url, const std::string& media, 
   std::string headers = "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n"
                         "Content-Type: " + media + "\r\n";
   headers += chunked ? "Transfer-Encoding: chunked\r\n" : "Content-Length: " + std::to_string(size) + "\r\n";
+  headers += extra_headers;
   headers += expect_continue ? "Expect: 100-continue\r\n\r\n" : "\r\n";
   ASSERT_EQ(connection.writeExactSizeDataSimple(headers.data(), headers.size()), headers.size());
   if (!incomplete_body.empty()) {
@@ -1878,8 +1881,10 @@ void ExpectRejectedAudio(const std::string& base_url, const std::string& media, 
   EXPECT_EQ(error.at("error").at("type"), "invalid_request_error");
   const auto message = error.at("error").at("message").get<std::string>();
   const auto* expected = status == 400 ? "boundary" : status == 413 ? "64 MiB" : "multipart/form-data";
-  EXPECT_NE(message.find(incomplete_body.empty() ? expected : "Incomplete HTTP request body"), std::string::npos)
-      << response;
+  if (expected_error.empty()) {
+    expected_error = incomplete_body.empty() ? expected : "Incomplete HTTP request body";
+  }
+  EXPECT_NE(message.find(expected_error), std::string::npos) << response;
 }
 
 }  // namespace
@@ -1897,6 +1902,9 @@ TEST_F(WebServiceTest, AudioTranscriptionRejectsHeadersBeforeContinue) {
   ExpectRejectedAudio(base_url_, "audio/wav", 2 * 1024 * 1024, 415, false, true);
   ExpectRejectedAudio(base_url_, "multipart/form-data", 2 * 1024 * 1024, 400, true, true);
   ExpectRejectedAudio(base_url_, "multipart/form-data; boundary=audio", 66 * 1024 * 1024, 413, false, true);
+  const auto media = "multipart/form-data; boundary=audio";
+  ExpectRejectedAudio(base_url_, media, 12, 400, false, true, {}, "content-length: 13\r\n", "Content-Length");
+  ExpectRejectedAudio(base_url_, media, 0, 400, true, true, {}, "TRANSFER-ENCODING: chunked\r\n", "Transfer-Encoding");
 }
 
 TEST_F(WebServiceTest, AudioTranscriptionClosesExplicitKeepAliveAfterRejection) {
@@ -1913,6 +1921,7 @@ TEST_F(WebServiceTest, AudioTranscriptionRejectsIncompleteHttpBodyAfterClosingBo
   std::ostringstream chunk;
   chunk << std::hex << form.size() << "\r\n" << form << "\r\n";  // Omit the terminal 0 chunk.
   ExpectRejectedAudio(base_url_, media, form.size(), 400, true, false, chunk.str());
+  ExpectRejectedAudio(base_url_, media, form.size(), 400, true, false, chunk.str() + "xyz\r\n\r\n", {}, "chunk");
 }
 
 TEST_F(WebServiceTest, AudioTranscriptionLimitsTotalMultipartBody) {
@@ -3465,13 +3474,121 @@ class AudioHandlerTest : public ::testing::Test {
   void TearDown() override { threads.JoinAll(); }
 
   static std::shared_ptr<HttpRequestHandler::IncomingRequest> MakeRequest(
-      const oatpp::web::protocol::http::Headers& headers, const oatpp::String& body) {
+      const oatpp::web::protocol::http::Headers& headers, const oatpp::String& body,
+      const std::shared_ptr<oatpp::data::stream::IOStream>& connection = nullptr) {
     return HttpRequestHandler::IncomingRequest::createShared(
-        nullptr, {"POST", "/v1/audio/transcriptions", "HTTP/1.1"}, headers,
+        connection, {"POST", "/v1/audio/transcriptions", "HTTP/1.1"}, headers,
         std::make_shared<oatpp::data::stream::BufferInputStream>(body),
         std::make_shared<oatpp::web::protocol::http::incoming::SimpleBodyDecoder>());
   }
 };
+
+TEST_F(AudioHandlerTest, RejectsInvalidChunkFramingAfterCompleteForm) {
+  oatpp::web::protocol::http::Headers headers;
+  headers.put("Content-Type", "multipart/form-data; boundary=audio");
+  headers.put("Transfer-Encoding", "chunked");
+  const std::string form =
+      "--audio\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nunknown-asr\r\n"
+      "--audio\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nbytes\r\n--audio--\r\n";
+  std::ostringstream chunk;
+  chunk << std::hex << form.size() << "\r\n" << form;
+
+  // The same complete form with a valid ending reaches the unknown-model lookup.
+  EXPECT_EQ(handler.handle(MakeRequest(headers, chunk.str() + "\r\n0\r\n\r\n"))->getStatus().code, 404);
+  for (const auto* tail : {"\r\nxyz\r\n\r\n", "\r\n0invalid\r\n\r\n", "\r\n+0\r\n\r\n", "\r\n0;\r\n\r\n",
+                           "\r\n0x0\r\n\r\n", "\r\n0;note=\"unfinished\r\n\r\n", "\r\n0\r\n\r",
+                           "\r\n10000000000000000\r\n", "xx0\r\n\r\n", "\r\n0\n\r\n", "\r\n0\r\nBad trailer\r\n\r\n",
+                           "\r\n0\r\nContent-Length: 1\r\n\r\n", "\r\n0\r\nX-Final: yes\r\n"}) {
+    SCOPED_TRACE(tail);
+    const auto response = handler.handle(MakeRequest(headers, chunk.str() + tail));
+    EXPECT_EQ(response->getStatus().code, 400);
+    EXPECT_EQ(response->getHeaders().get("Connection"), "close");
+  }
+}
+
+TEST_F(AudioHandlerTest, ChunkedJsonConsumesExtensionsAndTrailersButNotTheNextRequest) {
+  oatpp::web::protocol::http::Headers headers;
+  headers.put("Content-Type", "application/json");
+  headers.put("Transfer-Encoding", "Chunked");
+  const json body = {{"model", "unknown-asr"}, {"filename", test::GetTestDataPath("Recording.wav").string()}};
+  const auto text = body.dump();
+  std::ostringstream wire;
+  wire << "1;part=first\r\n" << text.front() << "\r\n" << std::hex << std::uppercase << text.size() - 1
+       << ";note=\"two; parts\"\r\n" << text.substr(1) << "\r\n00;end\r\nX-Final: yes\r\n\r\nGET /status HTTP/1.1\r\n";
+  const auto request = MakeRequest(headers, wire.str());
+  EXPECT_EQ(handler.handle(request)->getStatus().code, 404);
+  char next[3];
+  ASSERT_EQ(request->getBodyStream()->readExactSizeDataSimple(next, sizeof(next)), 3);
+  EXPECT_EQ(std::string_view(next, sizeof(next)), "GET");
+}
+
+TEST_F(AudioHandlerTest, ChunkedBodyBoundsMetadataAndPayloadSeparately) {
+  oatpp::web::protocol::http::Headers headers;
+  headers.put("Content-Type", "application/json");
+  headers.put("Transfer-Encoding", "chunked");
+  const std::string padding(4096, 'x');
+  const std::string extension = "1;tag=" + padding + "\r\n";
+  const std::string trailer = "X-Tag: " + padding + "\r\n";
+  const auto extended = extension + "{\r\n" + extension + "}\r\n0\r\n\r\n";
+  const auto trailers = "2\r\n{}\r\n0\r\n" + trailer + trailer + "\r\n";
+  for (const auto& wire : {extended, trailers}) {
+    const auto response = handler.handle(MakeRequest(headers, wire));
+    EXPECT_EQ(response->getStatus().code, 400);
+    EXPECT_EQ(response->getHeaders().get("Connection"), "close");
+  }
+
+  // Reject a declared over-limit chunk without waiting for its payload.
+  const auto response = handler.handle(MakeRequest(headers, "4000001\r\n"));
+  EXPECT_EQ(response->getStatus().code, 413);
+  EXPECT_EQ(response->getHeaders().get("Connection"), "close");
+}
+
+TEST_F(AudioHandlerTest, RejectsAmbiguousFramingBeforeContinueOrBodyRead) {
+  using oatpp::network::virtual_::Pipe;
+  using oatpp::network::virtual_::Socket;
+  for (const auto& [name, first, other_name, second] : {
+           std::tuple{"content-length", "1", "Content-Length", "2"},
+           std::tuple{"content-length", "0", "Content-Length", "1"},
+           std::tuple{"content-length", "1", "Content-Length", "1, 2"},
+           std::tuple{"content-length", "1", "Content-Length", "1,"},
+           std::tuple{"content-length", "0", "Transfer-Encoding", "chunked"},
+           std::tuple{"transfer-encoding", "chunked", "Transfer-Encoding", "CHUNKED"},
+           std::tuple{"transfer-encoding", "chunked", "Transfer-Encoding", "gzip"},
+           std::tuple{"transfer-encoding", "chunked", "Transfer-Encoding", "gzip, chunked"}}) {
+    SCOPED_TRACE(std::string(name) + ": " + first + " / " + other_name + ": " + second);
+    oatpp::web::protocol::http::Headers headers;
+    headers.put("Content-Type", "application/json");
+    headers.put("Expect", "100-continue");
+    headers.put(name, first);
+    headers.put(other_name, second);
+    const auto output = Pipe::createShared();
+    const auto connection = Socket::createShared(Pipe::createShared(), output);
+    auto request = MakeRequest(headers, "unread", connection);
+    const auto response = handler.handle(request);
+    EXPECT_EQ(response->getStatus().code, 400);
+    EXPECT_EQ(response->getHeaders().get("Connection"), "close");
+    output->close();
+    char byte = 0;
+    EXPECT_LE(output->getReader()->readSimple(&byte, 1), 0) << "Sent 100 Continue";
+    EXPECT_EQ(request->getBodyStream()->readSimple(&byte, 1), 1);
+    EXPECT_EQ(byte, 'u');
+  }
+}
+
+TEST_F(AudioHandlerTest, IdenticalContentLengthsConsumeOneJsonBody) {
+  const json body = {{"model", "unknown-asr"}, {"filename", test::GetTestDataPath("Recording.wav").string()}};
+  const auto text = body.dump();
+  const auto length = std::to_string(text.size());
+  oatpp::web::protocol::http::Headers headers;
+  headers.put("Content-Type", "application/json");
+  headers.put("Content-Length", oatpp::String(length));
+  headers.put("content-length", oatpp::String(length + ", \t0" + length));
+  const auto request = MakeRequest(headers, text + "GET");
+  EXPECT_EQ(handler.handle(request)->getStatus().code, 404);
+  char next[3];
+  ASSERT_EQ(request->getBodyStream()->readExactSizeDataSimple(next, sizeof(next)), 3);
+  EXPECT_EQ(std::string_view(next, sizeof(next)), "GET");
+}
 
 TEST_F(AudioHandlerTest, HeaderRejectionsDoNotConsumeInputOrReuseTheConnection) {
   using Communication = oatpp::web::protocol::http::utils::CommunicationUtils;

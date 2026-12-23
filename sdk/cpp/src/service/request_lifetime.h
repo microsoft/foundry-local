@@ -35,13 +35,16 @@ class HttpRequestLifetime {
 class HttpRequestBody {
  public:
   using Handler = oatpp::web::server::HttpRequestHandler;
-  explicit HttpRequestBody(Handler::IncomingRequest& request) : request_(request) {}
+  explicit HttpRequestBody(Handler::IncomingRequest& request);
 
   void Transfer(oatpp::data::stream::WriteCallback& sink, size_t max_bytes);
   std::shared_ptr<Handler::OutgoingResponse> Reject(std::shared_ptr<Handler::OutgoingResponse> error);
 
  private:
   Handler::IncomingRequest& request_;
+  size_t length_ = 0;
+  bool chunked_ = false;
+  const char* framing_error_ = nullptr;
   bool complete_ = false;
 };
 

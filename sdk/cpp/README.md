@@ -935,6 +935,10 @@ The `file` part can also contain bytes supplied from memory. The server ignores 
 the audio in memory. Requests are limited to 64 MiB including multipart headers and boundaries. Forms accept up
 to 32 parts, including ignored parts, and 16 KiB per text field. Supply each recognized field only once.
 
+For both JSON and multipart requests, send a `Content-Length` or use `Transfer-Encoding: chunked`, never both.
+Repeated or comma-separated lengths are accepted only when every value is a valid decimal for the same byte count.
+Only one `chunked` coding is supported. Invalid framing returns HTTP 400 before model lookup.
+
 Only `response_format=json` (the default) is supported for both request forms. Other values, including `text`
 and `verbose_json`, return HTTP 400. A non-streaming response contains a JSON `text` field. With `stream=true`,
 the server sends JSON text chunks as server-sent events followed by `data: [DONE]`.

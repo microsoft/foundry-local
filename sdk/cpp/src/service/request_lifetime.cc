@@ -8,11 +8,13 @@
 #include "util/string_utils.h"
 
 #include <oatpp/network/tcp/Connection.hpp>
-#include <oatpp/web/protocol/http/encoding/Chunked.hpp>
 
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <optional>
+#include <stdexcept>
+#include <string_view>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -24,43 +26,168 @@
 namespace fl {
 namespace {
 
-// oat++ 1.3.1 also returns FINISHED on premature socket EOF. Only a finish while processing actual input
-// means the decoder consumed the terminal chunk. transfer() itself returns a byte count even on decoder errors.
-class CheckedChunkDecoder final : public oatpp::web::protocol::http::encoding::DecoderChunked {
- public:
-  v_int32 iterate(oatpp::data::buffer::InlineReadData& input, oatpp::data::buffer::InlineReadData& output) override {
-    const auto result = DecoderChunked::iterate(input, output);
-    complete = result == Error::FINISHED && input.currBufferPtr != nullptr;
-    return result;
+constexpr size_t kMaxChunkLine = 8192;
+constexpr size_t kMaxChunkExtensions = 8192;
+constexpr size_t kMaxTrailers = 8192;
+
+void SkipWhitespace(std::string_view& text) {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
+}
+
+// RFC 9112 section 6.3: repeated and combined Content-Length values must all denote the same decimal number.
+bool AddLengths(std::string_view values, std::optional<size_t>& length) {
+  for (;;) {
+    SkipWhitespace(values);
+    size_t bytes = 0;
+    const auto parsed = std::from_chars(values.data(), values.data() + values.size(), bytes);
+    if (parsed.ec != std::errc{} || (length && *length != bytes)) return false;
+    length = bytes;
+    values.remove_prefix(static_cast<size_t>(parsed.ptr - values.data()));
+    SkipWhitespace(values);
+    if (values.empty()) return true;
+    if (values.front() != ',') return false;
+    values.remove_prefix(1);
   }
+}
 
-  bool complete = false;
-};
+bool IsTokenChar(unsigned char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         std::string_view("!#$%&'*+-.^_`|~").find(static_cast<char>(c)) != std::string_view::npos;
+}
 
-class BodySink final : public oatpp::data::stream::WriteCallback {
- public:
-  BodySink(oatpp::data::stream::WriteCallback& sink, size_t limit, size_t length, bool& complete)
-      : sink_(sink), limit_(limit), length_(length), complete_(complete) {}
+bool ConsumeToken(std::string_view& text) {
+  const auto start = text.size();
+  while (!text.empty() && IsTokenChar(text.front())) text.remove_prefix(1);
+  return text.size() != start;
+}
 
-  oatpp::v_io_size write(const void* data, v_buff_size count, oatpp::async::Action& action) override {
-    const auto size = static_cast<size_t>(count);
-    if (size > limit_ - received_) {
-      throw std::length_error("Request body too large");
+bool IsFieldByte(unsigned char c) {
+  return c == '\t' || (c >= ' ' && c != 0x7f);
+}
+
+bool ConsumeExtensionValue(std::string_view& text) {
+  if (!text.starts_with('"')) return ConsumeToken(text);
+  text.remove_prefix(1);
+  while (!text.empty()) {
+    const char c = text.front();
+    text.remove_prefix(1);
+    if (c == '"') return true;
+    if (!IsFieldByte(c)) return false;
+    if (c == '\\') {
+      if (text.empty() || !IsFieldByte(text.front())) return false;
+      text.remove_prefix(1);
+    }
+  }
+  return false;
+}
+
+bool ValidChunkExtensions(std::string_view text) {
+  while (!text.empty()) {
+    SkipWhitespace(text);
+    if (!text.starts_with(';')) return false;
+    text.remove_prefix(1);
+    SkipWhitespace(text);
+    if (!ConsumeToken(text)) return false;
+    if (text.empty()) break;
+    SkipWhitespace(text);
+    if (text.empty()) return false;
+    if (text.front() == '=') {
+      text.remove_prefix(1);
+      SkipWhitespace(text);
+      if (!ConsumeExtensionValue(text)) return false;
+    }
+  }
+  return true;
+}
+
+using InputStream = oatpp::data::stream::InputStream;
+using WriteCallback = oatpp::data::stream::WriteCallback;
+
+void ReadExact(InputStream& stream, char* data, v_buff_size count) {
+  if (stream.readExactSizeDataSimple(data, count) != count) {
+    throw std::invalid_argument("Incomplete HTTP request body");
+  }
+}
+
+// The request stream is already buffered. Read delimiters exactly, leaving any pipelined request in that buffer.
+std::string ReadChunkLine(InputStream& stream, size_t limit) {
+  std::string line;
+  for (;;) {
+    char c;
+    ReadExact(stream, &c, 1);
+    if (c == '\r') {
+      ReadExact(stream, &c, 1);
+      if (c == '\n') return line;
+      throw std::invalid_argument("Invalid HTTP chunk delimiter");
+    }
+    if (line.size() >= limit || !IsFieldByte(c)) {
+      throw std::invalid_argument("Invalid or oversized HTTP chunk line");
+    }
+    line.push_back(c);
+  }
+}
+
+void ReadTrailers(InputStream& stream) {
+  size_t remaining = kMaxTrailers;
+  while (remaining >= 2) {
+    const auto line = ReadChunkLine(stream, remaining - 2);
+    if (line.empty()) return;
+    remaining -= line.size() + 2;
+    std::string_view rest(line);
+    if (!ConsumeToken(rest) || !rest.starts_with(':')) {
+      throw std::invalid_argument("Invalid HTTP chunk trailer");
+    }
+    const auto name = ToLower(line.substr(0, line.size() - rest.size()));
+    if (name == "content-length" || name == "transfer-encoding") {
+      throw std::invalid_argument("Unexpected framing header in HTTP chunk trailer");
+    }
+  }
+  throw std::invalid_argument("Oversized HTTP chunk trailers");
+}
+
+void ReadPayload(InputStream& stream, WriteCallback& sink, size_t bytes, bool* complete = nullptr) {
+  char buffer[8192];
+  while (bytes) {
+    const auto count = static_cast<v_buff_size>((std::min)(bytes, sizeof(buffer)));
+    ReadExact(stream, buffer, count);
+    bytes -= static_cast<size_t>(count);
+    // A field error in the last fixed-length buffer need not close a fully consumed connection.
+    if (complete) *complete = bytes == 0;
+    if (sink.writeExactSizeDataSimple(buffer, count) != count) {
+      throw std::runtime_error("Could not deliver HTTP request data");
+    }
+  }
+}
+
+// oat++ 1.3.1 treats an invalid hex size as zero and premature EOF as FINISHED. Neither ends a valid message.
+void ReadChunked(InputStream& stream, WriteCallback& sink, size_t remaining) {
+  size_t extension_budget = kMaxChunkExtensions;
+  for (;;) {
+    const auto line = ReadChunkLine(stream, kMaxChunkLine);
+    size_t bytes = 0;
+    const auto end = line.data() + line.size();
+    const auto parsed = std::from_chars(line.data(), end, bytes, 16);
+    const std::string_view extensions(parsed.ptr, static_cast<size_t>(end - parsed.ptr));
+    if (parsed.ec != std::errc{} || extensions.size() > extension_budget || !ValidChunkExtensions(extensions)) {
+      throw std::invalid_argument("Invalid HTTP chunk size or extension");
     }
 
-    received_ += size;
-    // A parser may reject a field in the final fixed-size buffer. We have already read those bytes.
-    complete_ = received_ == length_;
-    return sink_.write(data, count, action);
-  }
+    extension_budget -= extensions.size();
+    if (!bytes) {
+      ReadTrailers(stream);
+      return;
+    }
 
- private:
-  oatpp::data::stream::WriteCallback& sink_;
-  size_t limit_;
-  size_t length_;
-  bool& complete_;
-  size_t received_ = 0;
-};
+    if (bytes > remaining) throw std::length_error("Request body too large");
+    remaining -= bytes;
+    ReadPayload(stream, sink, bytes);
+    char delimiter[2];
+    ReadExact(stream, delimiter, sizeof(delimiter));
+    if (delimiter[0] != '\r' || delimiter[1] != '\n') {
+      throw std::invalid_argument("Invalid HTTP chunk delimiter");
+    }
+  }
+}
 
 // The synchronous worker releases the response after send(). Half-close only then, so an in-flight upload
 // cannot reset the connection before the peer sees the error (RFC 9112 section 9.6).
@@ -133,29 +260,40 @@ class SharedHostHandler final : public HttpRequestHandler {
 
 }  // namespace
 
-void HttpRequestBody::Transfer(oatpp::data::stream::WriteCallback& sink, size_t max_bytes) {
-  const auto length = request_.getHeader("Content-Length");
-  const auto encoding = request_.getHeader("Transfer-Encoding");
-  if (request_.getHeader("Content-Encoding") || (encoding && (length || ToLower(Trim(*encoding)) != "chunked"))) {
-    throw std::invalid_argument("Unsupported or conflicting HTTP body framing");
+HttpRequestBody::HttpRequestBody(Handler::IncomingRequest& request) : request_(request) {
+  std::optional<size_t> length;
+  for (const auto& [name, value] : request.getHeaders().getAll()) {
+    if (name == "Content-Length") {
+      if (!AddLengths(value.std_str(), length)) {
+        framing_error_ = "Invalid or conflicting Content-Length";
+        return;
+      }
+    } else if (name == "Transfer-Encoding") {
+      // Only a single chunked coding is supported, never a chain or a second copy.
+      if (chunked_ || ToLower(Trim(value.std_str())) != "chunked") {
+        framing_error_ = "Unsupported or repeated Transfer-Encoding";
+        return;
+      }
+      chunked_ = true;
+    } else if (name == "Content-Encoding") {
+      framing_error_ = "Unsupported Content-Encoding";
+      return;
+    }
   }
 
-  size_t bytes = 0;
-  if (length) {
-    const auto end = length->data() + length->size();
-    const auto parsed = std::from_chars(length->data(), end, bytes);
-    if (parsed.ec != std::errc{} || parsed.ptr != end) {
-      throw std::invalid_argument("Invalid Content-Length");
-    }
-    if (bytes > max_bytes) {
-      throw std::length_error("Request body too large");
-    }
-  }
-
-  if (!encoding && !bytes) {
-    complete_ = true;
+  if (length && chunked_) {
+    framing_error_ = "Conflicting Content-Length and Transfer-Encoding";
     return;
   }
+
+  length_ = length.value_or(0);
+  complete_ = !chunked_ && !length_;
+}
+
+void HttpRequestBody::Transfer(WriteCallback& sink, size_t max_bytes) {
+  if (framing_error_) throw std::invalid_argument(framing_error_);
+  if (length_ > max_bytes) throw std::length_error("Request body too large");
+  if (complete_) return;
 
   // Keep header-only rejections ahead of 100 Continue, just like SimpleBodyDecoder.
   const auto expect = request_.getHeader("Expect");
@@ -168,26 +306,18 @@ void HttpRequestBody::Transfer(oatpp::data::stream::WriteCallback& sink, size_t 
     }
   }
 
-  char buffer[8192];
   const auto stream = request_.getBodyStream();
-  BodySink bounded(sink, max_bytes, bytes, complete_);
-  if (encoding) {
-    CheckedChunkDecoder decoder;
-    oatpp::data::stream::transfer(stream, &bounded, 0, buffer, sizeof(buffer), &decoder);
-    complete_ = decoder.complete;
+  if (chunked_) {
+    ReadChunked(*stream, sink, max_bytes);
+    complete_ = true;
   } else {
-    oatpp::data::stream::transfer(stream, &bounded, static_cast<oatpp::v_io_size>(bytes), buffer, sizeof(buffer));
-  }
-
-  if (!complete_) {
-    throw std::invalid_argument("Incomplete HTTP request body");
+    ReadPayload(*stream, sink, length_, &complete_);
   }
 }
 
 std::shared_ptr<HttpRequestHandler::OutgoingResponse> HttpRequestBody::Reject(
     std::shared_ptr<HttpRequestHandler::OutgoingResponse> error) {
-  const auto length = request_.getHeader("Content-Length");
-  if (complete_ || (!request_.getHeader("Transfer-Encoding") && (!length || *length == "0"))) {
+  if (complete_) {
     return error;
   }
 
