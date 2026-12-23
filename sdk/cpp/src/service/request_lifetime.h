@@ -31,6 +31,23 @@ class HttpRequestLifetime {
 };
 
 #ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
+// Synchronous request body with HTTP framing completion tracked independently of payload validation.
+class HttpRequestBody {
+ public:
+  using Handler = oatpp::web::server::HttpRequestHandler;
+  explicit HttpRequestBody(Handler::IncomingRequest& request);
+
+  void Transfer(oatpp::data::stream::WriteCallback& sink, size_t max_bytes);
+  std::shared_ptr<Handler::OutgoingResponse> Reject(std::shared_ptr<Handler::OutgoingResponse> error);
+
+ private:
+  Handler::IncomingRequest& request_;
+  size_t length_ = 0;
+  bool chunked_ = false;
+  const char* framing_error_ = nullptr;
+  bool complete_ = false;
+};
+
 std::shared_ptr<oatpp::web::server::HttpRequestHandler> WithSharedHostAdmission(
     std::shared_ptr<oatpp::web::server::HttpRequestHandler> handler, std::shared_ptr<hosting::HostLifetime> lifetime);
 #endif
