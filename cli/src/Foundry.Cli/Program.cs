@@ -335,7 +335,8 @@ public static class Program
 
         serviceCollection.AddSingleton<IEnvironmentReader>(ProcessEnvironmentReader.Instance);
         serviceCollection.AddSingleton<IConfigPathProvider, DefaultConfigPathProvider>();
-        serviceCollection.AddSingleton<IConfigService, ConfigService>();
+        serviceCollection.AddSingleton<IConfigService>(sp => new ConfigService(
+            sp.GetRequiredService<IConfigPathProvider>(), message => ConsoleErrorProxy.Instance.WriteLine($"Warning: {message}")));
         serviceCollection.AddSingleton<IConfigResolver, ConfigResolver>();
         serviceCollection.AddSingleton<IVersionService>(_ => new VersionService(typeof(Program).Assembly));
         serviceCollection.AddSingleton<LocalIndexService>();

@@ -22,7 +22,7 @@ internal sealed class DefaultProcessRunner : IProcessRunner
 
         var startInfo = new ProcessStartInfo
         {
-            FileName = fileName,
+            FileName = ResolveExecutable(fileName, Environment.GetEnvironmentVariable("PATH")),
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             RedirectStandardInput = stdin is not null,
@@ -100,7 +100,7 @@ internal sealed class DefaultProcessRunner : IProcessRunner
 
         var startInfo = new ProcessStartInfo
         {
-            FileName = fileName,
+            FileName = useShellExecute ? fileName : ResolveExecutable(fileName, Environment.GetEnvironmentVariable("PATH")),
             UseShellExecute = useShellExecute,
             CreateNoWindow = !useShellExecute,
         };
@@ -112,5 +112,56 @@ internal sealed class DefaultProcessRunner : IProcessRunner
         using var _ = System.Diagnostics.Process.Start(startInfo)
             ?? throw new InvalidOperationException(
                 $"Failed to start process '{fileName}'.");
+    }
+
+    internal static string ResolveExecutable(string fileName, string? searchPath)
+    {
+        if (Path.IsPathFullyQualified(fileName))
+        {
+            return fileName;
+        }
+
+        var systemPath = OperatingSystem.IsWindows()
+            ? fileName switch
+            {
+                "powershell.exe" => Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", fileName),
+                "clip.exe" => Path.Combine(Environment.SystemDirectory, fileName),
+                "explorer.exe" => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), fileName),
+                _ => null,
+            }
+            : OperatingSystem.IsMacOS()
+                ? fileName switch
+                {
+                    "pbcopy" or "pbpaste" or "open" or "vm_stat" => Path.Combine("/usr/bin", fileName),
+                    "sysctl" or "system_profiler" => Path.Combine("/usr/sbin", fileName),
+                    _ => null,
+                }
+                : null;
+        if (systemPath is not null)
+        {
+            return systemPath;
+        }
+
+        if (fileName.Length > 0 && fileName == Path.GetFileName(fileName) && searchPath is not null)
+        {
+            var cwd = Path.TrimEndingDirectorySeparator(Environment.CurrentDirectory);
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            foreach (var directory in searchPath.Split(Path.PathSeparator))
+            {
+                if (!Path.IsPathFullyQualified(directory) ||
+                    string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)), cwd, comparison))
+                {
+                    continue;
+                }
+
+                var candidate = Path.Combine(directory, fileName);
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        throw new FileNotFoundException($"Helper executable '{fileName}' was not found.", fileName);
     }
 }

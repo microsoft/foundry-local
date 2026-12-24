@@ -738,6 +738,7 @@ foundry cache cd D:\Models\Foundry --force
 ### `foundry cache remove [model]`
 
 Remove one cached model, or all cached Public Catalog models when no model is supplied. Bulk removal excludes local registrations and preserves their assets. Use `foundry model unregister <model>` to remove a local registration.
+With `--output json`, bulk removal requires `--force`.
 
 Aliases: `foundry cache rm`, `foundry cache clear`
 
@@ -784,6 +785,7 @@ Supported keys are `port`, `cache-directory`, and `idle-timeout-minutes`.
 ### `foundry config reset [key]`
 
 Reset one configuration key, or all keys when `key` is omitted.
+With `--output json`, resetting all keys requires `--force`.
 
 ```bash
 foundry config reset port

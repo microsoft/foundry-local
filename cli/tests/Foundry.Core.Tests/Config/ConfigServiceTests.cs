@@ -81,32 +81,29 @@ public class ConfigServiceTests : IDisposable
 
         Assert.NotNull(warning);
         Assert.Contains("malformed", warning);
-        Assert.Contains("reset to defaults", warning);
+        Assert.Contains("without modifying", warning);
         Assert.Null(config.ServerPort);
-        Assert.Equal("{}", File.ReadAllText(_paths.ConfigFilePath).Trim());
+        Assert.Equal("{not valid json", File.ReadAllText(_paths.ConfigFilePath));
+        Assert.Single(Directory.GetFiles(_tempDir));
     }
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void Load_CorruptFile_DoesNotThrow_WhenWriteBackFails()
+    public void Reset_PreservesMalformedFileBeforeReplacingIt()
     {
         Directory.CreateDirectory(_tempDir);
         File.WriteAllText(_paths.ConfigFilePath, "{not valid json");
 
-        // Hold a reader lock that allows concurrent reads but blocks the
-        // write-back, so Save() inside the corrupt-file handler fails.
-        using var reader = new FileStream(
-            _paths.ConfigFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-
         var warnings = new List<string>();
         var service = new ConfigService(_paths, onCorruptFile: warnings.Add);
 
-        var config = service.Load();
+        service.Reset();
 
-        Assert.Null(config.ServerPort);
-        Assert.Equal(2, warnings.Count);
-        Assert.Contains("malformed", warnings[0]);
-        Assert.Contains("could not be written back", warnings[1]);
+        var backup = Assert.Single(Directory.GetFiles(_tempDir, "config.json.*.bad"));
+        Assert.Equal("{not valid json", File.ReadAllText(backup));
+        Assert.Equal("{}", File.ReadAllText(_paths.ConfigFilePath).Trim());
+        Assert.Contains(backup, Assert.Single(warnings));
+        Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
     }
 
     [Fact]

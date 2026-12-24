@@ -25,9 +25,8 @@ internal interface IProcessRunner
     /// <returns>
     /// A <see cref="ProcessRunResult"/> describing exit code, stdout and stderr.
     /// </returns>
-    /// <exception cref="System.ComponentModel.Win32Exception">
-    /// Thrown when <paramref name="fileName"/> cannot be located or started.
-    /// </exception>
+    /// <exception cref="FileNotFoundException">The helper could not be resolved.</exception>
+    /// <exception cref="System.ComponentModel.Win32Exception">The resolved helper could not be started.</exception>
     ProcessRunResult Run(
         string fileName,
         IReadOnlyList<string> arguments,
@@ -50,10 +49,9 @@ internal interface IProcessRunner
     /// fire-and-forget side effects like opening the browser or file explorer.
     /// </summary>
     /// <param name="useShellExecute">
-    /// When <c>true</c>, lets the OS resolve the handler (e.g. so <c>xdg-open</c> /
-    /// <c>open</c> behaves like a double click). Required for opening URLs without a
-    /// fully-qualified browser path.
+    /// When <c>true</c>, lets the OS resolve the handler for a target such as a URL.
     /// </param>
+    /// <exception cref="FileNotFoundException">Direct launch could not resolve the helper.</exception>
     void Start(
         string fileName,
         IReadOnlyList<string> arguments,

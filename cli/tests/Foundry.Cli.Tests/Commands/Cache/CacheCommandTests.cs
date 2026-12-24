@@ -354,6 +354,18 @@ public sealed class CacheCommandTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task CacheRemove_JsonWithoutTargetOrForce_LeavesCacheUntouched()
+    {
+        var catalog = Catalog([Item("a", DeviceKind.Cpu, 100), Item("b", DeviceKind.Gpu, 200)]);
+
+        var (exit, _, _, _) = await InvokeAsync(["--output", "json", "cache", "remove"], catalog);
+
+        Assert.Equal(2, exit);
+        await catalog.DidNotReceive().RemoveFromCacheAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task CacheRemove_Json_WhenNothingCached_UsesMutationEnvelope()
     {
         var catalog = Catalog([]);

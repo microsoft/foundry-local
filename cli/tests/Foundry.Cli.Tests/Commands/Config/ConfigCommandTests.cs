@@ -87,6 +87,20 @@ public sealed class ConfigCommandTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task ConfigReset_JsonWithoutKeyOrForce_PreservesConfig()
+    {
+        var server = Substitute.For<IServerService>();
+        var (_, _, _, config) = await InvokeAsync(["config", "set", "port", "5500", "--force"]);
+
+        var (exit, _, _, _) = await InvokeAsync(["--output", "json", "config", "reset"], server, config);
+
+        Assert.Equal(2, exit);
+        Assert.Equal(5500, config.Load().ServerPort);
+        await server.DidNotReceive().StopAsync(Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task ConfigReset_CacheDirectory_Force_StopsServer()
     {
         var cache = Path.Combine(_tempDir, "models");

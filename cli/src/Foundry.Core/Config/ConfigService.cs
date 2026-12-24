@@ -59,28 +59,12 @@ public sealed class ConfigService : IConfigService
                 _cachedConfig = loaded.Clone();
                 return loaded.Clone();
             }
-            catch (JsonException ex)
+            catch (JsonException)
             {
                 _onCorruptFile?.Invoke(
-                    $"Config file at '{_paths.ConfigFilePath}' is malformed and will be reset to defaults: {ex.Message}");
-
-                var defaults = new FoundryConfig();
-                _cachedConfig = defaults.Clone();
-
-                // Reset-on-disk is best-effort: Load() must not throw on parse failures
-                // (commands like --help/--version need to keep working), so we swallow
-                // any write-back errors after surfacing them through the warning callback.
-                try
-                {
-                    Save(defaults);
-                }
-                catch (FoundryException writeEx)
-                {
-                    _onCorruptFile?.Invoke(
-                        $"Config file at '{_paths.ConfigFilePath}' is malformed and defaults could not be written back: {writeEx.Message}");
-                }
-
-                return defaults.Clone();
+                    $"Config file at '{_paths.ConfigFilePath}' is malformed. Using defaults without modifying the file.");
+                _cachedConfig = new FoundryConfig();
+                return _cachedConfig.Clone();
             }
             catch (IOException ex)
             {
@@ -108,11 +92,35 @@ public sealed class ConfigService : IConfigService
 
         lock (_gate)
         {
+            var path = _paths.ConfigFilePath;
+            var temporary = $"{path}.{Guid.NewGuid():N}.tmp";
             try
             {
                 Directory.CreateDirectory(_paths.ConfigDirectory);
-                using var stream = File.Create(_paths.ConfigFilePath);
-                JsonSerializer.Serialize(stream, config, FoundryConfigJsonContext.Default.FoundryConfig);
+                var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+                if (!OperatingSystem.IsWindows())
+                {
+                    options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                }
+                using (var stream = new FileStream(temporary, options))
+                {
+                    JsonSerializer.Serialize(stream, config, FoundryConfigJsonContext.Default.FoundryConfig);
+                    stream.Flush(flushToDisk: true);
+                }
+
+                if (File.Exists(path))
+                {
+                    var backup = IsMalformed(path) ? $"{path}.{Guid.NewGuid():N}.bad" : null;
+                    File.Replace(temporary, path, backup);
+                    if (backup is not null)
+                    {
+                        _onCorruptFile?.Invoke($"Preserved the malformed config file at '{backup}'.");
+                    }
+                }
+                else
+                {
+                    File.Move(temporary, path);
+                }
                 _cachedConfig = config.Clone();
             }
             catch (UnauthorizedAccessException ex)
@@ -130,6 +138,26 @@ public sealed class ConfigService : IConfigService
                     hint: "Ensure the .foundry directory is writable and not full.",
                     innerException: ex);
             }
+            finally
+            {
+                try { File.Delete(temporary); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    private static bool IsMalformed(string path)
+    {
+        using var stream = File.OpenRead(path);
+        try
+        {
+            JsonSerializer.Deserialize(stream, FoundryConfigJsonContext.Default.FoundryConfig);
+            return false;
+        }
+        catch (JsonException)
+        {
+            return true;
         }
     }
 

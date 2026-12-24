@@ -196,6 +196,11 @@ internal static class ConfigCommandTree
         var key = rawKey is null ? null : NormalizeKey(rawKey);
         var force = parseResult.GetValue(forceOption);
 
+        if (outputMode == OutputMode.Json && key is null && !force)
+        {
+            throw new FoundryException(ErrorCode.InvalidArgument, "Resetting all configuration values in JSON mode requires --force.");
+        }
+
         await using var sp = serviceFactory(outputMode);
         var config = sp.GetRequiredService<IConfigService>();
         var prompts = sp.GetRequiredService<IPromptService>();

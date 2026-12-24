@@ -56,8 +56,9 @@ runs:
             if ($trx) {
               $counts = $xml.TestRun.ResultSummary.Counters
               $passed = [int]$counts.passed
-              $skipped = [int]$counts.notExecuted
-              $failed = [int]$counts.total - $passed - $skipped
+              $executed = [int]$counts.executed
+              $skipped = [int]$counts.total - $executed
+              $failed = $executed - $passed
             } else {
               $cases = $xml.SelectNodes('//testcase[not(@status="notrun")]')
               $failed = $xml.SelectNodes('//testcase[failure or error]').Count

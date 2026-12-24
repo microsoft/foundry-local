@@ -408,6 +408,11 @@ internal static class CacheCommandTree
         var requested = parseResult.GetValue(modelArgument);
         var force = parseResult.GetValue(forceOption);
 
+        if (outputMode == OutputMode.Json && string.IsNullOrWhiteSpace(requested) && !force)
+        {
+            throw new FoundryException(ErrorCode.InvalidArgument, "Removing all cached models in JSON mode requires --force.");
+        }
+
         await using var sp = serviceFactory(outputMode);
         var catalog = sp.GetRequiredService<IModelCatalogService>();
         var prompts = sp.GetRequiredService<IPromptService>();
