@@ -65,9 +65,10 @@ jobs:
             echo
             printf '**Platform matrix:** %s\n\n' "$MATRIX_RESULT"
             echo 'Linux and Windows (x64 and ARM64), macOS (ARM64).'
-            echo 'Open the SDK job summaries for test reports and native runtime downloads.'
+            echo 'Open the SDK and CLI job summaries for test reports and native runtime downloads.'
             echo
             echo 'C/C++, C#, Python, JavaScript, and Rust run against pinned public catalog fixtures.'
+            echo 'CLI jobs require the matching native runtime artifact from this run. If it is unavailable, the CLI job is skipped.'
             echo 'Ranking and decision integration tests run on Linux x64 (C/C++, C#, JavaScript, Rust) and Windows x64 (Python).'
           } >> "$GITHUB_STEP_SUMMARY"
           test "$MATRIX_RESULT" = success

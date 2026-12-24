@@ -149,6 +149,7 @@ C developers can use the [C API guide](sdk/cpp/README.md#c-api) and [public C he
 ## 🖥️ CLI
 
 The Foundry Local CLI lets you explore models and experiment interactively.
+See [the CLI source and build instructions](cli/README.md) to develop it alongside the SDK.
 
 **Install (public preview):**
 
@@ -209,6 +210,6 @@ Foundry Local supports Windows, macOS (Apple silicon), and Linux.
 ## ⚖️ License
 
 Foundry Local SDK is licensed under the MIT license. For more details, see the [LICENSE](LICENSE) file.
-Foundry Local CLI is licensed under the Microsoft Software License Terms. For more details, read the [LICENSE](LICENSE) file.
+Foundry Local CLI source is licensed under the [MIT license](cli/LICENSE). Microsoft's published CLI preview binaries are subject to the [Microsoft Software License Terms](LICENSE).
 
 Individual models made available for use with Foundry Local are subject to the each model's license terms, notices, and use restrictions. Refer to the model's documentation or download/listing page for the applicable terms before using or redistributing a model.

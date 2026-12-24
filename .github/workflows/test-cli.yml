@@ -1,0 +1,48 @@
+name: Test CLI
+
+on:
+  workflow_call:
+    inputs:
+      rid:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+
+jobs:
+  test:
+    name: CLI tests
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/native
+        id: native
+        with:
+          rid: ${{ inputs.rid }}
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          architecture: ${{ endsWith(inputs.rid, '-arm64') && 'arm64' || 'x64' }}
+          global-json-file: cli/global.json
+
+      - name: Run CLI tests against this run's SDK
+        shell: pwsh
+        env:
+          RID: ${{ inputs.rid }}
+          NATIVE_DIR: ${{ steps.native.outputs.path }}
+        run: ./cli/tests/test-checkout-sdk.ps1 -Rid $env:RID -NativeDir $env:NATIVE_DIR
+
+      - name: Upload CLI test reports
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/test-report
+        with:
+          sdk: cli
+          title: CLI
+          rid: ${{ inputs.rid }}
+          path: cli/TestResults
+          format: trx
