@@ -70,6 +70,8 @@ foreach ($suite in Get-ChildItem tests -Directory -Filter 'Foundry.*.Tests') {
         } else {
             '(Category=E2E&FullyQualifiedName!~WindowsConsoleCtrlCRecoveryE2ETests)|FullyQualifiedName~SdkLifecycleIntegrationTests'
         }
+    } elseif ($name -eq 'Foundry.Core.Tests') {
+        'Category=Unit|FullyQualifiedName~IndexSourcesTests'
     } else {
         'Category=Unit'
     }
