@@ -166,6 +166,9 @@ public static class Program
             // and renders. Without this flag, System.CommandLine would print its
             // own (often raw) stack trace before we get a chance.
             EnableDefaultExceptionHandler = false,
+            // Positional arguments can contain user text, not response files or option bundles.
+            ResponseFileTokenReplacer = null,
+            EnablePosixBundling = false,
             // Enables System.CommandLine's SIGINT/SIGTERM handler, which links
             // process termination to the token supplied to async command actions.
             ProcessTerminationTimeout = TimeSpan.FromSeconds(5),

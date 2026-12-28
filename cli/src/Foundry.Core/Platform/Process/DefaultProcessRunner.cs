@@ -3,14 +3,17 @@
 
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace Foundry.Core.Platform.Process;
 
 /// <summary>
 /// Production <see cref="IProcessRunner"/> backed by <see cref="System.Diagnostics.Process"/>.
 /// </summary>
-internal sealed class DefaultProcessRunner : IProcessRunner
+internal sealed partial class DefaultProcessRunner : IProcessRunner
 {
+    private const int ExecuteAccess = 1;
+
     public ProcessRunResult Run(
         string fileName,
         IReadOnlyList<string> arguments,
@@ -155,7 +158,7 @@ internal sealed class DefaultProcessRunner : IProcessRunner
                 }
 
                 var candidate = Path.Combine(directory, fileName);
-                if (File.Exists(candidate))
+                if (File.Exists(candidate) && CanExecute(candidate))
                 {
                     return candidate;
                 }
@@ -164,4 +167,14 @@ internal sealed class DefaultProcessRunner : IProcessRunner
 
         throw new FileNotFoundException($"Helper executable '{fileName}' was not found.", fileName);
     }
+
+    private static bool CanExecute(string path) =>
+        OperatingSystem.IsWindows() ||
+        (OperatingSystem.IsMacOS() ? MacAccess(path, ExecuteAccess) : UnixAccess(path, ExecuteAccess)) == 0;
+
+    [LibraryImport("libc", EntryPoint = "access", StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int UnixAccess(string path, int mode);
+
+    [LibraryImport("/usr/lib/libSystem.B.dylib", EntryPoint = "access", StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int MacAccess(string path, int mode);
 }

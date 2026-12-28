@@ -72,6 +72,10 @@ Response:
 
 `complete` automatically ensures the model is cached and loaded before requesting completion.
 
+Pass short options separately: write `-v -s` instead of `-vs`, and `-m 128` instead of `-m128`.
+Arguments starting with `@` are passed literally, not expanded as response files.
+For literal text starting with a hyphen, put it after the `--` option terminator.
+
 ## Embeddings
 
 Use `embed` for local vector generation without managing HTTP request formats:

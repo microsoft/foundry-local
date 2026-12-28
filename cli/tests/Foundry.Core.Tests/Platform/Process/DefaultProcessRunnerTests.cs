@@ -24,16 +24,44 @@ public class DefaultProcessRunnerTests
     [Trait("Category", "Unit")]
     public void ResolveExecutable_IgnoresRelativePathsAndTheWorkingDirectory()
     {
-        var file = Path.GetFileName(typeof(DefaultProcessRunnerTests).Assembly.Location);
-        var directory = Path.GetDirectoryName(typeof(DefaultProcessRunnerTests).Assembly.Location)!;
+        var executable = Environment.ProcessPath!;
+        var file = Path.GetFileName(executable);
+        var directory = Path.GetDirectoryName(executable)!;
         var relative = Path.GetRelativePath(Environment.CurrentDirectory, directory);
-        var unsafePath = string.Join(Path.PathSeparator, "", ".", Environment.CurrentDirectory, relative);
+        var unsafePath = string.Join(Path.PathSeparator, "", ".", Environment.CurrentDirectory,
+            Path.IsPathFullyQualified(relative) ? "" : relative);
 
         Assert.Throws<FileNotFoundException>(() => DefaultProcessRunner.ResolveExecutable(file, unsafePath));
         if (relative != ".")
         {
-            Assert.Equal(Path.Combine(directory, file),
+            Assert.Equal(executable,
                 DefaultProcessRunner.ResolveExecutable(file, unsafePath + Path.PathSeparator + directory));
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void ResolveExecutable_SkipsUnixFileWithoutExecutePermission()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var directory = Directory.CreateTempSubdirectory("foundry-executable-");
+        try
+        {
+            var file = Path.GetFileName(Environment.ProcessPath)!;
+            var nonExecutable = Path.Combine(directory.FullName, file);
+            File.WriteAllText(nonExecutable, "");
+            File.SetUnixFileMode(nonExecutable, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            var searchPath = directory.FullName + Path.PathSeparator + Path.GetDirectoryName(Environment.ProcessPath);
+
+            Assert.Equal(Environment.ProcessPath, DefaultProcessRunner.ResolveExecutable(file, searchPath));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
         }
     }
 }

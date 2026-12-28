@@ -162,6 +162,33 @@ public sealed class IndexSourcesTests
         }
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task Read_GitUnavailableOnAbsolutePath_ReportsInstallHint()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "foundry-index-git-" + Guid.NewGuid().ToString("N"));
+        var previousPath = Environment.GetEnvironmentVariable("PATH");
+        try
+        {
+            Directory.CreateDirectory(root);
+            await GitAsync(root, ["init", "--quiet"]);
+            await File.WriteAllTextAsync(Path.Combine(root, "document.md"), "document");
+            Environment.SetEnvironmentVariable("PATH", "." + Path.PathSeparator + root);
+
+            var error = await Assert.ThrowsAsync<FoundryException>(() =>
+                IndexSources.ReadAsync(root, directory: true));
+
+            Assert.Equal(ErrorCode.FileIoError, error.ErrorCode);
+            Assert.IsType<FileNotFoundException>(error.InnerException);
+            Assert.Contains("Install Git", error.Hint);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", previousPath);
+            DeleteRepository(root);
+        }
+    }
+
     private static async Task GitAsync(
         string root, string[] arguments, CancellationToken cancellationToken = default)
     {

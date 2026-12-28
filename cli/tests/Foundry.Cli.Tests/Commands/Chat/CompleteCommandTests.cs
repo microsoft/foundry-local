@@ -42,8 +42,10 @@ public class CompleteCommandTests
         Assert.EndsWith("partial\n", console.Output.Replace("\r\n", "\n", StringComparison.Ordinal));
     }
 
-    [Fact]
-    public async Task Complete_KnownAlias_ResolvesAndStreamsResponse()
+    [Theory]
+    [InlineData("say hi")]
+    [InlineData("@media queries in CSS")]
+    public async Task Complete_KnownAlias_ResolvesAndStreamsResponse(string prompt)
     {
         var catalog = Substitute.For<IModelCatalogService>();
         catalog.GetAsync("phi-4-mini", Arg.Any<CancellationToken>())
@@ -55,12 +57,12 @@ public class CompleteCommandTests
             .Returns(session);
 
         var (exitCode, console, _) = await InvokeAsync(catalog, chat,
-            new[] { "complete", "phi-4-mini", "say hi" });
+            new[] { "complete", "phi-4-mini", prompt });
 
         Assert.Equal(0, exitCode);
         Assert.Single(session.Calls);
         // User prompt forwarded.
-        Assert.Equal("say hi", session.Calls[0].Messages[^1].Content);
+        Assert.Equal(prompt, session.Calls[0].Messages[^1].Content);
         await catalog.Received(1).LoadAsync("phi-4-mini-id", Arg.Any<CancellationToken>());
     }
 

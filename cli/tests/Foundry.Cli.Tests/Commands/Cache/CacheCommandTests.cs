@@ -380,6 +380,24 @@ public sealed class CacheCommandTests : IDisposable
         await catalog.DidNotReceive().RemoveFromCacheAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
     }
 
+    [Theory]
+    [Trait("Category", "Unit")]
+    [InlineData("text", "")]
+    [InlineData("text", " ")]
+    [InlineData("json", "")]
+    [InlineData("json", " ")]
+    public async Task CacheRemove_ExplicitBlankTargetWithForce_LeavesCacheUntouched(string output, string target)
+    {
+        var catalog = Catalog([Item("a", DeviceKind.Cpu, 100)]);
+
+        var (exit, console, writer, _) =
+            await InvokeAsync(["--output", output, "cache", "remove", target, "--force"], catalog);
+
+        Assert.Equal(2, exit);
+        Assert.Contains("Model name cannot be empty.", writer.ToString() + console.Output);
+        await catalog.DidNotReceive().RemoveFromCacheAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
     [Fact]
     [Trait("Category", "Unit")]
     public async Task CacheRemove_NotCachedModel_ReturnsInvalidArgument()

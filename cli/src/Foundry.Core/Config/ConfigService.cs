@@ -2,8 +2,10 @@
 // Licensed under the MIT License.
 
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Foundry.Core.Errors;
+using Microsoft.Win32.SafeHandles;
 
 namespace Foundry.Core.Config;
 
@@ -12,7 +14,7 @@ namespace Foundry.Core.Config;
 /// document at <see cref="IConfigPathProvider.ConfigFilePath"/> using the
 /// AOT-safe source-generated <see cref="FoundryConfigJsonContext"/>.
 /// </summary>
-public sealed class ConfigService : IConfigService
+public sealed partial class ConfigService : IConfigService
 {
     private readonly IConfigPathProvider _paths;
     private readonly Action<string>? _onCorruptFile;
@@ -93,10 +95,25 @@ public sealed class ConfigService : IConfigService
         lock (_gate)
         {
             var path = _paths.ConfigFilePath;
-            var temporary = $"{path}.{Guid.NewGuid():N}.tmp";
+            string? temporary = null;
             try
             {
                 Directory.CreateDirectory(_paths.ConfigDirectory);
+                var file = new FileInfo(path);
+                var sidecarPrefix = path;
+                if (file.LinkTarget is not null)
+                {
+                    path = OperatingSystem.IsWindows()
+                        ? ResolveWindowsTarget(file.FullName)
+                        : ResolveUnixTarget(file.FullName);
+                    if (Directory.Exists(path))
+                    {
+                        throw new IOException("The config link must target a file, not a directory.");
+                    }
+                    sidecarPrefix = Path.Combine(Path.GetDirectoryName(path)!, file.Name);
+                }
+
+                temporary = $"{sidecarPrefix}.{Guid.NewGuid():N}.tmp";
                 var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
                 if (!OperatingSystem.IsWindows())
                 {
@@ -110,7 +127,7 @@ public sealed class ConfigService : IConfigService
 
                 if (File.Exists(path))
                 {
-                    var backup = IsMalformed(path) ? $"{path}.{Guid.NewGuid():N}.bad" : null;
+                    var backup = IsMalformed(path) ? $"{sidecarPrefix}.{Guid.NewGuid():N}.bad" : null;
                     File.Replace(temporary, path, backup);
                     if (backup is not null)
                     {
@@ -140,11 +157,95 @@ public sealed class ConfigService : IConfigService
             }
             finally
             {
-                try { File.Delete(temporary); }
+                try { if (temporary is not null) File.Delete(temporary); }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
             }
         }
+    }
+
+    private static unsafe string ResolveWindowsTarget(string path)
+    {
+        // Resolve the opened file, not a lexical link walk, and retain the extended UNC prefix.
+        using var handle = File.OpenHandle(path, share: FileShare.ReadWrite | FileShare.Delete);
+        var buffer = new char[512];
+        while (true)
+        {
+            uint length;
+            fixed (char* name = buffer)
+            {
+                length = GetFinalPathNameByHandle(handle, name, (uint)buffer.Length, 0);
+            }
+            if (length == 0)
+            {
+                var error = Marshal.GetLastPInvokeError();
+                if (error == 5)
+                {
+                    throw new UnauthorizedAccessException("Access denied resolving the config link target.");
+                }
+                throw new IOException($"Could not resolve the config link target (Windows error {error}).");
+            }
+            if (length < buffer.Length)
+            {
+                return new string(buffer, 0, (int)length);
+            }
+            buffer = new char[checked((int)length + 1)];
+        }
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", SetLastError = true)]
+    private static unsafe partial uint GetFinalPathNameByHandle(
+        SafeFileHandle handle, char* path, uint pathLength, uint flags);
+
+    private static string ResolveUnixTarget(string path)
+    {
+        var pending = new Stack<string>(path.Split('/', StringSplitOptions.RemoveEmptyEntries).Reverse());
+        var resolved = "/";
+        var links = 0;
+        // Follow each link before interpreting '..' in its target.
+        while (pending.TryPop(out var part))
+        {
+            if (part == ".")
+            {
+                continue;
+            }
+            if (part == "..")
+            {
+                resolved = Path.GetDirectoryName(resolved) ?? "/";
+                continue;
+            }
+
+            var candidate = Path.Combine(resolved, part);
+            var target = new FileInfo(candidate).LinkTarget;
+            if (target is null)
+            {
+                if (pending.Count > 0 && !Directory.Exists(candidate))
+                {
+                    throw new DirectoryNotFoundException($"Config path directory '{candidate}' was not found.");
+                }
+                resolved = candidate;
+                continue;
+            }
+            if (++links > 40)
+            {
+                throw new IOException("Too many symbolic links in the config path.");
+            }
+
+            if (Path.IsPathRooted(target))
+            {
+                resolved = "/";
+            }
+            // A trailing slash requires the target to be a directory, just like '/.'.
+            if (target.EndsWith('/'))
+            {
+                pending.Push(".");
+            }
+            foreach (var component in target.Split('/', StringSplitOptions.RemoveEmptyEntries).Reverse())
+            {
+                pending.Push(component);
+            }
+        }
+        return resolved;
     }
 
     private static bool IsMalformed(string path)

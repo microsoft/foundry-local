@@ -108,6 +108,133 @@ public class ConfigServiceTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void Save_ThroughRelativeSymlink_PreservesLinkAndBacksUpMalformedTarget()
+    {
+        var targets = Directory.CreateDirectory(Path.Combine(_tempDir, "targets")).FullName;
+        var target = Path.Combine(targets, new string('s', 225) + ".json");
+        var relativeTarget = Path.GetRelativePath(_tempDir, target);
+        File.WriteAllText(target, "{not valid json");
+        try
+        {
+            File.CreateSymbolicLink(_paths.ConfigFilePath, relativeTarget);
+        }
+        catch (IOException ex) when (WindowsSymlinkPrivilegeUnavailable(ex))
+        {
+            return; // ERROR_PRIVILEGE_NOT_HELD on Windows without symlink privileges.
+        }
+
+        new ConfigService(_paths).Save(new FoundryConfig { ServerPort = 6001 });
+
+        Assert.Equal(relativeTarget, new FileInfo(_paths.ConfigFilePath).LinkTarget);
+        Assert.Equal(6001, new ConfigService(_paths).Load().ServerPort);
+        var backup = Assert.Single(Directory.GetFiles(targets, "*.bad"));
+        Assert.Equal("{not valid json", File.ReadAllText(backup));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Save_ThroughDanglingUnixParentRelativeLink_PreservesLinkAndCreatesTarget()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var configDir = Directory.CreateDirectory(Path.Combine(_tempDir, "config")).FullName;
+        var paths = new TestPathProvider(configDir);
+        var relativeTarget = Path.Combine("..", "settings.json");
+        File.CreateSymbolicLink(paths.ConfigFilePath, relativeTarget);
+        new ConfigService(paths).Save(new FoundryConfig { ServerPort = 6001 });
+
+        Assert.Equal(relativeTarget, new FileInfo(paths.ConfigFilePath).LinkTarget);
+        Assert.True(File.Exists(Path.Combine(_tempDir, "settings.json")));
+        Assert.Equal(6001, new ConfigService(paths).Load().ServerPort);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Save_ThroughLongWindowsDanglingLinkChain_FailsWithoutChangingEitherLink()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var parent = Directory.CreateDirectory(Path.Combine(_tempDir, new string('a', 130), new string('b', 130))).FullName;
+        var configDir = Directory.CreateDirectory(Path.Combine(parent, "config")).FullName;
+        var paths = new TestPathProvider(configDir);
+        var intermediate = Path.Combine(parent, "intermediate.json");
+        var relativeTarget = Path.Combine("..", "intermediate.json");
+        try
+        {
+            File.CreateSymbolicLink(intermediate, "settings.json");
+            File.CreateSymbolicLink(paths.ConfigFilePath, relativeTarget);
+        }
+        catch (IOException ex) when (WindowsSymlinkPrivilegeUnavailable(ex))
+        {
+            return;
+        }
+
+        var service = new ConfigService(paths);
+        var error = Assert.Throws<FoundryException>(() => service.Save(new FoundryConfig { ServerPort = 6001 }));
+
+        Assert.Equal(ErrorCode.FileIoError, error.ErrorCode);
+        Assert.Equal(relativeTarget, new FileInfo(paths.ConfigFilePath).LinkTarget);
+        Assert.Equal("settings.json", new FileInfo(intermediate).LinkTarget);
+        Assert.False(File.Exists(Path.Combine(parent, "settings.json")));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Save_ThroughSymlinkedDirectory_ResolvesParentRelativeToActualDirectory()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var targetParent = Directory.CreateDirectory(Path.Combine(_tempDir, "actual")).FullName;
+        var configDir = Directory.CreateDirectory(Path.Combine(targetParent, "config")).FullName;
+        var alias = Path.Combine(_tempDir, "alias");
+        Directory.CreateSymbolicLink(alias, configDir);
+        var paths = new TestPathProvider(alias);
+        File.CreateSymbolicLink(Path.Combine(configDir, "config.json"), "../settings.json");
+        File.WriteAllText(Path.Combine(targetParent, "settings.json"), "{}");
+        var unrelated = Path.Combine(_tempDir, "settings.json");
+        File.WriteAllText(unrelated, "{}");
+
+        new ConfigService(paths).Save(new FoundryConfig { ServerPort = 6001 });
+
+        Assert.Equal(6001, new ConfigService(paths).Load().ServerPort);
+        Assert.Equal("../settings.json", new FileInfo(paths.ConfigFilePath).LinkTarget);
+        Assert.Equal("{}", File.ReadAllText(unrelated));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Save_ThroughSymlinkWithTrailingSlash_DoesNotReplaceRegularFile()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        Directory.CreateDirectory(_tempDir);
+        var target = Path.Combine(_tempDir, "settings.json");
+        File.WriteAllText(target, "{}");
+        File.CreateSymbolicLink(_paths.ConfigFilePath, "settings.json/");
+
+        var service = new ConfigService(_paths);
+        var error = Assert.Throws<FoundryException>(() => service.Save(new FoundryConfig { ServerPort = 6001 }));
+
+        Assert.Equal(ErrorCode.FileIoError, error.ErrorCode);
+        Assert.Equal("{}", File.ReadAllText(target));
+        Assert.Equal("settings.json/", new FileInfo(_paths.ConfigFilePath).LinkTarget);
+        Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void Load_ReturnsDetachedSnapshot()
     {
         var service = new ConfigService(_paths);
@@ -279,6 +406,10 @@ public class ConfigServiceTests : IDisposable
 
         Assert.Equal(expected, service.Load().IdleTimeoutMinutes);
     }
+
+    private static bool WindowsSymlinkPrivilegeUnavailable(IOException error) =>
+        OperatingSystem.IsWindows() && error.HResult == unchecked((int)0x80070522) &&
+        Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true";
 
     private sealed class TestPathProvider : IConfigPathProvider
     {

@@ -95,6 +95,7 @@ public sealed class EmbedCommandTests
     [InlineData(false, "--normalise", "l2", true)]
     [InlineData(true, "--execution-providr", "CPU", true)]
     [InlineData(true, "-n", "l2", false)]
+    [InlineData(false, "-verbose mode", "", false)]
     public async Task Embed_UnknownOption_RejectsBeforeCatalogOrInference(
         bool json, string option, string value, bool beforeModel)
     {
@@ -113,6 +114,19 @@ public sealed class EmbedCommandTests
         Assert.Contains(option, output);
         Assert.Empty(catalog.ReceivedCalls());
         Assert.Empty(embedding.ReceivedCalls());
+    }
+
+    [Fact]
+    public async Task Embed_AtSignText_IsForwardedLiterally()
+    {
+        var (catalog, embedding) = Services();
+        const string input = "@media queries in CSS";
+
+        var (code, _) = await InvokeAsync(catalog, embedding, ["embed", "embedding", input]);
+
+        Assert.Equal(0, code);
+        await embedding.Received(1).GenerateAsync("embedding-cpu:1",
+            Arg.Is<IReadOnlyList<string>>(text => text.Count == 1 && text[0] == input), Arg.Any<CancellationToken>());
     }
 
     [Theory]

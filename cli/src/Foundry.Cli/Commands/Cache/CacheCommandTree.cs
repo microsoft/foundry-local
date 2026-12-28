@@ -408,7 +408,13 @@ internal static class CacheCommandTree
         var requested = parseResult.GetValue(modelArgument);
         var force = parseResult.GetValue(forceOption);
 
-        if (outputMode == OutputMode.Json && string.IsNullOrWhiteSpace(requested) && !force)
+        if (requested is not null && string.IsNullOrWhiteSpace(requested))
+        {
+            throw new FoundryException(ErrorCode.InvalidArgument, "Model name cannot be empty.",
+                hint: "Omit the argument to remove all cached models.");
+        }
+
+        if (outputMode == OutputMode.Json && requested is null && !force)
         {
             throw new FoundryException(ErrorCode.InvalidArgument, "Removing all cached models in JSON mode requires --force.");
         }
@@ -419,7 +425,7 @@ internal static class CacheCommandTree
         var renderer = sp.GetRequiredService<IOutputRenderer>();
         var cached = await catalog.ListCachedAsync(includeCachePath: false, cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        IReadOnlyList<ModelListItem> targets = string.IsNullOrWhiteSpace(requested)
+        IReadOnlyList<ModelListItem> targets = requested is null
             ? cached.Where(model => model.Source == "Public").ToArray()
             : new[] { await ResolveCachedTargetAsync(catalog, prompts, outputMode, cached, requested, cancellationToken).ConfigureAwait(false) };
 

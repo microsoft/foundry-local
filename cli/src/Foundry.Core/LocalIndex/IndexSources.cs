@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using Foundry.Core.Errors;
+using Foundry.Core.Platform.Process;
 
 namespace Foundry.Core.LocalIndex;
 
@@ -214,7 +215,18 @@ internal static class IndexSources
 
         private Process Start()
         {
-            var start = new ProcessStartInfo("git")
+            var fileName = OperatingSystem.IsWindows() ? "git.exe" : "git";
+            string executable;
+            try
+            {
+                executable = DefaultProcessRunner.ResolveExecutable(fileName, Environment.GetEnvironmentVariable("PATH"));
+            }
+            catch (FileNotFoundException ex)
+            {
+                throw GitUnavailable(ex);
+            }
+
+            var start = new ProcessStartInfo(executable)
             {
                 UseShellExecute = false,
                 RedirectStandardInput = true,
@@ -238,12 +250,15 @@ internal static class IndexSources
             catch (System.ComponentModel.Win32Exception ex)
             {
                 process.Dispose();
-                throw new FoundryException(ErrorCode.FileIoError, "Git is required to honor repository ignore rules.",
-                    "Install Git and retry indexing this repository.", ex);
+                throw GitUnavailable(ex);
             }
             _error = process.StandardError.ReadToEndAsync();
             return process;
         }
+
+        private static FoundryException GitUnavailable(Exception innerException) =>
+            new(ErrorCode.FileIoError, "Git is required to honor repository ignore rules.",
+                "Install Git and retry indexing this repository.", innerException);
 
         private async Task ReadIgnoredAsync(
             int count, HashSet<string> ignored, CancellationToken cancellationToken = default)
