@@ -357,12 +357,11 @@ TEST(ByomE2eTest, IndependentImageTasksPreserveOutputAndUsageAcrossSurfaces) {
   const std::vector<uint8_t> image_bytes{std::istreambuf_iterator<char>(image), std::istreambuf_iterator<char>()};
   ASSERT_FALSE(image_bytes.empty());
 
-  const auto make_request = [&](const char* task, std::optional<int> limit = std::nullopt) {
+  const auto make_request = [&](int limit, RequestOptions options = {}) {
     std::vector<Item> parts;
     parts.push_back(Item::Text(task));
     parts.push_back(Item::ImageFromData("jpeg", image_bytes.data(), image_bytes.size()));
     Request request{MessageItem(FOUNDRY_LOCAL_ROLE_USER, std::move(parts))};
-    RequestOptions options;
     options.search.max_output_tokens = limit;
     request.SetOptions(options);
     return request;
@@ -371,7 +370,7 @@ TEST(ByomE2eTest, IndependentImageTasksPreserveOutputAndUsageAcrossSurfaces) {
   ChatSession session(registered.model());
   // Compare a short prefix to avoid amplifying numerical differences between runs.
   constexpr int comparison_limit = 32;
-  auto task_request = make_request(task.c_str(), comparison_limit);
+  auto task_request = make_request(comparison_limit);
   const auto preflight = session.CaptureRequestPreflight(task_request).Execute();
   EXPECT_TRUE(preflight.fits);
   EXPECT_EQ(preflight.output_reserve_tokens, comparison_limit);
@@ -392,28 +391,26 @@ TEST(ByomE2eTest, IndependentImageTasksPreserveOutputAndUsageAcrossSurfaces) {
   EXPECT_EQ(streamed, output);
   EXPECT_EQ(streamed_response.GetFinishReason(), response.GetFinishReason());
 
-  const auto limited = session.ProcessRequest(make_request(task.c_str(), 1));
+  const auto limited = session.ProcessRequest(make_request(1));
   EXPECT_EQ(limited.GetFinishReason(), FOUNDRY_LOCAL_FINISH_LENGTH);
   EXPECT_EQ(limited.GetUsage().completion_tokens, 1);
   EXPECT_THROW(session.ProcessRequest(Request{UserMessage(task)}), Error);
 
   for (const bool frequency : {true, false}) {
-    auto request = make_request(task.c_str(), 1);
     RequestOptions options;
-    options.search.max_output_tokens = 1;
     (frequency ? options.search.frequency_penalty : options.search.presence_penalty) = 0.5f;
-    request.SetOptions(options);
+    auto request = make_request(1, std::move(options));
     EXPECT_THROW(session.CaptureRequestPreflight(request).Execute(), Error);
     EXPECT_THROW(session.ProcessRequest(request), Error);
   }
 
   const int capacity = static_cast<int>(preflight.context_limit_tokens - preflight.prompt_tokens);
-  auto exact = make_request(task.c_str(), capacity);
+  auto exact = make_request(capacity);
   const auto exact_budget = session.CaptureRequestPreflight(exact).Execute();
   EXPECT_TRUE(exact_budget.fits);
   EXPECT_EQ(exact_budget.required_tokens, exact_budget.context_limit_tokens);
 
-  auto overflow = make_request(task.c_str(), capacity + 1);
+  auto overflow = make_request(capacity + 1);
   const auto overflow_budget = session.CaptureRequestPreflight(overflow).Execute();
   EXPECT_FALSE(overflow_budget.fits);
   EXPECT_EQ(overflow_budget.deficit_tokens, 1);

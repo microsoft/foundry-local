@@ -46,13 +46,13 @@ TurnTermination ClassifyTurnTermination(bool cancelled,
 // Tracks decoder output when a reserved terminal token is not part of the content budget.
 class ContentTokenAccounting {
  public:
-  bool RecordToken(bool is_eos);
+  bool RecordToken(int32_t token, bool is_eos);
   ChatTurnUsage GetUsage(int prompt_tokens, int max_output_tokens, int sequence_length, int max_length,
-                         bool done, bool cancelled, std::optional<int32_t> last_token) const;
+                         bool done, bool cancelled) const;
 
  private:
   int content_tokens_ = 0;
-  bool last_token_is_eos_ = false;
+  std::optional<int32_t> eos_token_;
 };
 
 }  // namespace onnx_chat_generator_internal

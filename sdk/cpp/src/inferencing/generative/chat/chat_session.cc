@@ -1909,7 +1909,9 @@ class ChatRequestPreflightOperation final : public Session::RequestPreflightOper
     request_.reset();
     auto prepared = PrepareChatRequest(request, transcript_, base_session_options_,
                                        tool_definitions_, model_info_, model_, logger_, message_preparer_);
-    auto context_limit = prepared->prompt.PreflightContextLimit(GetModelMaxContextLength(model_.GetGenAIConfig()));
+    const auto prompt_tokens = prepared->prompt.prompt_token_count;
+    const auto model_context_limit = GetModelMaxContextLength(model_.GetGenAIConfig());
+    auto context_limit = prompt_tokens + prepared->prompt.OutputCapacity(model_context_limit);
     if (prepared->backend_kind == ChatBackendKind::kEngine && !prepared->prompt.HasMedia()) {
       const auto* engine = model_.GetChatEngine();
       if (!engine) {
@@ -1923,8 +1925,8 @@ class ChatRequestPreflightOperation final : public Session::RequestPreflightOper
 
     const auto output_reserve =
         ResolveOutputReserve(prepared->options, prepared->backend_kind, prepared->prompt.HasMedia(),
-                             prepared->prompt.prompt_token_count, context_limit);
-    return ComputeRequestBudget(prepared->prompt.prompt_token_count, output_reserve, context_limit);
+                             prompt_tokens, context_limit);
+    return ComputeRequestBudget(prompt_tokens, output_reserve, context_limit);
   }
 
  private:

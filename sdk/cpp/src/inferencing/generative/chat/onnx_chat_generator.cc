@@ -53,22 +53,26 @@ TurnTermination ClassifyTurnTermination(bool cancelled,
   return {};
 }
 
-bool ContentTokenAccounting::RecordToken(bool is_eos) {
-  last_token_is_eos_ = is_eos;
-  if (!is_eos) ++content_tokens_;
-  return !is_eos;
+bool ContentTokenAccounting::RecordToken(int32_t token, bool is_eos) {
+  if (is_eos) {
+    eos_token_ = token;
+    return false;
+  }
+
+  eos_token_.reset();
+  ++content_tokens_;
+  return true;
 }
 
 ChatTurnUsage ContentTokenAccounting::GetUsage(int prompt_tokens, int max_output_tokens, int sequence_length,
-                                              int max_length, bool done, bool cancelled,
-                                              std::optional<int32_t> last_token) const {
-  const bool eos_matched = !cancelled && last_token_is_eos_;
+                                              int max_length, bool done, bool cancelled) const {
+  const auto eos_token = cancelled ? std::nullopt : eos_token_;
   // An EOS in the reserved slot after the content cap is forced, not a natural stop.
-  const auto termination = ClassifyTurnTermination(cancelled, eos_matched && content_tokens_ < max_output_tokens,
+  const bool natural_eos = eos_token.has_value() && content_tokens_ < max_output_tokens;
+  const auto termination = ClassifyTurnTermination(cancelled, natural_eos,
                                                    content_tokens_, max_output_tokens, sequence_length,
                                                    max_length, done);
-  return {prompt_tokens, content_tokens_, termination.finish_reason, termination.cause, 0,
-          eos_matched ? last_token : std::nullopt};
+  return {prompt_tokens, content_tokens_, termination.finish_reason, termination.cause, 0, eos_token};
 }
 
 }  // namespace onnx_chat_generator_internal
@@ -154,12 +158,13 @@ void OnnxChatGenerator::GenerateNextToken() {
     const auto next_tokens = generator_->GetNextTokens();
     if (!next_tokens.empty()) {
       current_token_ = next_tokens[0];
-      last_generated_token_ = current_token_;
       if (content_accounting_) {
         const auto& eos = model_.GetPreprocessor().GetEosTokenIds();
-        if (!content_accounting_->RecordToken(std::ranges::find(eos, *current_token_) != eos.end())) {
+        if (!content_accounting_->RecordToken(*current_token_, std::ranges::find(eos, *current_token_) != eos.end())) {
           current_token_.reset();
         }
+      } else {
+        last_generated_token_ = current_token_;
       }
     }
   } catch (const std::runtime_error& e) {
@@ -223,7 +228,7 @@ std::optional<ChatTurnUsage> OnnxChatGenerator::GetTurnUsage() const {
   const int token_count = TokenCount();
   if (content_accounting_) {
     return content_accounting_->GetUsage(prompt_token_count_, max_output_tokens_, token_count, max_length_,
-                                         IsDone(), cancelled_, last_generated_token_);
+                                         IsDone(), cancelled_);
   }
 
   const int generated_tokens = token_count - turn_start_token_count_;

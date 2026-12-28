@@ -26,7 +26,6 @@ struct DecoderTokenBudget {
   int reserved_tokens;
 
   int InputOverhead() const { return input_tokens + reserved_tokens; }
-  int OutputCapacity(int decoder_context_limit) const { return decoder_context_limit - InputOverhead(); }
 };
 
 /// Fully rendered and tokenized model input. Constructing this value performs no generation or conversation mutation.
@@ -46,7 +45,7 @@ struct PreparedChatPrompt {
   std::optional<DecoderTokenBudget> decoder_budget;
   std::optional<HarmonyContinuation> harmony_continuation;
 
-  int64_t PreflightContextLimit(int64_t context_limit) const;
+  int64_t OutputCapacity(int context_limit) const;
 
   bool HasMedia() const noexcept {
     return media_tensors != nullptr;

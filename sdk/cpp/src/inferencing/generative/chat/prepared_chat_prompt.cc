@@ -27,11 +27,9 @@ PreparedChatPrompt::~PreparedChatPrompt() = default;
 PreparedChatPrompt::PreparedChatPrompt(PreparedChatPrompt&&) noexcept = default;
 PreparedChatPrompt& PreparedChatPrompt::operator=(PreparedChatPrompt&&) noexcept = default;
 
-int64_t PreparedChatPrompt::PreflightContextLimit(int64_t context_limit) const {
-  if (!decoder_budget) return context_limit;
-
-  // The encoder input already fit. Express decoder headroom in the prompt-plus-output budget.
-  return prompt_token_count + context_limit - decoder_budget->InputOverhead();
+int64_t PreparedChatPrompt::OutputCapacity(int context_limit) const {
+  const int64_t input_overhead = decoder_budget ? decoder_budget->InputOverhead() : prompt_token_count;
+  return context_limit - input_overhead;
 }
 
 PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessages& messages,

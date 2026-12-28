@@ -49,10 +49,8 @@ PreparedImageTask PrepareIndependentImageTask(const Request& request,
   auto prompt = PrepareMediaChatPrompt(media.messages, model, media.images, media.audios, {});
   options.do_sample = false;
   if (!options.max_output_tokens) {
-    const int context_limit = GetModelMaxContextLength(model.GetGenAIConfig());
-    const int capacity = prompt.decoder_budget ? prompt.decoder_budget->OutputCapacity(context_limit)
-                                               : context_limit - static_cast<int>(prompt.prompt_token_count);
-    options.max_output_tokens = std::min(GetDefaultMaxOutputTokens(true), capacity);
+    const auto capacity = prompt.OutputCapacity(GetModelMaxContextLength(model.GetGenAIConfig()));
+    options.max_output_tokens = static_cast<int>(std::min<int64_t>(GetDefaultMaxOutputTokens(true), capacity));
   }
   ResolveMaxOutputTokens(options);
   return {std::move(prompt), std::move(options)};
