@@ -155,6 +155,7 @@ class OnnxChatGenerator : public ChatGenerator {
                     std::unique_ptr<OgaTokenizerStream> stream,
                     GenAIModelInstance& model,
                     int prompt_token_count,
+                    int decoder_input_token_count,
                     int max_length,
                     int max_output_tokens,
                     ReasoningMarkers reasoning_markers,
@@ -176,6 +177,7 @@ class OnnxChatGenerator : public ChatGenerator {
   int turn_start_token_count_ = 0;
   int max_length_ = 0;
   int max_output_tokens_ = 0;
+  int florence_generated_tokens_ = 0;
   // Kept so each appended turn can be re-probed for a template-opened reasoning block.
   ReasoningMarkers reasoning_markers_;
   bool prompt_opens_reasoning_ = false;

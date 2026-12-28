@@ -34,6 +34,7 @@ struct PreparedChatPrompt {
   std::vector<int32_t> token_ids;
   std::unique_ptr<OgaNamedTensors> media_tensors;
   int64_t prompt_token_count = 0;
+  std::optional<int> decoder_seed_tokens;
   std::optional<HarmonyContinuation> harmony_continuation;
 
   bool HasMedia() const noexcept {

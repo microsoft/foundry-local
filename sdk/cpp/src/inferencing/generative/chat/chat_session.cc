@@ -1660,6 +1660,49 @@ void ResolvePreparedGenerationLimit(PreparedChatRequest& prepared, bool media_tu
   }
 }
 
+void PrepareFlorenceRequest(PreparedChatRequest& prepared,
+                            const Request& request,
+                            const KeyValuePairs& parameters,
+                            const std::vector<ToolDefinition>& tools,
+                            GenAIModelInstance& model) {
+  if (!tools.empty() || request.forced_tool_choice || request.raw_envelope_descriptor ||
+      !GetOptionOrEmpty(parameters, "guidance_type").empty() ||
+      !GetOptionOrEmpty(parameters, "guidance_data").empty() ||
+      !GetOptionOrEmpty(parameters, kSystemPromptOption).empty() ||
+      !GetOptionOrEmpty(parameters, "chat_template_kwargs").empty()) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
+             "Florence-2 does not support tools, structured output, system instructions, or chat templates");
+  }
+
+  prepared.options = SearchOptions::FromParameters(parameters);
+  auto& options = prepared.options;
+  if (options.do_sample.value_or(false) ||
+      (options.temperature && *options.temperature != 0.0f && *options.temperature != 1.0f) ||
+      (options.top_p && *options.top_p != 0.0f && *options.top_p != 1.0f) ||
+      (options.top_k && *options.top_k != 0 && *options.top_k != 1) ||
+      options.early_stopping.value_or(false) || !options.stop_sequences.empty() ||
+      (options.tool_choice && *options.tool_choice != FOUNDRY_LOCAL_TOOL_CHOICE_NONE)) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
+             "Florence-2 supports greedy decoding without custom stop sequences or tool choices");
+  }
+
+  const auto media = CollectMediaInput(request);
+  if (request.items.size() != 1 || media.images.size() != 1 || !media.audios.empty()) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
+             "Florence-2 requires one user message with one image and one task prompt");
+  }
+
+  prepared.prompt = PrepareMediaChatPrompt(media.messages, model, media.images, media.audios, prepared.tool_context);
+  options.do_sample = false;
+  if (!options.max_output_tokens) {
+    const int decoder_capacity = GetModelMaxContextLength(model.GetGenAIConfig()) -
+                                 *prepared.prompt.decoder_seed_tokens - 1;
+    options.max_output_tokens = std::min(GetDefaultMaxOutputTokens(true), decoder_capacity);
+  }
+  ResolveMaxOutputTokens(options);
+  prepared.messages.emplace(chat_internal::PrepareChatMessages({}, false));
+}
+
 std::unique_ptr<PreparedChatRequest> PrepareChatRequest(
     const Request& request,
     const ChatTranscript& transcript,
@@ -1711,6 +1754,29 @@ std::unique_ptr<PreparedChatRequest> PrepareChatRequest(
     prepared->json_message_count = TelemetryInternal::CountParsedJsonMessages(request_json);
     chat_completions::ApplyCatalogDefaults(chat_request, model_info.model_settings);
     prepared->json_model_name = chat_request.model;
+    const bool florence = model.GetGenAIConfig().IsFlorence2();
+    if (florence && (chat_request.messages.size() != 1 ||
+                     (chat_request.tools && !chat_request.tools->empty()))) {
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Florence-2 requires a single user message without tools");
+    }
+
+    if (florence && (chat_request.n.value_or(1) != 1 || chat_request.logprobs.value_or(false) ||
+                     chat_request.top_logprobs.value_or(0) != 0)) {
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Florence-2 supports one completion without log probabilities");
+    }
+
+    if (florence) {
+      // Reject unsupported parts before the generic converter can discard them.
+      const auto& message = request_json.at("messages").front();
+      if (const auto content = message.find("content"); content != message.end() && content->is_array()) {
+        for (const auto& part : *content) {
+          const auto type = part.is_object() ? part.value("type", "") : "";
+          if (type != "text" && type != "input_text" && type != "image_url") {
+            FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Florence-2 accepts only image and task text input");
+          }
+        }
+      }
+    }
 
     Request internal_request;
     internal_request.forced_tool_choice = request.forced_tool_choice;
@@ -1755,6 +1821,12 @@ std::unique_ptr<PreparedChatRequest> PrepareChatRequest(
     }
 
     const auto effective_kvp = MergeKeyValuePairs(base_session_options, internal_request.options);
+    if (florence) {
+      PrepareFlorenceRequest(*prepared, internal_request, effective_kvp, request_definitions, model);
+      prepared->json_passthrough = true;
+      return prepared;
+    }
+
     auto media = CollectMediaInput(internal_request);
     const bool media_turn = !media.Empty();
     if (media_turn) {
@@ -1787,6 +1859,11 @@ std::unique_ptr<PreparedChatRequest> PrepareChatRequest(
 
   auto effective_kvp = MergeKeyValuePairs(base_session_options, request.options);
   chat_completions::ApplyCatalogDefaults(effective_kvp, model_info.model_settings);
+  if (model.GetGenAIConfig().IsFlorence2()) {
+    PrepareFlorenceRequest(*prepared, request, effective_kvp, tool_definitions, model);
+    return prepared;
+  }
+
   auto media = CollectMediaInput(request);
   const bool media_turn = !media.Empty();
   if (media_turn) {
@@ -1885,6 +1962,10 @@ class ChatRequestPreflightOperation final : public Session::RequestPreflightOper
     auto prepared = PrepareChatRequest(request, transcript_, base_session_options_,
                                        tool_definitions_, model_info_, model_, logger_, message_preparer_);
     auto context_limit = static_cast<int64_t>(GetModelMaxContextLength(model_.GetGenAIConfig()));
+    if (prepared->prompt.decoder_seed_tokens) {
+      // The encoder input already fit. Express decoder headroom in the existing prompt-plus-output budget.
+      context_limit += prepared->prompt.prompt_token_count - *prepared->prompt.decoder_seed_tokens - 1;
+    }
     if (prepared->backend_kind == ChatBackendKind::kEngine && !prepared->prompt.HasMedia()) {
       const auto* engine = model_.GetChatEngine();
       if (!engine) {
@@ -2018,6 +2099,7 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
   auto& ingest = prepared->ingest;
   auto inputs = std::move(ingest.messages);
   const bool media_turn = prepared->prompt.HasMedia();
+  const bool florence = prepared->prompt.decoder_seed_tokens.has_value();
   const auto& effective_options = prepared->options;
   const auto backend_kind = prepared->backend_kind;
   const auto& turn_system_prompt = prepared->system_prompt;
@@ -2518,8 +2600,9 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
     return;
   }
 
-  transcript_.CommitTurn(std::move(inputs), std::move(assistant_message),
-                         {pre_turn_token_count, total_tokens});
+  if (!florence) {
+    transcript_.CommitTurn(std::move(inputs), std::move(assistant_message), {pre_turn_token_count, total_tokens});
+  }
   turn_committed = true;
 
   if (discard_after_success || media_turn || generated_tool_calls || turn_guard.TurnEnded()) {

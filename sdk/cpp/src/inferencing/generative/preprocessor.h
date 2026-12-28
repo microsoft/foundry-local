@@ -44,6 +44,7 @@ class Preprocessor {
 
   std::unique_ptr<OgaTokenizerStream> CreateTokenizerStream();
   std::unique_ptr<OgaTokenizerStream> CreateSpecialTokenizerStream();
+  std::unique_ptr<OgaTokenizerStream> CreateMediaTokenizerStream();
   const std::vector<int32_t>& GetEosTokenIds();
 
   bool HasMultiModalProcessor() const { return multimodal_processor_ != nullptr; }

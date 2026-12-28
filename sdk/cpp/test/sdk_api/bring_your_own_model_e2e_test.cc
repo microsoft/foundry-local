@@ -318,6 +318,107 @@ TEST(ByomE2eTest, RegisterModelPreservesAssetsAndRunsChatInference) {
   EXPECT_TRUE(index["models"].empty());
 }
 
+TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) {
+  using namespace foundry_local;
+
+  const auto model_path = fl::test::SafeGetEnv("FOUNDRY_LOCAL_FLORENCE_TEST_MODEL_PATH");
+  const auto image_path = fl::test::SafeGetEnv("FOUNDRY_LOCAL_FLORENCE_TEST_IMAGE_PATH");
+  if (model_path.empty() || image_path.empty()) {
+    GTEST_SKIP() << "Set FOUNDRY_LOCAL_FLORENCE_TEST_MODEL_PATH to a Florence-2 export and "
+                    "FOUNDRY_LOCAL_FLORENCE_TEST_IMAGE_PATH to a JPEG containing recognizable objects.";
+  }
+
+  auto root = fl::test::TempPath::CreateTempDir("fl_florence_e2e_");
+  Configuration config("foundry_local_florence_test");
+  config.SetAppDataDir((root.path() / "appdata").string()).SetModelCacheDir((root.path() / "models").string());
+  Manager manager(std::move(config));
+  const auto ep = fl::test::SafeGetEnv("FOUNDRY_LOCAL_FLORENCE_TEST_EP");
+  if (!ep.empty()) {
+    manager.DownloadAndRegisterEps({ep});
+  }
+  auto& catalog = manager.GetCatalog(FOUNDRY_LOCAL_CATALOG_LOCAL);
+  ModelInfo metadata;
+  metadata.SetStringProperty(FOUNDRY_LOCAL_MODEL_PROP_TASK_STR, "vision-language-chat");
+  const auto model_dir = fs::canonical(model_path).string();
+  LocalRegistrationGuard registered(catalog, catalog.RegisterModel(model_dir, "florence-test:1", metadata),
+                                    "florence-test:1");
+  registered.model().Load();
+
+  std::ifstream image(image_path, std::ios::binary);
+  const std::vector<uint8_t> image_bytes{std::istreambuf_iterator<char>(image), std::istreambuf_iterator<char>()};
+  ASSERT_FALSE(image_bytes.empty());
+
+  const auto make_request = [&](const char* task, std::optional<int> limit = std::nullopt) {
+    std::vector<Item> parts;
+    parts.push_back(Item::Text(task));
+    parts.push_back(Item::ImageFromData("jpeg", image_bytes.data(), image_bytes.size()));
+    Request request{MessageItem(FOUNDRY_LOCAL_ROLE_USER, std::move(parts))};
+    RequestOptions options;
+    options.search.max_output_tokens = limit;
+    request.SetOptions(options);
+    return request;
+  };
+
+  ChatSession session(registered.model());
+  const auto caption = session.ProcessRequest(make_request("<CAPTION>"));
+  EXPECT_FALSE(CollectResponseText(caption).empty());
+  EXPECT_EQ(caption.GetFinishReason(), FOUNDRY_LOCAL_FINISH_STOP);
+  EXPECT_GT(caption.GetUsage().prompt_tokens, 2);
+
+  auto detection_request = make_request("<OD>", 128);
+  const auto preflight = session.CaptureRequestPreflight(detection_request).Execute();
+  EXPECT_TRUE(preflight.fits);
+  EXPECT_EQ(preflight.output_reserve_tokens, 128);
+  const auto detection = session.ProcessRequest(detection_request);
+  const auto detected = CollectResponseText(detection);
+  EXPECT_NE(detected.find("<loc_"), std::string::npos) << detected;
+  EXPECT_EQ(detected.find("</s>"), std::string::npos);
+  EXPECT_EQ(preflight.prompt_tokens, detection.GetUsage().prompt_tokens);
+
+  std::string streamed;
+  session.SetStreamingCallback([&](Item item) {
+    if (item.GetType() == FOUNDRY_LOCAL_ITEM_TEXT) {
+      streamed += item.GetText().text;
+    }
+    return 0;
+  });
+  const auto streamed_detection = session.ProcessRequest(detection_request);
+  session.SetStreamingCallback(nullptr);
+  EXPECT_EQ(streamed, detected);
+  EXPECT_EQ(streamed_detection.GetFinishReason(), detection.GetFinishReason());
+
+  const auto limited = session.ProcessRequest(make_request("<CAPTION>", 1));
+  EXPECT_EQ(limited.GetFinishReason(), FOUNDRY_LOCAL_FINISH_LENGTH);
+  EXPECT_EQ(limited.GetUsage().completion_tokens, 1);
+  EXPECT_THROW(session.ProcessRequest(Request{UserMessage("<CAPTION>")}), Error);
+
+  const std::string image_url = "data:image/png;base64,"
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+  nlohmann::json body = {
+      {"model", "florence-test:1"},
+      {"messages", nlohmann::json::array({{{"role", "user"}, {"content", nlohmann::json::array({
+          {{"type", "text"}, {"text", "<CAPTION>"}},
+          {{"type", "image_url"}, {"image_url", {{"url", image_url}}}},
+      })}}})},
+      {"max_completion_tokens", 1},
+  };
+  const auto run_json = [&] {
+    Request request;
+    request.AddItem(Item::Text(body.dump(), FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON));
+    return session.ProcessRequest(request);
+  };
+  const auto json_response = nlohmann::json::parse(CollectResponseText(run_json()));
+  EXPECT_EQ(json_response["choices"][0]["finish_reason"], "length");
+  EXPECT_EQ(json_response["usage"]["completion_tokens"], 1);
+
+  body["messages"][0]["content"].push_back({{"type", "input_audio"}, {"input_audio", {{"data", "AA=="}}}});
+  EXPECT_THROW(run_json(), Error);
+  auto& content = body["messages"][0]["content"];
+  content.erase(content.size() - 1);
+  content.erase(0);
+  EXPECT_THROW(run_json(), Error);
+}
+
 TEST(ByomE2eTest, RegistrationsPersistAcrossManagerRecreation) {
   using namespace foundry_local;
 

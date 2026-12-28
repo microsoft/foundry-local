@@ -34,6 +34,9 @@ struct MediaInput {
 /// The returned image and audio pointers borrow from `request` — see MediaInput's lifetime note.
 MediaInput CollectMediaInput(const Request& request);
 
+/// Validate Florence's single-user-message format and return the task prompt verbatim.
+std::string GetFlorenceTaskPrompt(const std::vector<MessageItem>& messages, size_t image_count);
+
 /// Everything outside the request's own items that decides whether a media turn is allowed.
 struct MediaTurnContext {
   /// The session transcript already holds a conversation.
