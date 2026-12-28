@@ -517,6 +517,34 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
   EXPECT_EQ(streamed_text, detected);
   EXPECT_EQ(finish, expected["choices"][0]["finish_reason"]);
   EXPECT_EQ(usage, expected["usage"]);
+
+  constexpr auto responses_route = "/catalogs/local/v1/responses";
+  nlohmann::json response_request = {
+      {"model", body["model"]},
+      {"input", nlohmann::json::array({{{"role", "user"}, {"content", nlohmann::json::array({
+          {{"type", "input_text"}, {"text", "<CAPTION>"}},
+          {{"type", "input_image"}, {"image_url", content[0]["image_url"]["url"]}},
+      })}}})},
+      {"max_output_tokens", 16},
+      {"store", true},
+  };
+  const auto parent = client.Post(responses_route, response_request.dump(), "application/json");
+  ASSERT_TRUE(parent);
+  ASSERT_EQ(parent->status, 200) << parent->body;
+  const auto parent_id = nlohmann::json::parse(parent->body).at("id").get<std::string>();
+  response_request["previous_response_id"] = parent_id;
+  const auto expect_rejected_continuation = [&] {
+    const auto continuation = client.Post(responses_route, response_request.dump(), "application/json");
+    ASSERT_TRUE(continuation);
+    EXPECT_EQ(continuation->status, 400) << continuation->body;
+    EXPECT_NE(continuation->body.find("Florence-2 does not support previous_response_id"), std::string::npos)
+        << continuation->body;
+  };
+  expect_rejected_continuation();
+  const auto removed = client.Delete(std::string(responses_route) + "/" + parent_id);
+  ASSERT_TRUE(removed);
+  ASSERT_EQ(removed->status, 200) << removed->body;
+  expect_rejected_continuation();
   manager.StopWebService();
 #endif
 }

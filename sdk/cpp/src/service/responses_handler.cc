@@ -203,13 +203,13 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::ParseAnd
 }
 
 std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::ResolveModel(
-    const std::string& model_name, Model*& model, GenAIModelInstance*& loaded) {
+    const std::string& model_name, Model*& model, ModelLoadManager::SessionModelReference& loaded) {
   model = ctx_.catalog.GetModelVariant(model_name);
   if (!model) {
     return ErrorResponse(Status::CODE_404, "Model not found", "No model matching '" + model_name + "'");
   }
 
-  loaded = ctx_.model_load_manager.GetLoadedModel(model->Id(), model->GetPath());
+  loaded = ctx_.model_load_manager.AcquireSessionModel(model->Id(), model->GetPath());
   if (!loaded) {
     return ErrorResponse(Status::CODE_400, "Model not loaded",
                          "Model '" + model_name + "' must be loaded before inference");
@@ -329,13 +329,19 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::handle(
   // 2. Resolve model
   std::string model_name = params.model;
   Model* model = nullptr;
-  GenAIModelInstance* loaded = nullptr;
+  ModelLoadManager::SessionModelReference loaded;
   if (auto err = ResolveModel(model_name, model, loaded)) {
     tracker->SetStatus(ActionStatus::kClientError);
     return err;
   }
 
   tracker->SetModelId(model_name);
+
+  if (params.previous_response_id && loaded->GetGenAIConfig().IsFlorence2()) {
+    tracker->SetStatus(ActionStatus::kClientError);
+    return ErrorResponse(Status::CODE_400, "Unsupported continuation",
+                         "Florence-2 does not support previous_response_id; send an independent image task");
+  }
 
   // 3. Open the response lease. For a continuation this validates the chain and its model before anything is reused,
   //    and registers the request so a concurrent DELETE of any ancestor can refuse its result.
@@ -382,6 +388,7 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::handle(
       // A cached session must take this route's context, not the previous turn's.
       session->SetInvocationContext(session_context);
     }
+    loaded.reset();
 
     // Sessions can be reused via previous_response_id; clear any stale tool defs from the prior
     // turn before applying this request's tools so the request stays self-contained.
