@@ -1,0 +1,107 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+using Foundry.Daemon.Sdk;
+
+namespace Foundry.Daemon.Tests.Sdk;
+
+public sealed class FoundryManagerFactoryTests
+{
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void CreateConfiguration_ConfiguresSdkWebService()
+    {
+        var configuration = FoundryManagerFactory.CreateConfiguration();
+
+        Assert.Equal("foundry", configuration.AppName);
+        Assert.Equal(Microsoft.AI.Foundry.Local.LogLevel.Information, configuration.LogLevel);
+        Assert.Equal(Foundry.Core.Daemon.DaemonPaths.GetLogsDirectory(), configuration.LogsDir);
+        var web = Assert.IsType<Microsoft.AI.Foundry.Local.Configuration.WebService>(configuration.Web);
+        // Default mirrors FoundryConfig.DefaultServerPort (0 = OS-assigned
+        // ephemeral). The bound port is surfaced via manager.Urls after
+        // StartWebServiceAsync binds.
+        Assert.Equal($"http://127.0.0.1:{Foundry.Core.Config.FoundryConfig.DefaultServerPort}", web.Urls);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void CreateConfiguration_ConfiguresModelCacheDirectory()
+    {
+        var configuration = FoundryManagerFactory.CreateConfiguration(modelCacheDir: @"C:\Models");
+
+        Assert.Equal(@"C:\Models", configuration.ModelCacheDir);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void CreateConfiguration_ConfiguresSdkLogging_WhenLogLevelProvided()
+    {
+        var configuration = FoundryManagerFactory.CreateConfiguration(logLevel: Foundry.Daemon.LogLevel.Debug);
+
+        Assert.Equal(Microsoft.AI.Foundry.Local.LogLevel.Debug, configuration.LogLevel);
+        Assert.Equal(Foundry.Core.Daemon.DaemonPaths.GetLogsDirectory(), configuration.LogsDir);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void CreateConfiguration_UsesSuppliedLogsDirectory()
+    {
+        var configuration = FoundryManagerFactory.CreateConfiguration(logsDir: @"C:\Logs");
+
+        Assert.Equal(@"C:\Logs", configuration.LogsDir);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void IsInitialized_Is_False_Before_GetAsync_Is_Called()
+    {
+        var factory = new FoundryManagerFactory();
+
+        Assert.False(factory.IsInitialized);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task DisposeAsync_Without_Init_Does_Not_Initialize()
+    {
+        var factory = new FoundryManagerFactory();
+
+        await factory.DisposeAsync();
+
+        Assert.False(factory.IsInitialized);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task DisposeAsync_Is_Idempotent()
+    {
+        var factory = new FoundryManagerFactory();
+
+        await factory.DisposeAsync();
+        await factory.DisposeAsync();
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task GetAsync_After_Dispose_Throws_ObjectDisposedException()
+    {
+        var factory = new FoundryManagerFactory();
+
+        await factory.DisposeAsync();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => factory.GetAsync());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task GetAsync_With_Cancelled_Token_Throws_OperationCanceled()
+    {
+        var factory = new FoundryManagerFactory();
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => factory.GetAsync(cts.Token));
+
+        Assert.False(factory.IsInitialized);
+    }
+}

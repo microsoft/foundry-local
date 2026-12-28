@@ -300,6 +300,15 @@ jobs:
       rid: ${{ inputs.rid }}
       runner: ${{ inputs.runner }}
 
+  cli:
+    name: CLI
+    needs: native
+    if: ${{ !cancelled() && needs.native.outputs.runtime-artifact-id != '' }}
+    uses: ./.github/workflows/test-cli.yml
+    with:
+      rid: ${{ inputs.rid }}
+      runner: ${{ inputs.runner }}
+
   python:
     name: Python
     needs: native

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Embedded into the macOS `foundry` Mach-O binary via a `-sectcreate __TEXT __info_plist`
+  linker argument (see Foundry.Cli.csproj). macOS TCC requires this to be present BEFORE
+  the binary is codesigned in order for the microphone permission prompt to appear when
+  `foundry transcribe` first accesses the default input device.
+-->
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.microsoft.foundry.cli</string>
+    <key>CFBundleName</key>
+    <string>foundry</string>
+    <key>CFBundleExecutable</key>
+    <string>foundry</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Foundry Local needs microphone access so the `foundry transcribe` command can record audio for on-device speech-to-text. Audio never leaves your machine.</string>
+</dict>
+</plist>
