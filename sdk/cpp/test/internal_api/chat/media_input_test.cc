@@ -75,27 +75,30 @@ TEST(MediaInputTest, NoMediaProducesAnEmptyCollection) {
   EXPECT_TRUE(media.messages.empty());
 }
 
-TEST(MediaInputTest, FlorenceTaskRetainsItsSuffixAndIgnoresTheImageOnlyPlaceholder) {
-  const std::string task = "<CAPTION_TO_PHRASE_GROUNDING>A dog on a couch.";
+TEST(MediaInputTest, ImageTaskPreservesPromptBytesAndIgnoresWhitespacePlaceholder) {
+  const std::string task = "<TASK>A dog on a couch.";
   auto message = ImageMessage(task);
   message->content.push_back(MessagePart::Own(std::make_unique<TextItem>(" ")));
   std::vector<MessageItem> messages;
   messages.push_back(std::move(*message));
-  EXPECT_EQ(GetFlorenceTaskPrompt(messages, 1), task);
+  EXPECT_EQ(GetImageTaskPrompt(messages, 1), task);
 
   messages.emplace_back(FOUNDRY_LOCAL_ROLE_ASSISTANT, "A previous answer");
-  EXPECT_THROW(GetFlorenceTaskPrompt(messages, 1), fl::Exception);
+  EXPECT_THROW(GetImageTaskPrompt(messages, 1), fl::Exception);
 }
 
-TEST(MediaInputTest, FlorenceRejectsMissingOrAmbiguousTaskTextAndMultipleImages) {
+TEST(MediaInputTest, ImageTaskRejectsMissingAmbiguousOrTruncatedTextAndMultipleImages) {
   std::vector<MessageItem> messages;
   messages.push_back(std::move(*ImageMessage(" ")));
-  EXPECT_THROW(GetFlorenceTaskPrompt(messages, 1), fl::Exception);
+  EXPECT_THROW(GetImageTaskPrompt(messages, 1), fl::Exception);
 
-  messages.front() = std::move(*ImageMessage("<OD>"));
-  EXPECT_THROW(GetFlorenceTaskPrompt(messages, 2), fl::Exception);
-  messages.front().content.push_back(MessagePart::Own(std::make_unique<TextItem>("<CAPTION>")));
-  EXPECT_THROW(GetFlorenceTaskPrompt(messages, 1), fl::Exception);
+  messages.front() = std::move(*ImageMessage("<TASK>"));
+  EXPECT_THROW(GetImageTaskPrompt(messages, 2), fl::Exception);
+  messages.front().content.push_back(MessagePart::Own(std::make_unique<TextItem>("Another task")));
+  EXPECT_THROW(GetImageTaskPrompt(messages, 1), fl::Exception);
+
+  messages.front() = std::move(*ImageMessage(std::string("<TASK>dog") + '\0' + " and cat"));
+  EXPECT_THROW(GetImageTaskPrompt(messages, 1), fl::Exception);
 }
 
 TEST(MediaInputTest, ImageAndAudioPartsAreCollectedWithTheirMessages) {

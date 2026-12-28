@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 #include "contracts/chat_completions.h"
+#include "contracts/chat_completions_converter.h"
 #include "exception.h"
 
 #include <gtest/gtest.h>
@@ -10,6 +11,32 @@
 
 using namespace fl;
 using json = nlohmann::json;
+
+TEST(ChatCompletionRequestTest, ImageTaskRejectsFieldsThatConversionWouldDiscard) {
+  auto input = nlohmann::ordered_json::parse(R"({
+    "model": "test",
+    "messages": [{"role": "user", "content": [
+      {"type": "text", "text": "<TASK>"},
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+    ]}]
+  })");
+  const auto validate = [&](size_t item_count) {
+    chat_completions::ValidateImageTaskRequest(input.get<ChatCompletionRequest>(), input, item_count);
+  };
+  EXPECT_NO_THROW(validate(1));
+  EXPECT_THROW(validate(2), fl::Exception);
+
+  input["n"] = 2;
+  EXPECT_THROW(validate(1), fl::Exception);
+  input.erase("n");
+
+  input["logprobs"] = true;
+  EXPECT_THROW(validate(1), fl::Exception);
+  input.erase("logprobs");
+
+  input["messages"][0]["content"].push_back({{"type", "input_audio"}, {"input_audio", {{"data", "AA=="}}}});
+  EXPECT_THROW(validate(1), fl::Exception);
+}
 
 // ========================================================================
 // from_json — ChatCompletionMessage

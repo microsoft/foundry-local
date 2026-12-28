@@ -1310,6 +1310,31 @@ TEST(OnnxChatGeneratorDecisionTest, ExactEosAndLimitsHaveDistinctRawFinalization
   EXPECT_EQ(unclassified.cause, BackendTerminationCause::kFailure);
 }
 
+TEST(OnnxChatGeneratorDecisionTest, ReservedEosDoesNotConsumeContentBudget) {
+  using onnx_chat_generator_internal::ContentTokenAccounting;
+  ContentTokenAccounting accounting;
+  EXPECT_TRUE(accounting.RecordToken(false));
+  EXPECT_FALSE(accounting.RecordToken(true));
+
+  const auto natural = accounting.GetUsage(20, 2, 4, 5, true, false, 2);
+  EXPECT_EQ(natural.generated_tokens, 1);
+  EXPECT_EQ(natural.finish_reason, FOUNDRY_LOCAL_FINISH_STOP);
+  EXPECT_EQ(natural.termination_cause, BackendTerminationCause::kNaturalEnd);
+  EXPECT_EQ(natural.terminal_token_id, 2);
+
+  const auto forced = accounting.GetUsage(20, 1, 4, 4, true, false, 2);
+  EXPECT_EQ(forced.generated_tokens, 1);
+  EXPECT_EQ(forced.finish_reason, FOUNDRY_LOCAL_FINISH_LENGTH);
+  EXPECT_EQ(forced.termination_cause, BackendTerminationCause::kOutputTokenLimit);
+  EXPECT_EQ(forced.terminal_token_id, 2);
+
+  const auto cancelled = accounting.GetUsage(20, 1, 4, 4, true, true, 2);
+  EXPECT_EQ(cancelled.generated_tokens, 1);
+  EXPECT_EQ(cancelled.finish_reason, std::nullopt);
+  EXPECT_EQ(cancelled.termination_cause, BackendTerminationCause::kCancellation);
+  EXPECT_EQ(cancelled.terminal_token_id, std::nullopt);
+}
+
 TEST(ChatSessionDecisionTest, ReasoningBoundaryRejectsRawCandidateWithoutStructuredReparse) {
   const std::string nested =
       R"(<tool_call>{"name":"lookup","arguments":{}}</tool_call>)";

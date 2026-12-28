@@ -268,7 +268,7 @@ PreparedChatPrompt PrepareMediaChatPrompt(const std::vector<MessageItem>& messag
   PreparedChatPrompt prepared;
   const bool florence = model.GetGenAIConfig().IsFlorence2();
   if (florence) {
-    prepared.prompt = GetFlorenceTaskPrompt(messages, images.size());
+    prepared.prompt = GetImageTaskPrompt(messages, images.size());
   } else {
     const auto messages_json = OnnxChatGenerator::TransformMessagesForMedia(messages);
     const char* tools = tool_ctx.tools_json.empty() ? nullptr : tool_ctx.tools_json.c_str();

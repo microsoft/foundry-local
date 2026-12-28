@@ -43,10 +43,10 @@ MediaInput CollectMediaInput(const Request& request) {
   return media;
 }
 
-std::string GetFlorenceTaskPrompt(const std::vector<MessageItem>& messages, size_t image_count) {
+std::string GetImageTaskPrompt(const std::vector<MessageItem>& messages, size_t image_count) {
   if (messages.size() != 1 || messages.front().role != FOUNDRY_LOCAL_ROLE_USER || image_count != 1) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
-             "Florence-2 requires one user message with one image and one task prompt");
+             "An image task requires one user message with one image and one task prompt");
   }
 
   const TextItem* prompt = nullptr;
@@ -55,28 +55,28 @@ std::string GetFlorenceTaskPrompt(const std::vector<MessageItem>& messages, size
       continue;
     }
     if (!part.view || part.view->type != FOUNDRY_LOCAL_ITEM_TEXT) {
-      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Florence-2 accepts only image and task text input");
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "An image task accepts only image and task text input");
     }
 
     const auto& text = static_cast<const TextItem&>(*part.view);
     if (text.text_type != FOUNDRY_LOCAL_TEXT_ITEM_TYPE_DEFAULT) {
-      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Florence-2 requires plain task text");
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "An image task requires plain task text");
     }
     if (text.text.find('\0') != std::string::npos) {
-      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Florence-2 task text must not contain NUL characters");
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Image task text must not contain NUL characters");
     }
 
     // The Chat Completions converter adds a whitespace placeholder to image-only messages.
     if (text.text.find_first_not_of(" \t\r\n") != std::string::npos) {
       if (prompt) {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Florence-2 requires exactly one task prompt");
+        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "An image task requires exactly one task prompt");
       }
       prompt = &text;
     }
   }
 
   if (!prompt) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Florence-2 requires nonempty task text, such as <CAPTION>");
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "An image task requires nonempty task text");
   }
   return prompt->text;
 }

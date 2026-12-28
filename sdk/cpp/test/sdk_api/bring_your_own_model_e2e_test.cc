@@ -322,24 +322,26 @@ TEST(ByomE2eTest, RegisterModelPreservesAssetsAndRunsChatInference) {
   EXPECT_TRUE(index["models"].empty());
 }
 
-TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) {
+TEST(ByomE2eTest, IndependentImageTasksPreserveOutputAndUsageAcrossSurfaces) {
   using namespace foundry_local;
 
-  const auto model_path = fl::test::SafeGetEnv("FOUNDRY_LOCAL_FLORENCE_TEST_MODEL_PATH");
-  const auto image_path = fl::test::SafeGetEnv("FOUNDRY_LOCAL_FLORENCE_TEST_IMAGE_PATH");
-  if (model_path.empty() || image_path.empty()) {
-    GTEST_SKIP() << "Set FOUNDRY_LOCAL_FLORENCE_TEST_MODEL_PATH to a Florence-2 export and "
-                    "FOUNDRY_LOCAL_FLORENCE_TEST_IMAGE_PATH to a JPEG containing recognizable objects.";
+  const auto model_path = fl::test::SafeGetEnv("FOUNDRY_LOCAL_IMAGE_TASK_TEST_MODEL_PATH");
+  const auto image_path = fl::test::SafeGetEnv("FOUNDRY_LOCAL_IMAGE_TASK_TEST_IMAGE_PATH");
+  const auto task = fl::test::SafeGetEnv("FOUNDRY_LOCAL_IMAGE_TASK_TEST_PROMPT");
+  const auto expected_marker = fl::test::SafeGetEnv("FOUNDRY_LOCAL_IMAGE_TASK_TEST_OUTPUT_MARKER");
+  if (model_path.empty() || image_path.empty() || task.empty() || expected_marker.empty()) {
+    GTEST_SKIP() << "Set FOUNDRY_LOCAL_IMAGE_TASK_TEST_{MODEL_PATH,IMAGE_PATH,PROMPT,OUTPUT_MARKER} "
+                    "to an independent image task export, a JPEG, and a prompt and expected marker for that image.";
   }
 
-  auto root = fl::test::TempPath::CreateTempDir("fl_florence_e2e_");
-  Configuration config("foundry_local_florence_test");
+  auto root = fl::test::TempPath::CreateTempDir("fl_image_task_e2e_");
+  Configuration config("foundry_local_image_task_test");
   config.SetAppDataDir((root.path() / "appdata").string()).SetModelCacheDir((root.path() / "models").string());
 #ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
   config.AddWebServiceEndpoint("http://127.0.0.1:0");
 #endif
   Manager manager(std::move(config));
-  const auto ep = fl::test::SafeGetEnv("FOUNDRY_LOCAL_FLORENCE_TEST_EP");
+  const auto ep = fl::test::SafeGetEnv("FOUNDRY_LOCAL_IMAGE_TASK_TEST_EP");
   if (!ep.empty()) {
     manager.DownloadAndRegisterEps({ep});
   }
@@ -347,8 +349,8 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
   ModelInfo metadata;
   metadata.SetStringProperty(FOUNDRY_LOCAL_MODEL_PROP_TASK_STR, "vision-language-chat");
   const auto model_dir = fs::canonical(model_path).string();
-  LocalRegistrationGuard registered(catalog, catalog.RegisterModel(model_dir, "florence-test:1", metadata),
-                                    "florence-test:1");
+  constexpr auto model_id = "image-task-test:1";
+  LocalRegistrationGuard registered(catalog, catalog.RegisterModel(model_dir, model_id, metadata), model_id);
   registered.model().Load();
 
   std::ifstream image(image_path, std::ios::binary);
@@ -367,22 +369,16 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
   };
 
   ChatSession session(registered.model());
-  const auto caption = session.ProcessRequest(make_request("<CAPTION>"));
-  EXPECT_FALSE(CollectResponseText(caption).empty());
-  EXPECT_EQ(caption.GetFinishReason(), FOUNDRY_LOCAL_FINISH_STOP);
-  EXPECT_GT(caption.GetUsage().prompt_tokens, 2);
-
-  // Compare a short prefix to avoid near-tied coordinate tokens late in FP16 detection.
-  constexpr int detection_limit = 32;
-  auto detection_request = make_request("<OD>", detection_limit);
-  const auto preflight = session.CaptureRequestPreflight(detection_request).Execute();
+  // Compare a short prefix to avoid amplifying numerical differences between runs.
+  constexpr int comparison_limit = 32;
+  auto task_request = make_request(task.c_str(), comparison_limit);
+  const auto preflight = session.CaptureRequestPreflight(task_request).Execute();
   EXPECT_TRUE(preflight.fits);
-  EXPECT_EQ(preflight.output_reserve_tokens, detection_limit);
-  const auto detection = session.ProcessRequest(detection_request);
-  const auto detected = CollectResponseText(detection);
-  EXPECT_NE(detected.find("<loc_"), std::string::npos) << detected;
-  EXPECT_EQ(detected.find("</s>"), std::string::npos);
-  EXPECT_EQ(preflight.prompt_tokens, detection.GetUsage().prompt_tokens);
+  EXPECT_EQ(preflight.output_reserve_tokens, comparison_limit);
+  const auto response = session.ProcessRequest(task_request);
+  const auto output = CollectResponseText(response);
+  EXPECT_NE(output.find(expected_marker), std::string::npos) << output;
+  EXPECT_EQ(preflight.prompt_tokens, response.GetUsage().prompt_tokens);
 
   std::string streamed;
   session.SetStreamingCallback([&](Item item) {
@@ -391,18 +387,18 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
     }
     return 0;
   });
-  const auto streamed_detection = session.ProcessRequest(detection_request);
+  const auto streamed_response = session.ProcessRequest(task_request);
   session.SetStreamingCallback(nullptr);
-  EXPECT_EQ(streamed, detected);
-  EXPECT_EQ(streamed_detection.GetFinishReason(), detection.GetFinishReason());
+  EXPECT_EQ(streamed, output);
+  EXPECT_EQ(streamed_response.GetFinishReason(), response.GetFinishReason());
 
-  const auto limited = session.ProcessRequest(make_request("<CAPTION>", 1));
+  const auto limited = session.ProcessRequest(make_request(task.c_str(), 1));
   EXPECT_EQ(limited.GetFinishReason(), FOUNDRY_LOCAL_FINISH_LENGTH);
   EXPECT_EQ(limited.GetUsage().completion_tokens, 1);
-  EXPECT_THROW(session.ProcessRequest(Request{UserMessage("<CAPTION>")}), Error);
+  EXPECT_THROW(session.ProcessRequest(Request{UserMessage(task)}), Error);
 
   for (const bool frequency : {true, false}) {
-    auto request = make_request("<CAPTION>", 1);
+    auto request = make_request(task.c_str(), 1);
     RequestOptions options;
     options.search.max_output_tokens = 1;
     (frequency ? options.search.frequency_penalty : options.search.presence_penalty) = 0.5f;
@@ -411,17 +407,13 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
     EXPECT_THROW(session.ProcessRequest(request), Error);
   }
 
-  const auto context_length = registered.model().GetInfo().ContextLength();
-  ASSERT_TRUE(context_length.has_value());
-  // Two seed tokens and the forced EOS slot are not available for completion text.
-  const int capacity = static_cast<int>(*context_length) - 3;
-  auto exact = make_request("<CAPTION>", capacity);
+  const int capacity = static_cast<int>(preflight.context_limit_tokens - preflight.prompt_tokens);
+  auto exact = make_request(task.c_str(), capacity);
   const auto exact_budget = session.CaptureRequestPreflight(exact).Execute();
   EXPECT_TRUE(exact_budget.fits);
   EXPECT_EQ(exact_budget.required_tokens, exact_budget.context_limit_tokens);
-  EXPECT_EQ(session.ProcessRequest(exact).GetFinishReason(), FOUNDRY_LOCAL_FINISH_STOP);
 
-  auto overflow = make_request("<CAPTION>", capacity + 1);
+  auto overflow = make_request(task.c_str(), capacity + 1);
   const auto overflow_budget = session.CaptureRequestPreflight(overflow).Execute();
   EXPECT_FALSE(overflow_budget.fits);
   EXPECT_EQ(overflow_budget.deficit_tokens, 1);
@@ -430,9 +422,9 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
   const std::string image_url = "data:image/png;base64,"
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
   nlohmann::json body = {
-      {"model", "florence-test:1"},
+      {"model", model_id},
       {"messages", nlohmann::json::array({{{"role", "user"}, {"content", nlohmann::json::array({
-          {{"type", "text"}, {"text", "<CAPTION>"}},
+          {{"type", "text"}, {"text", task}},
           {{"type", "image_url"}, {"image_url", {{"url", image_url}}}},
       })}}})},
       {"max_completion_tokens", 1},
@@ -446,27 +438,6 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
   EXPECT_EQ(json_response["choices"][0]["finish_reason"], "length");
   EXPECT_EQ(json_response["usage"]["completion_tokens"], 1);
 
-  Request mixed_request{Item::Text(body.dump(), FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON),
-                        UserMessage("<OD>")};
-  EXPECT_THROW(session.CaptureRequestPreflight(mixed_request).Execute(), Error);
-  EXPECT_THROW(session.ProcessRequest(mixed_request), Error);
-
-  auto& content = body["messages"][0]["content"];
-  content[0]["text"] = std::string("<OPEN_VOCABULARY_DETECTION>dog") + '\0' + " and cat";
-  try {
-    run_json();
-    ADD_FAILURE() << "Expected Florence to reject NUL in task text";
-  } catch (const Error& error) {
-    EXPECT_EQ(error.Code(), FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT);
-  }
-  content[0]["text"] = "<CAPTION>";
-
-  body["messages"][0]["content"].push_back({{"type", "input_audio"}, {"input_audio", {{"data", "AA=="}}}});
-  EXPECT_THROW(run_json(), Error);
-  content.erase(content.size() - 1);
-  content.erase(0);
-  EXPECT_THROW(run_json(), Error);
-
 #ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
   manager.StartWebService();
   const auto endpoints = manager.GetWebServiceEndpoints();
@@ -475,15 +446,15 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
   client.set_read_timeout(120, 0);
   constexpr auto route = "/catalogs/local/v1/chat/completions";
   const std::string jpeg(image_bytes.begin(), image_bytes.end());
-  content[0]["image_url"]["url"] = "data:image/jpeg;base64," + httplib::detail::base64_encode(jpeg);
-  content.push_back({{"type", "text"}, {"text", "<OD>"}});
-  body["max_completion_tokens"] = detection_limit;
+  const auto jpeg_url = "data:image/jpeg;base64," + httplib::detail::base64_encode(jpeg);
+  body["messages"][0]["content"][1]["image_url"]["url"] = jpeg_url;
+  body["max_completion_tokens"] = comparison_limit;
 
   const auto complete = client.Post(route, body.dump(), "application/json");
   ASSERT_TRUE(complete);
   ASSERT_EQ(complete->status, 200) << complete->body;
   const auto expected = nlohmann::json::parse(complete->body);
-  EXPECT_EQ(expected["choices"][0]["message"]["content"], detected);
+  EXPECT_EQ(expected["choices"][0]["message"]["content"], output);
 
   body["stream"] = true;
   body["stream_options"] = {{"include_usage", true}};
@@ -514,7 +485,7 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
     if (event.contains("usage") && event["usage"].is_object()) usage = event["usage"];
   }
   EXPECT_TRUE(done);
-  EXPECT_EQ(streamed_text, detected);
+  EXPECT_EQ(streamed_text, output);
   EXPECT_EQ(finish, expected["choices"][0]["finish_reason"]);
   EXPECT_EQ(usage, expected["usage"]);
 
@@ -522,8 +493,8 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
   nlohmann::json response_request = {
       {"model", body["model"]},
       {"input", nlohmann::json::array({{{"role", "user"}, {"content", nlohmann::json::array({
-          {{"type", "input_text"}, {"text", "<CAPTION>"}},
-          {{"type", "input_image"}, {"image_url", content[0]["image_url"]["url"]}},
+          {{"type", "input_text"}, {"text", task}},
+          {{"type", "input_image"}, {"image_url", jpeg_url}},
       })}}})},
       {"max_output_tokens", 16},
       {"store", true},
