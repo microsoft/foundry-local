@@ -62,6 +62,9 @@ std::string GetFlorenceTaskPrompt(const std::vector<MessageItem>& messages, size
     if (text.text_type != FOUNDRY_LOCAL_TEXT_ITEM_TYPE_DEFAULT) {
       FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Florence-2 requires plain task text");
     }
+    if (text.text.find('\0') != std::string::npos) {
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Florence-2 task text must not contain NUL characters");
+    }
 
     // The Chat Completions converter adds a whitespace placeholder to image-only messages.
     if (text.text.find_first_not_of(" \t\r\n") != std::string::npos) {

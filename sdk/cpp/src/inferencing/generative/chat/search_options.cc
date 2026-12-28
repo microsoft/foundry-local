@@ -35,19 +35,19 @@ void ValidateTopK(int top_k) {
   }
 }
 
-void ValidatePenalties(const SearchOptions& options) {
-  if (options.frequency_penalty.value_or(0.0f) != 0.0f) {
+}  // namespace
+
+void SearchOptions::ValidatePenalties() const {
+  if (frequency_penalty.value_or(0.0f) != 0.0f) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
              "nonzero frequency_penalty is not supported; ORT repetition_penalty has different semantics");
   }
 
-  if (options.presence_penalty.value_or(0.0f) != 0.0f) {
+  if (presence_penalty.value_or(0.0f) != 0.0f) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
              "nonzero presence_penalty is not supported; ORT diversity_penalty has different semantics");
   }
 }
-
-}  // namespace
 
 int ResolveMaxOutputTokens(const SearchOptions& options, int default_max_output_tokens) {
   const int max_output = options.max_output_tokens.value_or(default_max_output_tokens);
@@ -229,7 +229,7 @@ EngineTurnOptionsPlan BuildEngineTurnOptionsPlan(const SearchOptions& options,
                                                  const ToolCallContext& tool_ctx,
                                                  ChatBackendKind backend_kind,
                                                  bool prompt_opens_reasoning) {
-  ValidatePenalties(options);
+  options.ValidatePenalties();
   if (options.early_stopping.value_or(false)) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
              "early_stopping is not supported by Engine backends; it is a beam-search option and Engine "
@@ -283,7 +283,7 @@ int ApplySearchOptions(const SearchOptions& options,
                        ExecutionProvider ep,
                        bool use_full_context,
                        int default_max_output_tokens) {
-  ValidatePenalties(options);
+  options.ValidatePenalties();
 
   const int model_max_length = GetModelMaxContextLength(config);
 

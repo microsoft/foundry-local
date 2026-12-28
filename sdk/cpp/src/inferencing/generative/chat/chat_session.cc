@@ -1676,6 +1676,7 @@ void PrepareFlorenceRequest(PreparedChatRequest& prepared,
 
   prepared.options = SearchOptions::FromParameters(parameters);
   auto& options = prepared.options;
+  options.ValidatePenalties();
   if (options.do_sample.value_or(false) ||
       (options.temperature && *options.temperature != 0.0f && *options.temperature != 1.0f) ||
       (options.top_p && *options.top_p != 0.0f && *options.top_p != 1.0f) ||
@@ -1724,6 +1725,12 @@ std::unique_ptr<PreparedChatRequest> PrepareChatRequest(
       continue;
     }
 
+    const bool florence = model.GetGenAIConfig().IsFlorence2();
+    if (florence && request.items.size() != 1) {
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT,
+               "Florence-2 Chat Completions JSON must be the only item in the request");
+    }
+
     auto request_json = ParseJsonStrict(text_item.text);
     if (model_info.task == "coding") {
       // Reject coding media before decoding any image payload.
@@ -1754,7 +1761,6 @@ std::unique_ptr<PreparedChatRequest> PrepareChatRequest(
     prepared->json_message_count = TelemetryInternal::CountParsedJsonMessages(request_json);
     chat_completions::ApplyCatalogDefaults(chat_request, model_info.model_settings);
     prepared->json_model_name = chat_request.model;
-    const bool florence = model.GetGenAIConfig().IsFlorence2();
     if (florence && (chat_request.messages.size() != 1 ||
                      (chat_request.tools && !chat_request.tools->empty()))) {
       FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Florence-2 requires a single user message without tools");

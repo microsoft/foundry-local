@@ -5,6 +5,10 @@
 #include <foundry_local/foundry_local_cpp.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
+#include <httplib.h>
+#include <sstream>
+#endif
 
 #include "internal_api/test_model_cache.h"
 #include "utils/temp_path.h"
@@ -331,6 +335,9 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
   auto root = fl::test::TempPath::CreateTempDir("fl_florence_e2e_");
   Configuration config("foundry_local_florence_test");
   config.SetAppDataDir((root.path() / "appdata").string()).SetModelCacheDir((root.path() / "models").string());
+#ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
+  config.AddWebServiceEndpoint("http://127.0.0.1:0");
+#endif
   Manager manager(std::move(config));
   const auto ep = fl::test::SafeGetEnv("FOUNDRY_LOCAL_FLORENCE_TEST_EP");
   if (!ep.empty()) {
@@ -365,10 +372,12 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
   EXPECT_EQ(caption.GetFinishReason(), FOUNDRY_LOCAL_FINISH_STOP);
   EXPECT_GT(caption.GetUsage().prompt_tokens, 2);
 
-  auto detection_request = make_request("<OD>", 128);
+  // Compare a short prefix to avoid near-tied coordinate tokens late in FP16 detection.
+  constexpr int detection_limit = 32;
+  auto detection_request = make_request("<OD>", detection_limit);
   const auto preflight = session.CaptureRequestPreflight(detection_request).Execute();
   EXPECT_TRUE(preflight.fits);
-  EXPECT_EQ(preflight.output_reserve_tokens, 128);
+  EXPECT_EQ(preflight.output_reserve_tokens, detection_limit);
   const auto detection = session.ProcessRequest(detection_request);
   const auto detected = CollectResponseText(detection);
   EXPECT_NE(detected.find("<loc_"), std::string::npos) << detected;
@@ -392,6 +401,32 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
   EXPECT_EQ(limited.GetUsage().completion_tokens, 1);
   EXPECT_THROW(session.ProcessRequest(Request{UserMessage("<CAPTION>")}), Error);
 
+  for (const bool frequency : {true, false}) {
+    auto request = make_request("<CAPTION>", 1);
+    RequestOptions options;
+    options.search.max_output_tokens = 1;
+    (frequency ? options.search.frequency_penalty : options.search.presence_penalty) = 0.5f;
+    request.SetOptions(options);
+    EXPECT_THROW(session.CaptureRequestPreflight(request).Execute(), Error);
+    EXPECT_THROW(session.ProcessRequest(request), Error);
+  }
+
+  const auto context_length = registered.model().GetInfo().ContextLength();
+  ASSERT_TRUE(context_length.has_value());
+  // Two seed tokens and the forced EOS slot are not available for completion text.
+  const int capacity = static_cast<int>(*context_length) - 3;
+  auto exact = make_request("<CAPTION>", capacity);
+  const auto exact_budget = session.CaptureRequestPreflight(exact).Execute();
+  EXPECT_TRUE(exact_budget.fits);
+  EXPECT_EQ(exact_budget.required_tokens, exact_budget.context_limit_tokens);
+  EXPECT_EQ(session.ProcessRequest(exact).GetFinishReason(), FOUNDRY_LOCAL_FINISH_STOP);
+
+  auto overflow = make_request("<CAPTION>", capacity + 1);
+  const auto overflow_budget = session.CaptureRequestPreflight(overflow).Execute();
+  EXPECT_FALSE(overflow_budget.fits);
+  EXPECT_EQ(overflow_budget.deficit_tokens, 1);
+  EXPECT_THROW(session.ProcessRequest(overflow), Error);
+
   const std::string image_url = "data:image/png;base64,"
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
   nlohmann::json body = {
@@ -411,12 +446,79 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
   EXPECT_EQ(json_response["choices"][0]["finish_reason"], "length");
   EXPECT_EQ(json_response["usage"]["completion_tokens"], 1);
 
+  Request mixed_request{Item::Text(body.dump(), FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON),
+                        UserMessage("<OD>")};
+  EXPECT_THROW(session.CaptureRequestPreflight(mixed_request).Execute(), Error);
+  EXPECT_THROW(session.ProcessRequest(mixed_request), Error);
+
+  auto& content = body["messages"][0]["content"];
+  content[0]["text"] = std::string("<OPEN_VOCABULARY_DETECTION>dog") + '\0' + " and cat";
+  try {
+    run_json();
+    ADD_FAILURE() << "Expected Florence to reject NUL in task text";
+  } catch (const Error& error) {
+    EXPECT_EQ(error.Code(), FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT);
+  }
+  content[0]["text"] = "<CAPTION>";
+
   body["messages"][0]["content"].push_back({{"type", "input_audio"}, {"input_audio", {{"data", "AA=="}}}});
   EXPECT_THROW(run_json(), Error);
-  auto& content = body["messages"][0]["content"];
   content.erase(content.size() - 1);
   content.erase(0);
   EXPECT_THROW(run_json(), Error);
+
+#ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
+  manager.StartWebService();
+  const auto endpoints = manager.GetWebServiceEndpoints();
+  ASSERT_FALSE(endpoints.empty());
+  httplib::Client client(endpoints.front());
+  client.set_read_timeout(120, 0);
+  constexpr auto route = "/catalogs/local/v1/chat/completions";
+  const std::string jpeg(image_bytes.begin(), image_bytes.end());
+  content[0]["image_url"]["url"] = "data:image/jpeg;base64," + httplib::detail::base64_encode(jpeg);
+  content.push_back({{"type", "text"}, {"text", "<OD>"}});
+  body["max_completion_tokens"] = detection_limit;
+
+  const auto complete = client.Post(route, body.dump(), "application/json");
+  ASSERT_TRUE(complete);
+  ASSERT_EQ(complete->status, 200) << complete->body;
+  const auto expected = nlohmann::json::parse(complete->body);
+  EXPECT_EQ(expected["choices"][0]["message"]["content"], detected);
+
+  body["stream"] = true;
+  body["stream_options"] = {{"include_usage", true}};
+  const auto stream = client.Post(route, body.dump(), "application/json");
+  ASSERT_TRUE(stream);
+  ASSERT_EQ(stream->status, 200) << stream->body;
+  std::istringstream events(stream->body);
+  std::string streamed_text;
+  nlohmann::json finish;
+  nlohmann::json usage;
+  bool done = false;
+  for (std::string line; std::getline(events, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.compare(0, 6, "data: ") != 0) continue;
+    if (line == "data: [DONE]") {
+      done = true;
+      break;
+    }
+
+    const auto event = nlohmann::json::parse(line.substr(6));
+    ASSERT_FALSE(event.contains("error")) << event;
+    for (const auto& choice : event.at("choices")) {
+      if (const auto text = choice.at("delta").find("content"); text != choice.at("delta").end() && text->is_string()) {
+        streamed_text += text->get<std::string>();
+      }
+      if (!choice.at("finish_reason").is_null()) finish = choice.at("finish_reason");
+    }
+    if (event.contains("usage") && event["usage"].is_object()) usage = event["usage"];
+  }
+  EXPECT_TRUE(done);
+  EXPECT_EQ(streamed_text, detected);
+  EXPECT_EQ(finish, expected["choices"][0]["finish_reason"]);
+  EXPECT_EQ(usage, expected["usage"]);
+  manager.StopWebService();
+#endif
 }
 
 TEST(ByomE2eTest, RegistrationsPersistAcrossManagerRecreation) {
