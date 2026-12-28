@@ -537,7 +537,7 @@ TEST(ByomE2eTest, FlorenceRunsIndependentVisionTasksAndPreservesLocationTokens) 
     const auto continuation = client.Post(responses_route, response_request.dump(), "application/json");
     ASSERT_TRUE(continuation);
     EXPECT_EQ(continuation->status, 400) << continuation->body;
-    EXPECT_NE(continuation->body.find("Florence-2 does not support previous_response_id"), std::string::npos)
+    EXPECT_NE(continuation->body.find("This model does not support previous_response_id"), std::string::npos)
         << continuation->body;
   };
   expect_rejected_continuation();

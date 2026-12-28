@@ -337,10 +337,10 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> ResponsesHandler::handle(
 
   tracker->SetModelId(model_name);
 
-  if (params.previous_response_id && loaded->GetGenAIConfig().IsFlorence2()) {
+  if (params.previous_response_id && !loaded->SupportsResponseContinuation()) {
     tracker->SetStatus(ActionStatus::kClientError);
     return ErrorResponse(Status::CODE_400, "Unsupported continuation",
-                         "Florence-2 does not support previous_response_id; send an independent image task");
+                         "This model does not support previous_response_id; send an independent request");
   }
 
   // 3. Open the response lease. For a continuation this validates the chain and its model before anything is reused,

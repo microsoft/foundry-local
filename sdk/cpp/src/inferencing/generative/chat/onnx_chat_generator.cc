@@ -424,16 +424,14 @@ std::unique_ptr<OnnxChatGenerator> OnnxChatGenerator::CreatePrepared(
     const ToolCallContext& tool_ctx,
     bool use_full_context) {
   const int input_token_count = static_cast<int>(prepared.prompt_token_count);
-  const bool florence = prepared.decoder_seed_tokens.has_value();
-  const int decoder_input_token_count = prepared.decoder_seed_tokens.value_or(input_token_count);
+  const bool florence = model.GetGenAIConfig().IsFlorence2();
+  const auto decoder_budget = prepared.decoder_budget.value_or(DecoderTokenBudget{input_token_count, 0});
   auto gen_params = OgaGeneratorParams::Create(model.GetOgaModel());
   const int default_max_output_tokens = GetDefaultMaxOutputTokens(prepared.HasMedia());
   const int max_output_tokens = ResolveMaxOutputTokens(options, default_max_output_tokens);
-  // Account for the forced EOS slot separately from the caller's output budget.
-  const int reserved_eos_tokens = florence ? 1 : 0;
   const int max_length =
-      ApplySearchOptions(options, decoder_input_token_count + reserved_eos_tokens, model.GetGenAIConfig(), *gen_params,
-                         model.EP(), use_full_context && !florence, default_max_output_tokens);
+      ApplySearchOptions(options, decoder_budget.InputOverhead(), model.GetGenAIConfig(), *gen_params,
+                         model.EP(), use_full_context && !prepared.decoder_budget, default_max_output_tokens);
 
   auto reasoning_markers = florence ? ReasoningMarkers{} : ResolveReasoningMarkers(tool_ctx, model);
   const bool prompt_opens_reasoning =
@@ -458,7 +456,7 @@ std::unique_ptr<OnnxChatGenerator> OnnxChatGenerator::CreatePrepared(
   auto stream = florence ? preprocessor.CreateMediaTokenizerStream() : preprocessor.CreateTokenizerStream();
   return std::unique_ptr<OnnxChatGenerator>(
       new OnnxChatGenerator(std::move(gen_params), std::move(generator), std::move(stream), model,
-                            input_token_count, decoder_input_token_count, max_length, max_output_tokens,
+                            input_token_count, decoder_budget.input_tokens, max_length, max_output_tokens,
                             std::move(reasoning_markers), prompt_opens_reasoning, std::move(prepared.media_tensors)));
 }
 

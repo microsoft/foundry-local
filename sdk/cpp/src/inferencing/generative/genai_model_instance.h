@@ -25,6 +25,11 @@ namespace fl {
 
 class OnnxChatEngine;
 
+enum class ChatTurnMode {
+  kConversational,
+  kIndependentImageTask,
+};
+
 // Capabilities proven from rendered chat-template probes for the loaded model package.
 // Probe failures and ambiguous projections leave the corresponding capability disabled.
 struct ModelCapabilities {
@@ -72,6 +77,10 @@ class GenAIModelInstance {
   ILogger& GetLogger() const { return logger_; }
   ExecutionProvider EP() const { return ep_; }
   bool IsMultiModal() const;
+  ChatTurnMode GetChatTurnMode() const {
+    return genai_config_.IsFlorence2() ? ChatTurnMode::kIndependentImageTask : ChatTurnMode::kConversational;
+  }
+  bool SupportsResponseContinuation() const { return GetChatTurnMode() == ChatTurnMode::kConversational; }
   const std::string& ModelType() const { return model_type_; }
   bool SupportsToolCalling() const { return capabilities_.supports_tool_calling; }
   bool HasNativeQwenXmlToolCalls() const { return capabilities_.native_qwen_xml_tool_calls; }

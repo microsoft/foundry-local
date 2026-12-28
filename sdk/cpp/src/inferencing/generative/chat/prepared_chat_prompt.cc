@@ -27,6 +27,13 @@ PreparedChatPrompt::~PreparedChatPrompt() = default;
 PreparedChatPrompt::PreparedChatPrompt(PreparedChatPrompt&&) noexcept = default;
 PreparedChatPrompt& PreparedChatPrompt::operator=(PreparedChatPrompt&&) noexcept = default;
 
+int64_t PreparedChatPrompt::PreflightContextLimit(int64_t context_limit) const {
+  if (!decoder_budget) return context_limit;
+
+  // The encoder input already fit. Express decoder headroom in the prompt-plus-output budget.
+  return prompt_token_count + context_limit - decoder_budget->InputOverhead();
+}
+
 PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessages& messages,
                                          GenAIModelInstance& model,
                                          const ToolCallContext& tool_ctx) {
@@ -339,7 +346,8 @@ PreparedChatPrompt PrepareMediaChatPrompt(const std::vector<MessageItem>& messag
       FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "Florence-2 processor returned invalid encoder token count");
     }
 
-    prepared.decoder_seed_tokens = static_cast<int>(shape.back());
+    // The decoder starts with its own seed and reserves a final position for forced EOS.
+    prepared.decoder_budget = DecoderTokenBudget{.input_tokens = static_cast<int>(shape.back()), .reserved_tokens = 1};
     prepared.prompt_token_count = source_shape[1] + image_count;
   }
   return prepared;
