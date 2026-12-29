@@ -13,28 +13,69 @@ public class DefaultProcessRunnerTests
     [InlineData(false)]
     public void Run_DescendantKeepsOnePipeOpen_UsesRemainingTimeout(bool stdout)
     {
-        // The direct process and the inherited writer each run for less than
-        // the timeout, but together exceed it. Both finish even on a broken runner.
-        var runner = new DefaultProcessRunner();
-        if (OperatingSystem.IsWindows())
+        // Each stage fits the budget alone, but the two together exceed it.
+        // Only mark the writer as started once the direct process has exited.
+        var directory = Directory.CreateTempSubdirectory("foundry-pipe-");
+        var started = Path.Combine(directory.FullName, "started");
+        var finished = Path.Combine(directory.FullName, "finished");
+        try
         {
-            // Redirect one stream so the other inherits the runner's pipe.
-            var script = $"""
-                $child = New-Object System.Diagnostics.ProcessStartInfo
-                $child.FileName = Join-Path $PSHOME 'powershell.exe'
-                $child.Arguments = '-NoProfile -NonInteractive -Command Start-Sleep 2'
-                $child.UseShellExecute = $false
-                $child.RedirectStandard{(stdout ? "Error" : "Output")} = $true
-                Start-Sleep 2
-                [System.Diagnostics.Process]::Start($child).Dispose()
-                """;
-            Assert.Throws<TimeoutException>(() => runner.Run("powershell.exe",
-                ["-NoProfile", "-NonInteractive", "-Command", script], timeoutMs: 3000));
+            var runner = new DefaultProcessRunner();
+            string executable;
+            string[] arguments;
+            if (OperatingSystem.IsWindows())
+            {
+                executable = "powershell.exe";
+                var script = $"""
+                    $child = New-Object System.Diagnostics.ProcessStartInfo
+                    $child.FileName = Join-Path $PSHOME 'powershell.exe'
+                    $child.EnvironmentVariables['PIPE_DIR'] = '{directory.FullName.Replace("'", "''")}'
+                    $child.Arguments = "-NoProfile -NonInteractive -Command " +
+                        "Wait-Process -Id $PID -Timeout 10 -ErrorAction SilentlyContinue; " +
+                        'New-Item $env:PIPE_DIR\started -ItemType Directory | Out-Null; ' +
+                        'Start-Sleep 3; New-Item $env:PIPE_DIR\finished -ItemType Directory | Out-Null'
+                    $child.UseShellExecute = $false
+                    $child.RedirectStandard{(stdout ? "Error" : "Output")} = $true
+                    [System.Diagnostics.Process]::Start($child).Dispose()
+                    Start-Sleep 3
+                    """;
+                arguments = ["-NoProfile", "-NonInteractive", "-Command", script];
+            }
+            else
+            {
+                executable = "/bin/sh";
+                // In a subshell $$ still identifies the direct shell.
+                var script = $"""
+                    cd "$1" || exit 1
+                    sleep 3
+                    (
+                        for i in 1 2 3 4 5 6 7 8 9 10; do
+                            kill -0 $$ 2>/dev/null || break
+                            sleep 0.1
+                        done
+                        kill -0 $$ 2>/dev/null && exit 1
+                        mkdir started
+                        sleep 3
+                        mkdir finished
+                    ) {(stdout ? "2" : "1")}>/dev/null &
+                    """;
+                arguments = ["-c", script, "foundry-pipe", directory.FullName];
+            }
+
+            var error = Record.Exception(() => runner.Run(executable, arguments, timeoutMs: 4500));
+            var startedAtReturn = Directory.Exists(started);
+            var finishedAtReturn = Directory.Exists(finished);
+
+            // Let the bounded writer finish before removing its directory.
+            var completed = SpinWait.SpinUntil(() => Directory.Exists(finished), TimeSpan.FromSeconds(15));
+            Assert.IsType<TimeoutException>(error);
+            Assert.True(startedAtReturn, "The writer must have observed the direct process exit.");
+            Assert.False(finishedAtReturn, "Run waited for the inherited pipe to close.");
+            Assert.True(completed, "The writer did not finish.");
         }
-        else
+        finally
         {
-            var script = $"sleep 2; sleep 2 {(stdout ? "2" : "1")}>/dev/null &";
-            Assert.Throws<TimeoutException>(() => runner.Run("/bin/sh", ["-c", script], timeoutMs: 3000));
+            directory.Delete(recursive: true);
         }
     }
 
