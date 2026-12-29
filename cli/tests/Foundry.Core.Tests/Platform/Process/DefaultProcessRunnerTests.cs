@@ -7,6 +7,50 @@ namespace Foundry.Core.Tests.Platform.Process;
 
 public class DefaultProcessRunnerTests
 {
+    [Theory]
+    [Trait("Category", "Unit")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Run_DescendantKeepsOnePipeOpen_UsesRemainingTimeout(bool stdout)
+    {
+        // The direct process and the inherited writer each run for less than
+        // the timeout, but together exceed it. Both finish even on a broken runner.
+        var runner = new DefaultProcessRunner();
+        if (OperatingSystem.IsWindows())
+        {
+            // Redirect one stream so the other inherits the runner's pipe.
+            var script = $"""
+                $child = New-Object System.Diagnostics.ProcessStartInfo
+                $child.FileName = Join-Path $PSHOME 'powershell.exe'
+                $child.Arguments = '-NoProfile -NonInteractive -Command Start-Sleep 2'
+                $child.UseShellExecute = $false
+                $child.RedirectStandard{(stdout ? "Error" : "Output")} = $true
+                Start-Sleep 2
+                [System.Diagnostics.Process]::Start($child).Dispose()
+                """;
+            Assert.Throws<TimeoutException>(() => runner.Run("powershell.exe",
+                ["-NoProfile", "-NonInteractive", "-Command", script], timeoutMs: 3000));
+        }
+        else
+        {
+            var script = $"sleep 2; sleep 2 {(stdout ? "2" : "1")}>/dev/null &";
+            Assert.Throws<TimeoutException>(() => runner.Run("/bin/sh", ["-c", script], timeoutMs: 3000));
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Run_NormalExit_CapturesBothStreamsAndExitCode()
+    {
+        var runner = new DefaultProcessRunner();
+        var result = OperatingSystem.IsWindows()
+            ? runner.Run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+                "[Console]::Out.Write('out'); [Console]::Error.Write('err'); exit 17"])
+            : runner.Run("/bin/sh", ["-c", "printf out; printf err >&2; exit 17"]);
+
+        Assert.Equal(new ProcessRunResult(17, "out", "err"), result);
+    }
+
     [Fact]
     [Trait("Category", "Unit")]
     public void Start_BogusExecutable_ThrowsFileNotFound()

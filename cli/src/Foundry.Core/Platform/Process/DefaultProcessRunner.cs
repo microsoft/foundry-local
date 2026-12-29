@@ -47,24 +47,41 @@ internal sealed partial class DefaultProcessRunner : IProcessRunner
             process.StandardInput.Close();
         }
 
-        // Read both streams concurrently to avoid deadlocking on the OS pipe buffer.
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
-        var stderrTask = process.StandardError.ReadToEndAsync();
+        // A descendant can keep either pipe open after the direct process exits.
+        // Share one deadline across process exit and both concurrent reads.
+        using var stdout = process.StandardOutput;
+        using var stderr = process.StandardError;
+        using var cancellation = new CancellationTokenSource();
+        var timer = Stopwatch.StartNew();
+        TimeSpan Remaining() => timeoutMs < 0
+            ? TimeSpan.FromMilliseconds(timeoutMs)
+            : TimeSpan.FromMilliseconds(Math.Max(0, timeoutMs - timer.ElapsedMilliseconds));
 
-        if (!process.WaitForExit(timeoutMs))
+        var reads = Task.WhenAll(
+            stdout.ReadToEndAsync(cancellation.Token),
+            stderr.ReadToEndAsync(cancellation.Token));
+
+        try
         {
-            try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
-            throw new TimeoutException(
-                $"Process '{fileName}' did not exit within {timeoutMs}ms.");
+            if (!process.WaitForExit(Remaining()))
+            {
+                try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
+                throw new TimeoutException(
+                    $"Process '{fileName}' did not exit within {timeoutMs}ms.");
+            }
+
+            var output = reads.WaitAsync(Remaining()).GetAwaiter().GetResult();
+            return new ProcessRunResult(process.ExitCode, output[0], output[1]);
         }
-
-        // After WaitForExit returns true, ensure async stream reads complete too.
-        process.WaitForExit();
-
-        return new ProcessRunResult(
-            process.ExitCode,
-            stdoutTask.GetAwaiter().GetResult(),
-            stderrTask.GetAwaiter().GetResult());
+        catch (TimeoutException)
+        {
+            // A pending pipe read may fault during disposal. Observe it without
+            // waiting for an inherited writer to close its handle.
+            cancellation.Cancel();
+            _ = reads.ContinueWith(static task => _ = task.Exception,
+                CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            throw;
+        }
     }
 
     public ProcessRunResult? TryRun(
