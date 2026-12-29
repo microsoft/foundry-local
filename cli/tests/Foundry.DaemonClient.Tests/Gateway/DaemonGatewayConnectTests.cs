@@ -5,6 +5,7 @@ using Foundry.Core.Daemon;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Daemon.Ipc.Contracts;
 using Foundry.Core.Errors;
+using Foundry.Core.Sdk.Dtos;
 using Foundry.DaemonClient.Gateway;
 using Foundry.DaemonClient.Process;
 using Foundry.DaemonClient.Tests.TestDoubles;
@@ -154,6 +155,25 @@ public class DaemonGatewayConnectTests
         var ex = await Assert.ThrowsAsync<DaemonUnreachableException>(
             () => gateway.ConnectAsync(CancellationToken.None));
         Assert.Contains("not found", ex.Message);
+        Assert.Equal(1, spawnLock.ReleaseCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ConnectAsync_InvalidRelativeCachePath_ReportsInvalidArgumentWithoutSpawning()
+    {
+        var connector = new ScriptedConnector(_ => null);
+        var spawnLock = new RecordingLock();
+        var launcher = new RecordingLauncher();
+        var gateway = NewGateway(connector, spawnLock, launcher);
+        var options = new DaemonSpawnOptions(CacheDirectory: "relative\0cache");
+
+        var ex = await Assert.ThrowsAsync<FoundryException>(
+            () => gateway.ConnectAsync(options, CancellationToken.None));
+
+        Assert.Equal(ErrorCode.InvalidArgument, ex.ErrorCode);
+        Assert.Contains("cache directory", ex.Message);
+        Assert.Empty(launcher.SpawnCalls);
         Assert.Equal(1, spawnLock.ReleaseCount);
     }
 

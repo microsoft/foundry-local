@@ -3,6 +3,7 @@
 
 using System.Globalization;
 using Foundry.Core.Config;
+using Foundry.Core.Errors;
 
 namespace Foundry.Core.Sdk.Dtos;
 
@@ -25,7 +26,7 @@ namespace Foundry.Core.Sdk.Dtos;
 /// <param name="CacheDirectory">
 /// Optional <c>--cache-directory</c>. When non-empty, forwarded to the daemon
 /// before SDK initialization so <c>Configuration.ModelCacheDir</c> is fixed for
-/// the lifetime of that daemon process.
+/// the lifetime of that daemon process. Relative paths are resolved in the CLI.
 /// </param>
 /// <param name="LogLevel">
 /// Optional <c>--log-level</c>. When non-empty, forwarded to the daemon as
@@ -74,7 +75,7 @@ public sealed record DaemonSpawnOptions(
         if (!string.IsNullOrWhiteSpace(CacheDirectory))
         {
             args.Add("--cache-directory");
-            args.Add(CacheDirectory);
+            args.Add(ResolveCacheDirectory(CacheDirectory));
         }
         if (!string.IsNullOrWhiteSpace(LogLevel))
         {
@@ -82,5 +83,21 @@ public sealed record DaemonSpawnOptions(
             args.Add(ConfigValueParser.ParseLogLevel(LogLevel));
         }
         return args;
+    }
+
+    private static string ResolveCacheDirectory(string directory)
+    {
+        try
+        {
+            return Path.IsPathFullyQualified(directory) ? directory : Path.GetFullPath(directory);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            throw new FoundryException(
+                ErrorCode.InvalidArgument,
+                "The configured cache directory path is invalid.",
+                hint: "Set cache-directory to a valid directory path and retry.",
+                innerException: ex);
+        }
     }
 }

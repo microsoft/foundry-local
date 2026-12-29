@@ -2,8 +2,11 @@
 // Licensed under the MIT License.
 
 using System.ComponentModel;
+using Foundry.Core.Config;
+using Foundry.Core.Daemon;
 using Foundry.Core.Errors;
 using Foundry.DaemonClient.Process;
+using NSubstitute;
 
 namespace Foundry.DaemonClient.Tests.Process;
 
@@ -66,25 +69,28 @@ public class DaemonProcessLauncherTests
         Assert.Contains("reinstall", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(2)]
+    [InlineData(5)]
     [Trait("Category", "Unit")]
-    public void Launch_PreservesWin32Exception_WhenProcessStartFails()
+    public void Launch_ReportsWorkingDirectoryAndDoesNotRetry_WhenProcessStartFails(int nativeError)
     {
-        var native = new Win32Exception(2, "cannot start");
-        var sut = new SystemProcessLauncher(_ => throw native);
-        var existingFile = Path.GetTempFileName();
-        try
+        var native = new Win32Exception(nativeError, "cannot start");
+        var workingDirectories = new List<string>();
+        var sut = new SystemProcessLauncher(psi =>
         {
-            var ex = Assert.Throws<DaemonUnreachableException>(
-                () => sut.Launch(existingFile, Array.Empty<string>(), CancellationToken.None));
+            workingDirectories.Add(psi.WorkingDirectory);
+            throw native;
+        }, Substitute.For<IEnvironmentReader>());
 
-            Assert.Same(native, ex.InnerException);
-            Assert.Contains("cannot start", ex.Message);
-        }
-        finally
-        {
-            File.Delete(existingFile);
-        }
+        var ex = Assert.Throws<DaemonUnreachableException>(() =>
+            sut.Launch(typeof(DaemonProcessLauncherTests).Assembly.Location, Array.Empty<string>(), CancellationToken.None));
+
+        Assert.Same(native, ex.InnerException);
+        Assert.Contains("cannot start", ex.Message);
+        Assert.Contains(Assert.Single(workingDirectories), ex.Message);
+        Assert.DoesNotContain("reinstall", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("accessible", ex.Hint);
     }
 
     [Fact]
@@ -113,7 +119,8 @@ public class DaemonProcessLauncherTests
         // bInheritHandles and leaks the CLI's stdout handle to the daemon). On
         // non-Windows a shell wrapper detaches the daemon's standard streams.
         System.Diagnostics.ProcessStartInfo? captured = null;
-        var sut = new SystemProcessLauncher(psi => { captured = psi; return null; });
+        var sut = new SystemProcessLauncher(
+            psi => { captured = psi; return null; }, Substitute.For<IEnvironmentReader>());
         var existingFile = Path.GetTempFileName();
         try
         {
@@ -138,6 +145,49 @@ public class DaemonProcessLauncherTests
         finally
         {
             File.Delete(existingFile);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Unit")]
+    public void Launch_UsesStableDirectoryAndPreservesCallerRelativePathOverrides(bool passServerArguments)
+    {
+        var callerDirectory = Environment.CurrentDirectory;
+        var executable = typeof(DaemonProcessLauncherTests).Assembly.Location;
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var expectedDirectory = Path.IsPathFullyQualified(profile) && Directory.Exists(profile)
+            ? profile
+            : Path.GetDirectoryName(executable);
+        var environment = Substitute.For<IEnvironmentReader>();
+        environment.Get(DaemonPaths.HomeEnvironmentVariable).Returns("daemon state");
+        environment.Get(EnvironmentVariables.Home).Returns("foundry home");
+        var runtimeDirectory = Path.Combine(callerDirectory, "run");
+        environment.Get("XDG_RUNTIME_DIR").Returns(passServerArguments ? runtimeDirectory : "run");
+        var arguments = passServerArguments ? new[] { "--port", "1234" } : Array.Empty<string>();
+
+        System.Diagnostics.ProcessStartInfo? captured = null;
+        var sut = new SystemProcessLauncher(psi => { captured = psi; return null; }, environment);
+        Assert.Throws<DaemonUnreachableException>(() => sut.Launch(executable, arguments, CancellationToken.None));
+
+        Assert.NotNull(captured);
+        Assert.Equal(expectedDirectory, captured.WorkingDirectory);
+        Assert.Equal(callerDirectory, Environment.CurrentDirectory);
+        var firstDaemonArgument = OperatingSystem.IsWindows() ? 0 : captured.ArgumentList.IndexOf(executable) + 1;
+        var overrides = new Dictionary<string, string>(StringComparer.Ordinal);
+        var daemonArguments = DaemonLaunchEnvironment.ApplyPathOverrides(
+            captured.ArgumentList.Skip(firstDaemonArgument).ToArray(), overrides.Add);
+        Assert.Equal(arguments, daemonArguments);
+        Assert.Equal(Path.Combine(callerDirectory, "daemon state"), overrides[DaemonPaths.HomeEnvironmentVariable]);
+        Assert.Equal(Path.Combine(callerDirectory, "foundry home"), overrides[EnvironmentVariables.Home]);
+        if (passServerArguments || OperatingSystem.IsWindows())
+        {
+            Assert.DoesNotContain("XDG_RUNTIME_DIR", overrides.Keys);
+        }
+        else
+        {
+            Assert.Equal(runtimeDirectory, overrides["XDG_RUNTIME_DIR"]);
         }
     }
 

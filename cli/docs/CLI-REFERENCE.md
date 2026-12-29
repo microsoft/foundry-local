@@ -22,6 +22,12 @@ This is the current user-facing command reference for `foundry`.
 
 Effective settings are resolved in this order: CLI option → environment variable → persisted config → built-in default.
 
+The CLI starts the daemon in the user profile directory (or beside the daemon
+executable if the profile directory is unavailable), not in the invoking shell's
+working directory. Relative cache and Foundry home paths still resolve from the
+invoking shell when the daemon starts. On Unix, the socket path must fit the
+platform's length limit after resolving it to an absolute path.
+
 For troubleshooting, persist debug logging before starting a new daemon:
 
 ```text
