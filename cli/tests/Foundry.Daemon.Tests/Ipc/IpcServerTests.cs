@@ -31,7 +31,8 @@ public class IpcServerTests
     {
         if (address.Kind == DaemonAddress.AddressKind.WindowsNamedPipe)
         {
-            var pipe = new NamedPipeClientStream(".", address.Value, PipeDirection.InOut, PipeOptions.Asynchronous);
+            var pipe = new NamedPipeClientStream(".", address.Value, PipeDirection.InOut,
+                PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
             await pipe.ConnectAsync(cancellationToken);
             return pipe;
         }
@@ -107,6 +108,67 @@ public class IpcServerTests
         var rule = Assert.Single(rules.OfType<PipeAccessRule>());
         Assert.Equal(AccessControlType.Allow, rule.AccessControlType);
         Assert.Equal(identity.User, rule.IdentityReference);
+    }
+
+    [Fact]
+    public async Task WindowsServer_RequiresExclusiveInitialPipe()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var address = CreateIsolatedAddress();
+        var dispatcher = new IpcDispatcher(new StubStateProvider());
+        await using var server = new IpcServer(address, dispatcher, "daemon-1.0");
+        await using (var existing = new NamedPipeServerStream(address.Value, PipeDirection.InOut,
+            NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
+        {
+            await Assert.ThrowsAsync<Foundry.Daemon.Lifecycle.Contracts.DaemonBindContentionException>(
+                () => server.StartAsync());
+        }
+
+        await using var replacement = new IpcServer(address, dispatcher, "daemon-1.0");
+        await replacement.StartAsync();
+    }
+
+    [Fact]
+    public async Task WindowsServer_RejectsAnonymousHandshake()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var address = CreateIsolatedAddress();
+        await using var server = new IpcServer(address, new IpcDispatcher(new StubStateProvider()), "daemon-1.0");
+        await server.StartAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var client = new NamedPipeClientStream(".", address.Value, PipeDirection.InOut,
+            PipeOptions.Asynchronous, TokenImpersonationLevel.Anonymous);
+        await client.ConnectAsync(cts.Token);
+        await SendAsync(client, new DaemonHandshakeMessage(HandshakeRoles.Client, ProtocolVersion.Current, "test"), cts.Token);
+
+        await using var frames = NdjsonFramer.ReadFramesAsync(client, cts.Token).GetAsyncEnumerator(cts.Token);
+        Assert.False(await frames.MoveNextAsync());
+    }
+
+    [Fact]
+    public async Task WindowsServer_ImmediateStopReleasesPipe()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var address = CreateIsolatedAddress();
+        await using var server = new IpcServer(address, new IpcDispatcher(new StubStateProvider()), "daemon-1.0");
+        await server.StartAsync();
+        await server.StopAsync(TimeSpan.FromSeconds(5));
+
+        await using var freshPipe = new NamedPipeServerStream(address.Value, PipeDirection.InOut,
+            NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance);
     }
 
     [Fact]
