@@ -31,7 +31,8 @@ public class FileLogTailerTests
 
             var result = await FileLogTailer.ReadLastLinesAsync(stream, 2, CancellationToken.None);
 
-            Assert.Equal(replacement.Length == 0 ? Array.Empty<string>() : new[] { "new" }, result);
+            Assert.Equal(replacement.Length == 0 ? Array.Empty<string>() : new[] { "new" }, result.Lines);
+            Assert.Equal(replacement.Length, result.EndOffset);
         }
         finally
         {
@@ -141,7 +142,7 @@ public class FileLogTailerTests
         {
             await File.WriteAllTextAsync(path, text, new UTF8Encoding(false));
             var result = await new FileLogTailer().ReadLastLinesAsync(path, count, CancellationToken.None);
-            Assert.Equal(expected, result);
+            Assert.Equal(expected, result.Lines);
         }
         finally
         {
@@ -158,7 +159,7 @@ public class FileLogTailerTests
         {
             await File.WriteAllTextAsync(path, $"discard\n{longLine}\r\nlast\n", new UTF8Encoding(false));
             var result = await new FileLogTailer().ReadLastLinesAsync(path, 2, CancellationToken.None);
-            Assert.Equal(new[] { longLine, "last" }, result);
+            Assert.Equal(new[] { longLine, "last" }, result.Lines);
         }
         finally
         {
@@ -180,10 +181,8 @@ public class FileLogTailerTests
 
             var tailer = new FileLogTailer(TimeSpan.FromMilliseconds(10));
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            await using var reader = tailer.FollowAsync(path, cts.Token).GetAsyncEnumerator();
+            await using var reader = tailer.FollowAsync(path, 0, null, cts.Token).GetAsyncEnumerator();
 
-            // MoveNextAsync seeds the initial file length before its first await.
-            // A background task plus a sleep can instead start after the append.
             var next = reader.MoveNextAsync().AsTask();
             var payload = new string('x', 200_000);
             var collected = new StringBuilder();
@@ -229,11 +228,51 @@ public class FileLogTailerTests
 
             var lines = await tailer.ReadLastLinesAsync(path, lines: 2, CancellationToken.None);
 
-            Assert.Equal(new[] { "d", "e" }, lines);
+            Assert.Equal(new[] { "d", "e" }, lines.Lines);
         }
         finally
         {
             try { File.Delete(path); } catch { /* best effort */ }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FollowAsync_RetriesSuccessorLookupAfterDirectoryError(bool accessDenied)
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, $"follow-{Guid.NewGuid():N}"));
+        try
+        {
+            var current = Path.Combine(directory.FullName, "current.log");
+            var rotated = Path.Combine(directory.FullName, "rotated.log");
+            await File.WriteAllTextAsync(current, "old\nappended\n");
+            await File.WriteAllTextAsync(rotated, "new log\n");
+            var failed = false;
+            string? FindSuccessor(string path)
+            {
+                if (!failed)
+                {
+                    failed = true;
+                    throw accessDenied
+                        ? new UnauthorizedAccessException("Directory temporarily inaccessible.")
+                        : new IOException("Directory temporarily unavailable.");
+                }
+                return path == current ? rotated : null;
+            }
+
+            var tailer = new FileLogTailer(TimeSpan.FromMilliseconds(10));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await using var reader = tailer.FollowAsync(current, "old\n".Length, FindSuccessor, cts.Token).GetAsyncEnumerator();
+
+            Assert.True(await reader.MoveNextAsync());
+            Assert.Equal("appended\n", reader.Current);
+            Assert.True(await reader.MoveNextAsync());
+            Assert.Equal("new log\n", reader.Current);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
         }
     }
 }

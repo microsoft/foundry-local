@@ -3,6 +3,8 @@
 
 namespace Foundry.Cli.Commands.Server;
 
+internal sealed record LogSnapshot(IReadOnlyList<string> Lines, long EndOffset);
+
 /// <summary>
 /// Test seam for <c>foundry server logs</c>. Production wiring uses
 /// <see cref="FileLogTailer"/>; tests substitute an in-memory stub so the
@@ -12,15 +14,14 @@ internal interface ILogTailer
 {
     /// <summary>
     /// Returns the last <paramref name="lines"/> physical lines of
-    /// <paramref name="path"/>. If the file has fewer lines, returns all of
-    /// them. <paramref name="lines"/> must be greater than zero.
+    /// <paramref name="path"/> and the byte offset where the snapshot ends.
     /// </summary>
-    Task<IReadOnlyList<string>> ReadLastLinesAsync(string path, int lines, CancellationToken cancellationToken);
+    Task<LogSnapshot> ReadLastLinesAsync(string path, int lines, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Yields newline-terminated chunks appended to <paramref name="path"/>
-    /// after the snapshot returned by <see cref="ReadLastLinesAsync"/>. Honours
-    /// cancellation; intended for use behind the <c>--follow</c> flag.
+    /// Streams bytes after the initial snapshot and, if there is a successor,
+    /// starts the rotated file at byte zero after draining the current one.
     /// </summary>
-    IAsyncEnumerable<string> FollowAsync(string path, CancellationToken cancellationToken);
+    IAsyncEnumerable<string> FollowAsync(
+        string path, long offset, Func<string, string?>? findSuccessor, CancellationToken cancellationToken);
 }

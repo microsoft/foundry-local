@@ -687,9 +687,16 @@ foundry server logs --follow
 | Option | Description |
 |---|---|
 | `--lines`, `-n <n>` | Number of recent lines to show. Defaults to 50 and must be greater than zero. |
-| `--follow`, `-f` | Stream new log lines as they are appended. |
+| `--follow`, `-f` | Stream new log lines as they are appended, including after the daemon rotates its log at UTC midnight. |
 
 `server logs` streams raw text and does not support `--output json`.
+The daemon and SDK write logs under `$FOUNDRYLOCAL_HOME/logs` (default
+`~/.foundry/logs`). The command still recognizes legacy logs from
+`daemon.json` and `$FOUNDRY_HOME/logs`. A live daemon's discovered log
+directory takes precedence over a stale or unrelated location. For each SDK
+log category, the command prefers the newest file beside the selected daemon
+log. If that category is missing there or no daemon log exists, it uses the
+newest matching file across the configured and legacy log directories.
 If the file is cleared or shortened during the initial read, the command retries
 from its new length up to twice. Repeated truncation beyond that limit is reported
 as a read error.

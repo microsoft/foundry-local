@@ -3,7 +3,6 @@
 
 using System.Net;
 using System.Net.Http;
-using Foundry.Core.Config;
 using Foundry.Core.Daemon;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Daemon.Composition;
@@ -48,7 +47,7 @@ internal static class DefaultDaemonLifecycle
 
         var level = options.Level;
 
-        var logDir = ResolveLogDirectory();
+        var logDir = DaemonPaths.GetLogsDirectory();
         using var loggerProvider = new DaemonFileLoggerProvider(
             logDir,
             SystemFileSystemClock.Instance,
@@ -225,20 +224,6 @@ internal static class DefaultDaemonLifecycle
         hostLogger.LogInformation(
             "Shutdown sequence completed; disposing remaining daemon hosts");
         return exitCode;
-    }
-
-    private static string ResolveLogDirectory()
-    {
-        // Mirror DefaultConfigPathProvider's logic without taking a Foundry.Core
-        // dependency just for path resolution: $FOUNDRYLOCAL_HOME/logs or
-        // %USERPROFILE%/.foundry/logs.
-        var home = Environment.GetEnvironmentVariable(EnvironmentVariables.Home);
-        if (string.IsNullOrWhiteSpace(home))
-        {
-            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            home = Path.Combine(userProfile, DefaultConfigPathProvider.DefaultDirectoryName);
-        }
-        return Path.Combine(home, "logs");
     }
 
     private static MEL.LogLevel ToMelLevel(LogLevel level) => level switch
