@@ -48,6 +48,17 @@ public class DaemonFileLoggerProviderTests : IDisposable
         public DateTimeOffset UtcNow { get; set; }
     }
 
+    private sealed class FailingFlushStream : MemoryStream
+    {
+        public bool FailFlush { get; set; }
+
+        public override void Flush()
+        {
+            if (FailFlush) throw new IOException("Disk full");
+            base.Flush();
+        }
+    }
+
     [Fact]
     [Trait("Category", "Unit")]
     public void Write_CreatesFile_WithDateStampedName()
@@ -170,12 +181,91 @@ public class DaemonFileLoggerProviderTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void PruneOnRotation_EnumerationFailureKeepsTheWriterUsable()
+    {
+        var clock = new FrozenClock { UtcNow = new DateTimeOffset(2025, 1, 15, 0, 0, 0, TimeSpan.Zero) };
+        var stale = Path.Combine(_root, "foundrylocald-2025-01-01.log");
+        File.WriteAllText(stale, "old log");
+        var pruneAttempts = 0;
+        IEnumerable<string> EnumerateThenFail()
+        {
+            pruneAttempts++;
+            yield return stale;
+            throw new IOException("Log directory enumeration failed");
+        }
+
+        using var provider = new DaemonFileLoggerProvider(_root, clock, MEL.LogLevel.Information)
+        {
+            EnumerateLogFiles = (_, _) => EnumerateThenFail(),
+        };
+        var logger = provider.CreateLogger("test");
+        logger.LogInformation("first line");
+        logger.LogInformation("second line");
+
+        Assert.Equal(1, pruneAttempts);
+        Assert.False(File.Exists(stale));
+        var content = ReadShared(Path.Combine(_root, "foundrylocald-2025-01-15.log"));
+        Assert.Contains("first line", content);
+        Assert.Contains("second line", content);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void Flush_DoesNotThrow_BeforeFirstWrite()
     {
         var clock = new FrozenClock { UtcNow = DateTimeOffset.UtcNow };
         using var provider = new DaemonFileLoggerProvider(_root, clock, MEL.LogLevel.Information);
 
         provider.Flush();      // no writer yet — must be a no-op
+        Assert.Null(provider.CurrentFilePath);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [Trait("Category", "Unit")]
+    public void FlushFailure_ReleasesStreamAndNextWriteRecovers(bool explicitFlush)
+    {
+        var clock = new FrozenClock { UtcNow = DateTimeOffset.UtcNow };
+        using var failingStream = new FailingFlushStream();
+        Stream? nextStream = failingStream;
+        using var provider = new DaemonFileLoggerProvider(_root, clock, MEL.LogLevel.Information,
+            openStream: path =>
+            {
+                var stream = nextStream;
+                nextStream = null;
+                return stream ?? File.OpenWrite(path);
+            });
+        var logger = provider.CreateLogger("test");
+        logger.LogInformation("before failure");
+
+        failingStream.FailFlush = true;
+        if (explicitFlush) provider.Flush();
+        else logger.LogInformation("lost on flush");
+
+        Assert.False(failingStream.CanWrite);
+        Assert.Null(provider.CurrentFilePath);
+
+        logger.LogInformation("recovered");
+        var path = provider.CurrentFilePath!;
+        provider.Dispose();
+
+        Assert.Contains("recovered", File.ReadAllText(path));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Dispose_FinalFlushFailureStillClosesTheStream()
+    {
+        var clock = new FrozenClock { UtcNow = DateTimeOffset.UtcNow };
+        using var stream = new FailingFlushStream();
+        using var provider = new DaemonFileLoggerProvider(_root, clock, MEL.LogLevel.Information, openStream: _ => stream);
+        provider.CreateLogger("test").LogInformation("before failure");
+
+        stream.FailFlush = true;
+        provider.Dispose();
+
+        Assert.False(stream.CanWrite);
         Assert.Null(provider.CurrentFilePath);
     }
 

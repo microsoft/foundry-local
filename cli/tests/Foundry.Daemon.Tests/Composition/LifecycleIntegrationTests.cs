@@ -11,6 +11,10 @@ using Foundry.Daemon.Composition;
 using Foundry.Daemon.Ipc;
 using Foundry.Daemon.Lifecycle;
 using Foundry.Daemon.Lifecycle.Contracts;
+using Foundry.Daemon.Logging;
+using Microsoft.Extensions.Logging;
+using NSubstitute;
+using MEL = Microsoft.Extensions.Logging;
 
 namespace Foundry.Daemon.Tests.Composition;
 
@@ -136,6 +140,53 @@ public class LifecycleIntegrationTests
         var ex = Assert.Throws<InvalidOperationException>(
             () => dispatcher.EnsureLifecycleOpsHaveHandlers());
         Assert.Contains(IpcOps.DaemonShutdown, ex.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DaemonShutdown_WithUnavailableLogFile_PreservesHandlerResult(bool signalFails)
+    {
+        var logsDirectory = Path.GetDirectoryName(typeof(LifecycleIntegrationTests).Assembly.Location)!;
+        using var provider = new DaemonFileLoggerProvider(logsDirectory, SystemFileSystemClock.Instance,
+            MEL.LogLevel.Information, openStream: _ => throw new IOException("Log file unavailable"));
+        using var loggerFactory = Substitute.For<ILoggerFactory>();
+        loggerFactory.CreateLogger(Arg.Any<string>()).Returns(call => provider.CreateLogger(call.Arg<string>()));
+
+        var state = new DaemonStateMachine();
+        var dispatcher = new IpcDispatcher(new DaemonStateProviderAdapter(state), loggerFactory.CreateLogger<IpcDispatcher>());
+        using var startupEvents = new StartupEventHub(state);
+        var shutdownSignalled = false;
+        const string failureMessage = "Could not signal shutdown";
+        LifecycleHandlerRegistration.RegisterAll(
+            dispatcher, state, new NoOpSdkBootstrap(), startupEvents,
+            requestShutdown: () =>
+            {
+                shutdownSignalled = true;
+                if (signalFails) throw new IOException(failureMessage);
+            },
+            loggerFactory);
+
+        var channel = Substitute.For<IIpcResponseChannel>();
+        var request = new IpcRequest(IpcOps.DaemonShutdown, JsonElementHelpers.EmptyObjectElement)
+        {
+            CorrelationId = Guid.NewGuid().ToString("N"),
+        };
+        await dispatcher.DispatchAsync(request, channel, CancellationToken.None);
+
+        Assert.True(shutdownSignalled);
+        if (signalFails)
+        {
+            await channel.Received(1).SendErrorAsync(request.CorrelationId, request.OpId,
+                IpcErrorKinds.OpHandlerFailed, failureMessage, Arg.Any<JsonElement>(), CancellationToken.None);
+            await channel.DidNotReceiveWithAnyArgs().SendResponseAsync(default!, default!, default, default);
+        }
+        else
+        {
+            await channel.Received(1).SendResponseAsync(
+                request.CorrelationId, request.OpId, Arg.Any<JsonElement>(), CancellationToken.None);
+            await channel.DidNotReceiveWithAnyArgs().SendErrorAsync(default!, default!, default!, default!, default, default);
+        }
     }
 
     [Fact]
