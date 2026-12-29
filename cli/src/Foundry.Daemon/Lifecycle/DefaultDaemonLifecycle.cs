@@ -153,7 +153,7 @@ internal static class DefaultDaemonLifecycle
             () => DaemonStateMap.ToWire(state.Current));
         var noise = new NoOpNoiseSuppressorHost();
         var discovery = new DaemonDiscoveryWriterAdapter();
-        var models = new SdkModelLifecycleHost(catalog, chatSessions, audio, embeddings, predictive);
+        var models = new SdkModelLifecycleHost(chatSessions, audio, embeddings, predictive);
 
         var startupOptions = new DaemonStartupOptions
         {

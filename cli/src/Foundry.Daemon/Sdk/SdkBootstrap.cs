@@ -126,12 +126,6 @@ internal sealed class SdkBootstrap : ISdkBootstrap
         await manager.StartWebServiceAsync(ct).ConfigureAwait(false);
     }
 
-    public async Task StopWebServiceAsync(CancellationToken ct)
-    {
-        var manager = await _managerFactory.GetAsync(ct).ConfigureAwait(false);
-        await manager.StopWebServiceAsync(ct).ConfigureAwait(false);
-    }
-
     public string[] GetWebUrls()
     {
         var managerTask = _managerFactory.GetAsync(CancellationToken.None);
