@@ -26,6 +26,7 @@ public sealed class FakeIpcClient : IIpcClient
     private readonly ConcurrentQueue<RecordedCall> _calls = new();
 
     public bool Disposed { get; private set; }
+    public bool SupportsResponsesOwnership { get; init; }
 
     public IReadOnlyList<RecordedCall> Calls => _calls.ToArray();
 

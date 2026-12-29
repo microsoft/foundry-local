@@ -70,7 +70,15 @@ public sealed record ResponsesCompleteArgs(
     [property: JsonPropertyName("alias_or_id")] string AliasOrId,
     [property: JsonPropertyName("input")] IReadOnlyList<ResponseInputTurn> Input,
     [property: JsonPropertyName("previous_response_id")] string? PreviousResponseId = null,
-    [property: JsonPropertyName("options")] ChatCompletionOptions? Options = null);
+    [property: JsonPropertyName("options")] ChatCompletionOptions? Options = null)
+{
+    [JsonPropertyName("owner_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OwnerId { get; init; }
+}
+
+public sealed record ResponsesOpenResponse([property: JsonPropertyName("owner_id")] string OwnerId);
+public sealed record ResponsesCloseArgs([property: JsonPropertyName("owner_id")] string OwnerId);
 
 /// <summary>
 /// Args for <c>responses.delete</c>. The Foundry Local Responses store

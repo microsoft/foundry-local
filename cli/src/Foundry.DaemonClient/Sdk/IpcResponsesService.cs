@@ -99,6 +99,9 @@ internal sealed class IpcResponsesService : IResponsesService
         private readonly Dictionary<string, string?> _ownedRootResponses = new(StringComparer.Ordinal);
         private readonly CancellationTokenSource _sessionCts = new();
         private readonly object _disposeSync = new();
+        private IIpcClient? _ownerConnection;
+        private string? _ownerId;
+        private bool _ownerLost;
         private Task? _disposeTask;
         private int _disposed;
 
@@ -136,14 +139,12 @@ internal sealed class IpcResponsesService : IResponsesService
             try
             {
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-                var client = await DaemonReadyConnector.AttachAsync(
-                    _gateway, _startupProgress, spawnOptions: null, operationCts.Token).ConfigureAwait(false);
+                var client = await ConnectForTurnAsync(operationCts.Token).ConfigureAwait(false);
                 await using (client.ConfigureAwait(false))
                 {
                     var stream = client.RequestStreamAsync(
                         IpcOps.ResponsesComplete,
-                        new ResponsesCompleteArgs(_aliasOrId, input, previousResponseId, options),
+                        new ResponsesCompleteArgs(_aliasOrId, input, previousResponseId, options) { OwnerId = _ownerId },
                         IpcDtosJsonContext.Default.ResponsesCompleteArgs,
                         operationCts.Token);
 
@@ -174,13 +175,18 @@ internal sealed class IpcResponsesService : IResponsesService
                                     throw new ServerException(
                                         "The local Responses server terminal frame is missing a response id required for chaining.");
                                 }
-                                if (previousResponseId is null)
+                                if (_ownerConnection is null && previousResponseId is null)
                                 {
                                     _ownedRootResponses.TryAdd(finalChunk.ResponseId, finalChunk.CatalogName);
                                 }
                                 yield return finalChunk;
                                 yield break;
                             case IpcError err:
+                                if (err.ErrorKind == IpcErrorKinds.ResponsesOwnerClosed)
+                                {
+                                    _ownerLost = true;
+                                    throw OwnerLostException();
+                                }
                                 throw IpcErrorMapping.ToException(err);
                         }
                     }
@@ -189,6 +195,66 @@ internal sealed class IpcResponsesService : IResponsesService
             finally
             {
                 _operationGate.Release();
+            }
+        }
+
+        private static ServerException OwnerLostException() =>
+            new("The owning Responses connection was lost.", hint: "Use /clear to start a new conversation.");
+
+        private async Task<IIpcClient> ConnectForTurnAsync(CancellationToken cancellationToken)
+        {
+            if (_ownerLost)
+            {
+                throw OwnerLostException();
+            }
+
+            if (_ownerConnection is null)
+            {
+                var connection = await DaemonReadyConnector.AttachAsync(
+                    _gateway, _startupProgress, spawnOptions: null, cancellationToken).ConfigureAwait(false);
+                if (!connection.SupportsResponsesOwnership)
+                {
+                    return connection;
+                }
+
+                // Reserve the owner on the first connection before trying to open a turn transport.
+                await OpenOwnerAsync(connection, cancellationToken).ConfigureAwait(false);
+            }
+
+            var turnConnection = await _gateway.TryConnectAsync(cancellationToken).ConfigureAwait(false)
+                ?? throw new DaemonUnreachableException("Could not connect to the daemon for the Responses turn.");
+            if (!turnConnection.SupportsResponsesOwnership)
+            {
+                _ownerLost = true;
+                await turnConnection.DisposeAsync().ConfigureAwait(false);
+                throw OwnerLostException();
+            }
+            return turnConnection;
+        }
+
+        private async Task OpenOwnerAsync(IIpcClient connection, CancellationToken cancellationToken)
+        {
+            try
+            {
+                var response = await connection.RequestAsync(
+                    IpcOps.ResponsesOpen,
+                    new EmptyArgs(),
+                    IpcDtosJsonContext.Default.EmptyArgs,
+                    IpcDtosJsonContext.Default.ResponsesOpenResponse,
+                    cancellationToken).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(response.OwnerId))
+                {
+                    throw new ServerException("The daemon did not return a Responses owner id.");
+                }
+
+                // Per-turn cancellation closes the turn transport, not this connection.
+                _ownerId = response.OwnerId;
+                _ownerConnection = connection;
+            }
+            catch
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+                throw;
             }
         }
 
@@ -237,6 +303,11 @@ internal sealed class IpcResponsesService : IResponsesService
             await _operationGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
             try
             {
+                if (_ownerConnection is not null)
+                {
+                    await CloseOwnerConnectionAsync(_ownerConnection).ConfigureAwait(false);
+                }
+
                 var cleanupFailures = new List<Exception>();
                 try
                 {
@@ -284,6 +355,38 @@ internal sealed class IpcResponsesService : IResponsesService
             {
                 _operationGate.Release();
                 _sessionCts.Dispose();
+            }
+        }
+
+        private async Task CloseOwnerConnectionAsync(IIpcClient connection)
+        {
+            await using (connection.ConfigureAwait(false))
+            {
+                if (_ownerLost)
+                {
+                    return;
+                }
+
+                using var cleanupCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                try
+                {
+                    await connection.RequestAsync(
+                        IpcOps.ResponsesClose,
+                        new ResponsesCloseArgs(_ownerId!),
+                        IpcDtosJsonContext.Default.ResponsesCloseArgs,
+                        IpcDtosJsonContext.Default.EmptyArgs,
+                        cleanupCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cleanupCts.IsCancellationRequested)
+                {
+                    // Closing the transport still triggers server-side cleanup.
+                }
+                catch (FoundryException ex) when (ex is DaemonUnreachableException
+                    or DaemonNotReadyException
+                    or DaemonShuttingDownException
+                    or DaemonStartupFailedException)
+                {
+                }
             }
         }
     }

@@ -44,6 +44,7 @@ public class IpcClientTests
         string serverAppVersion = "test-1.0.0",
         int serverProtocolVersion = ProtocolVersion.Current,
         bool sendServerHandshake = true,
+        bool supportsResponsesOwnership = false,
         CancellationToken cancellationToken = default)
     {
         // Server-side handshake reply pump runs concurrently with the
@@ -52,7 +53,8 @@ public class IpcClientTests
         Task serverHandshakeTask;
         if (sendServerHandshake)
         {
-            serverHandshakeTask = RespondHandshakeAsync(serverStream, serverProtocolVersion, serverAppVersion, cancellationToken);
+            serverHandshakeTask = RespondHandshakeAsync(
+                serverStream, serverProtocolVersion, serverAppVersion, supportsResponsesOwnership, cancellationToken);
         }
         else
         {
@@ -64,7 +66,9 @@ public class IpcClientTests
         return client;
     }
 
-    private static async Task RespondHandshakeAsync(Stream serverStream, int protocolVersion, string appVersion, CancellationToken cancellationToken)
+    private static async Task RespondHandshakeAsync(
+        Stream serverStream, int protocolVersion, string appVersion, bool supportsResponsesOwnership,
+        CancellationToken cancellationToken)
     {
         // Read one frame (the client's handshake) and reply with ours.
         await using var enumerator = NdjsonFramer.ReadFramesAsync(serverStream, cancellationToken).GetAsyncEnumerator(cancellationToken);
@@ -72,7 +76,10 @@ public class IpcClientTests
         {
             return;
         }
-        var serverHs = new DaemonHandshakeMessage(HandshakeRoles.Server, protocolVersion, appVersion);
+        var serverHs = new DaemonHandshakeMessage(HandshakeRoles.Server, protocolVersion, appVersion)
+        {
+            SupportsResponsesOwnership = supportsResponsesOwnership,
+        };
         var bytes = JsonSerializer.SerializeToUtf8Bytes<IpcMessage>(serverHs, IpcJsonContext.Default.IpcMessage);
         await NdjsonFramer.WriteFrameAsync(serverStream, bytes, cancellationToken);
         await serverStream.FlushAsync(cancellationToken);
@@ -98,14 +105,18 @@ public class IpcClientTests
 
     // ---- Handshake -----------------------------------------------------
 
-    [Fact]
-    public async Task WrapStream_completes_when_server_protocol_version_matches()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WrapStream_completes_with_or_without_responses_ownership(bool supportsResponsesOwnership)
     {
         var (clientStream, serverStream) = DuplexPipePair.Create();
 
-        await using var client = await ConnectAsync(clientStream, serverStream, serverAppVersion: "daemon-9.9.9");
+        await using var client = await ConnectAsync(clientStream, serverStream, serverAppVersion: "daemon-9.9.9",
+            supportsResponsesOwnership: supportsResponsesOwnership);
 
         Assert.Equal("daemon-9.9.9", client.ServerAppVersion);
+        Assert.Equal(supportsResponsesOwnership, client.SupportsResponsesOwnership);
     }
 
     [Fact]

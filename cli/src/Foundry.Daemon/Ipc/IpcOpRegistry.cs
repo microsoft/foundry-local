@@ -116,6 +116,8 @@ public static class IpcOpRegistry
         [RankingRank] = new OpDescriptor(OpFamily.Sdk, AllowInStates: ReadyOnly),
         [DecisionDecide] = new OpDescriptor(OpFamily.Sdk, AllowInStates: ReadyOnly),
         [ResponsesComplete] = new OpDescriptor(OpFamily.Sdk, AllowInStates: ReadyOnly),
+        [IpcOps.ResponsesOpen] = new OpDescriptor(OpFamily.Sdk, AllowInStates: ReadyOnly),
+        [IpcOps.ResponsesClose] = new OpDescriptor(OpFamily.Sdk, AllowInStates: ReadyOnly),
         [ResponsesDelete] = new OpDescriptor(OpFamily.Sdk, AllowInStates: ReadyOnly),
         [AudioTranscribeFile] = new OpDescriptor(OpFamily.Sdk, AllowInStates: ReadyOnly),
         [AudioLiveOpen] = new OpDescriptor(OpFamily.Sdk, AllowInStates: ReadyOnly),

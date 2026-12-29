@@ -160,6 +160,7 @@ internal sealed class IpcClient : IIpcClient
         }
 
         ServerAppVersion = serverHandshake.AppVersion;
+        SupportsResponsesOwnership = serverHandshake.SupportsResponsesOwnership;
     }
 
     /// <summary>
@@ -169,6 +170,7 @@ internal sealed class IpcClient : IIpcClient
     /// protocol version.
     /// </summary>
     public string ServerAppVersion { get; private set; } = string.Empty;
+    public bool SupportsResponsesOwnership { get; private set; }
 
     /// <inheritdoc />
     public async Task<TResponse> RequestAsync<TArgs, TResponse>(

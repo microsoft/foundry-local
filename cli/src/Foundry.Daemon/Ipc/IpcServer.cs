@@ -40,6 +40,7 @@ public sealed class IpcServer : IIpcServer
     private readonly ILoggerFactory? _loggerFactory;
     private readonly ILogger<IpcServer>? _logger;
     private readonly SemaphoreSlim _connectionSlots;
+    private readonly IpcResponsesOwnerBudget _responsesOwnerBudget;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly List<Task> _activeConnections = new();
     private readonly object _connectionsLock = new();
@@ -68,6 +69,7 @@ public sealed class IpcServer : IIpcServer
         _serverAppVersion = serverAppVersion;
         MaxConcurrency = maxConcurrency;
         _connectionSlots = new SemaphoreSlim(maxConcurrency, maxConcurrency);
+        _responsesOwnerBudget = new(maxConcurrency / 2);
         _loggerFactory = loggerFactory;
         _logger = loggerFactory?.CreateLogger<IpcServer>();
     }
@@ -500,7 +502,10 @@ public sealed class IpcServer : IIpcServer
             try
             {
                 var handlerLogger = _loggerFactory?.CreateLogger<IpcConnectionHandler>();
-                var handler = new IpcConnectionHandler(stream, ownsStream: true, _dispatcher, _serverAppVersion, handlerLogger);
+                var handler = new IpcConnectionHandler(stream, ownsStream: true, _dispatcher, _serverAppVersion, handlerLogger)
+                {
+                    ResponsesOwnerBudget = _responsesOwnerBudget,
+                };
                 await handler.RunAsync(cancellationToken).ConfigureAwait(false);
             }
             finally

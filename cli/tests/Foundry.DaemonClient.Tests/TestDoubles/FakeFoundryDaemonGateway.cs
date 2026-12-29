@@ -26,6 +26,7 @@ internal sealed class FakeFoundryDaemonGateway : IFoundryDaemonGateway
     public List<DaemonSpawnOptions?> ConnectSpawnOptions { get; } = new();
     public List<int> CompatibilityConnectVersions { get; } = new();
     public Queue<bool> DaemonAvailabilitySequence { get; } = new();
+    public Queue<FakeIpcClient> TryConnectClients { get; } = new();
 
     public Exception? TryConnectException { get; set; }
 
@@ -61,7 +62,9 @@ internal sealed class FakeFoundryDaemonGateway : IFoundryDaemonGateway
         var available = DaemonAvailabilitySequence.Count > 0
             ? DaemonAvailabilitySequence.Dequeue()
             : DaemonAvailable;
-        return Task.FromResult<IIpcClient?>(available ? _client : null);
+        return Task.FromResult<IIpcClient?>(available
+            ? (TryConnectClients.TryDequeue(out var client) ? client : _client)
+            : null);
     }
 
     public Task TryShutdownIncompatibleDaemonAsync(int protocolVersion, CancellationToken cancellationToken)

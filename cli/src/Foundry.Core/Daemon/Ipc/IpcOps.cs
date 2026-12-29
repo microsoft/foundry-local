@@ -62,6 +62,12 @@ public static class IpcOps
     /// </summary>
     public const string ResponsesComplete = "responses.complete";
 
+    /// <summary>Opens a connection-owned Responses conversation and returns its owner id.</summary>
+    public const string ResponsesOpen = "responses.open";
+
+    /// <summary>Closes a Responses conversation from its owning connection.</summary>
+    public const string ResponsesClose = "responses.close";
+
     /// <summary>Deletes a stored Responses conversation by its root response id.</summary>
     public const string ResponsesDelete = "responses.delete";
 

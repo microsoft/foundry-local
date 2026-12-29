@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Daemon.Ipc.Contracts;
@@ -36,6 +37,147 @@ public class IpcResponsesServiceTests
         Assert.NotNull(session);
         Assert.Equal(0, gateway.ConnectCount);
         Assert.Equal(0, gateway.EnsureReadyCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task Owned_conversation_keeps_its_connection_across_turns_and_cancellation()
+    {
+        var first = new FakeIpcClient { SupportsResponsesOwnership = true };
+        var second = new FakeIpcClient { SupportsResponsesOwnership = true };
+        var third = new FakeIpcClient { SupportsResponsesOwnership = true };
+        var owner = new FakeIpcClient { SupportsResponsesOwnership = true };
+        owner.EnqueueResponse<EmptyArgs, ResponsesOpenResponse>((op, _) =>
+        {
+            Assert.Equal(IpcOps.ResponsesOpen, op);
+            return new ResponsesOpenResponse("owner");
+        });
+        var closeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acknowledgeClose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        owner.EnqueueResponse<ResponsesCloseArgs, EmptyArgs>(async (op, args, ct) =>
+        {
+            Assert.Equal(IpcOps.ResponsesClose, op);
+            Assert.Equal("owner", args.OwnerId);
+            closeStarted.TrySetResult();
+            await acknowledgeClose.Task.WaitAsync(ct);
+            return new EmptyArgs();
+        });
+        first.EnqueueStream<ResponsesCompleteArgs>((op, _, token) => Terminal(op, "root", token));
+        second.EnqueueStream<ResponsesCompleteArgs>((op, _, token) => BlockAfterFirstToken(op, token));
+        third.EnqueueStream<ResponsesCompleteArgs>((op, _, token) => Terminal(op, "child", token));
+
+        var gateway = new FakeFoundryDaemonGateway(first);
+        foreach (var client in new[] { owner, first, second, third })
+        {
+            gateway.TryConnectClients.Enqueue(client);
+        }
+        var service = new IpcResponsesService(gateway);
+        await using var session = await service.CreateSessionAsync("vision");
+        await foreach (var _ in session.StreamResponseAsync(SampleInput, previousResponseId: null)) { }
+        using (var cancellation = new CancellationTokenSource())
+        {
+            await using var turn = session.StreamResponseAsync(SampleInput, "root", cancellationToken: cancellation.Token)
+                .GetAsyncEnumerator();
+            Assert.True(await turn.MoveNextAsync());
+            await cancellation.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await turn.MoveNextAsync());
+        }
+        await foreach (var _ in session.StreamResponseAsync(SampleInput, "root")) { }
+
+        Assert.All(new[] { first, second, third }, client =>
+        {
+            var call = Assert.Single(client.Calls);
+            Assert.Equal(IpcOps.ResponsesComplete, call.OpId);
+            Assert.Equal("owner", Assert.IsType<ResponsesCompleteArgs>(call.Args).OwnerId);
+            Assert.True(client.Disposed);
+        });
+        Assert.False(owner.Disposed);
+        var disposal = session.DisposeAsync().AsTask();
+        try
+        {
+            await closeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(disposal.IsCompleted);
+            Assert.False(owner.Disposed);
+        }
+        finally
+        {
+            acknowledgeClose.TrySetResult();
+            await disposal;
+        }
+        Assert.True(owner.Disposed);
+        Assert.Equal(2, owner.Calls.Count);
+        Assert.Equal(4, gateway.TryConnectCount);
+
+        static IAsyncEnumerable<IpcMessage> Terminal(string op, string id, CancellationToken ct) =>
+            FakeIpcClient.AsStream([
+                FakeIpcClient.Response(op, new ResponseChunk { ResponseId = id }, IpcDtosJsonContext.Default.ResponseChunk),
+            ], ct);
+
+        static async IAsyncEnumerable<IpcMessage> BlockAfterFirstToken(
+            string op, [EnumeratorCancellation] CancellationToken ct)
+        {
+            yield return FakeIpcClient.StreamEvent(
+                op, new ResponseChunk { ContentDelta = "working" }, IpcDtosJsonContext.Default.ResponseChunk, "token");
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task Owner_limit_rejection_closes_the_connection_without_opening_a_turn()
+    {
+        var client = new FakeIpcClient { SupportsResponsesOwnership = true };
+        client.EnqueueException(IpcErrorMapping.ToException(FakeIpcClient.Error(
+            IpcOps.ResponsesOpen, IpcErrorKinds.ResponsesOwnerLimit, "Owner limit reached.")));
+        var gateway = new FakeFoundryDaemonGateway(client);
+        var service = new IpcResponsesService(gateway);
+        await using var session = await service.CreateSessionAsync("vision");
+
+        var error = await Assert.ThrowsAsync<ServerException>(async () =>
+        {
+            await foreach (var _ in session.StreamResponseAsync(SampleInput, previousResponseId: null)) { }
+        });
+
+        Assert.Contains("Close or clear", error.Hint, StringComparison.Ordinal);
+        Assert.True(client.Disposed);
+        Assert.Equal(IpcOps.ResponsesOpen, Assert.Single(client.Calls).OpId);
+        Assert.Equal(1, gateway.TryConnectCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task Lost_owner_requires_a_new_conversation_instead_of_retrying_the_stale_id()
+    {
+        var turn = new FakeIpcClient { SupportsResponsesOwnership = true };
+        var owner = new FakeIpcClient { SupportsResponsesOwnership = true };
+        owner.EnqueueResponse<EmptyArgs, ResponsesOpenResponse>((_, _) => new ResponsesOpenResponse("stale"));
+        turn.EnqueueStream<ResponsesCompleteArgs>((op, args, ct) =>
+        {
+            Assert.Equal("stale", args.OwnerId);
+            return FakeIpcClient.AsStream([
+                FakeIpcClient.Error(op, IpcErrorKinds.ResponsesOwnerClosed, "Owner not found."),
+            ], ct);
+        });
+        var gateway = new FakeFoundryDaemonGateway(turn);
+        gateway.TryConnectClients.Enqueue(owner);
+        gateway.TryConnectClients.Enqueue(turn);
+        var service = new IpcResponsesService(gateway);
+        await using var session = await service.CreateSessionAsync("vision");
+
+        var first = await Assert.ThrowsAsync<ServerException>(ReadTurnAsync);
+        Assert.Contains("/clear", first.Hint, StringComparison.Ordinal);
+        Assert.False(first.IsDaemonHealthFailure);
+        await Assert.ThrowsAsync<ServerException>(ReadTurnAsync);
+        Assert.Equal(2, gateway.TryConnectCount);
+
+        await session.DisposeAsync();
+        Assert.True(owner.Disposed);
+        Assert.Single(owner.Calls);
+
+        async Task ReadTurnAsync()
+        {
+            await foreach (var _ in session.StreamResponseAsync(SampleInput, previousResponseId: null)) { }
+        }
     }
 
     [Fact]

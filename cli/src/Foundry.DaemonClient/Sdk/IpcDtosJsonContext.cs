@@ -53,6 +53,8 @@ namespace Foundry.DaemonClient.Sdk;
 // ---- responses ops ----
 [JsonSerializable(typeof(ResponsesCompleteArgs))]
 [JsonSerializable(typeof(ResponsesDeleteArgs))]
+[JsonSerializable(typeof(ResponsesOpenResponse))]
+[JsonSerializable(typeof(ResponsesCloseArgs))]
 [JsonSerializable(typeof(ResponseChunk))]
 // ---- audio ops ----
 [JsonSerializable(typeof(AudioTranscribeFileArgs))]

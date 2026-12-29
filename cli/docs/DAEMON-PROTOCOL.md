@@ -193,7 +193,9 @@ Catalog, model, cache, and chat:
 | `predictive.support` | empty | empty response; capability probe for ranking and decisions |
 | `ranking.rank` | `RankingRankArgs` | unary `RankingResult` |
 | `decision.decide` | `DecisionDecideArgs` | unary `DecisionResult` |
+| `responses.open` | empty | `{ "owner_id": "..." }` |
 | `responses.complete` | `ResponsesCompleteArgs` | `ResponseChunk` stream events, then terminal `ResponseChunk` |
+| `responses.close` | `ResponsesCloseArgs` | empty response after best-effort cleanup; must use the owner connection |
 | `responses.delete` | `ResponsesDeleteArgs` | empty response; deletes the response and its retained descendants |
 
 `ModelRegisterArgs` contains `model_path`, canonical `model_id`, and `metadata`. Metadata requires `task` and optionally carries `display_name`, `device_type`, `execution_provider`, `context_length`, `supports_tool_calling`, and `supports_reasoning`. The two capability fields are nullable booleans: `true` and `false` set the corresponding SDK integer properties to `1` and `0`; omitted or `null` values leave the properties unset. Registration targets the SDK local catalog and does not copy or own the model assets. Unregistration preserves those assets and fails while the target model is loaded.
@@ -293,6 +295,11 @@ If delivery of `audio.live.open`'s response fails or is canceled, the daemon
 closes the newly opened session using an independent cleanup cancellation token,
 stopping and draining it before disposal. Cleanup failures are logged without
 replacing the original delivery failure.
+
+The connection that calls `audio.live.open` owns the session. Closing that
+connection without stopping aborts and disposes the session. The separate
+`audio.live.events` connection does not own it; losing only the event
+subscription leaves the live session open.
 
 Canceling `audio.live.stop` aborts the SDK request and drains its output pump
 before releasing native session resources. Model unload and daemon shutdown
@@ -415,9 +422,29 @@ The daemon client's `IpcResponsesService` validates that the terminal
 Both chat and Responses handlers reject duplicate terminals and content after
 a terminal; clients validate typed terminal metadata before committing usage.
 
-The CLI-side Responses session owns every stored root it creates. Disposal sends
-`responses.delete` for each root with a bounded cleanup token and the terminal
-chunk's `catalogName`; the daemon forwards that request to
+When the server handshake advertises `responses_ownership: true`, the CLI
+opens a dedicated owner connection with `responses.open` and passes its
+`owner_id` on each `responses.complete` request. Turns use separate
+connections, so turn completion or cancellation does not end the conversation.
+The daemon allows at most half of its IPC connection slots to be reserved for
+Responses owners (eight of the default sixteen). An owner slot is held until
+its connection closes. If none are available, `responses.open` returns
+`responses_owner_limit` without starting a turn.
+Normal disposal sends `responses.close` and waits for acknowledgment with a
+timeout. Losing the owner connection, including on abrupt CLI exit, triggers
+the same cleanup if the conversation is still open. The daemon cancels active and queued
+turns, waits up to five seconds for the active turn to unwind, then attempts to
+delete every stored root created by that owner. A turn that finishes late
+cleans up any root it could not register.
+
+The `owner_id` is a private handle shared only with that conversation's turn
+connections. Supplying a `previous_response_id` does not transfer ownership of
+that response. A stale owner id returns `responses_owner_closed`; interactive
+chat can use `/clear` to start a new conversation.
+
+With an older daemon, the CLI sends `responses.delete` on normal disposal
+for each root it created. Both paths use the terminal chunk's `catalogName`
+and delete the root via
 `DELETE /v1/responses/{response_id}` for Public or
 `DELETE /catalogs/local/v1/responses/{response_id}` for Local, preserving any
 base URL prefix. An omitted catalog retains legacy Public behavior. Catalogs
@@ -430,7 +457,7 @@ cancellation or transport failure.
 
 **DTOs:**
 
-- `ResponsesCompleteArgs(string AliasOrId, IReadOnlyList<ResponseInputTurn> Input, string? PreviousResponseId, ChatCompletionOptions? Options)` — request contract with JSON property names in `snake_case` to match `ChatCompleteArgs` convention.
+- `ResponsesCompleteArgs` — `alias_or_id`, `input`, optional `previous_response_id`, `options`, and `owner_id`.
 - `ResponsesDeleteArgs(string ResponseId, string? CatalogName = null)` — cleanup request whose `response_id` identifies the owned root and optional `catalog_name` identifies its store.
 - `ResponseChunk` — carries `ContentDelta`, `FinishReason?`, `ResponseId?`, `CatalogName?`, `Refusal?`, `InputTokens?`, `OutputTokens?`, `TotalTokens?`. Terminal `CatalogName` records the resolved catalog; cleanup never re-resolves the model.
 - `ResponseInputTurn` — carries `Role` and `Content` (list of `ResponseInputItem`).
