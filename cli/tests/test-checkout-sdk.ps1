@@ -214,7 +214,17 @@ try {
         }
     }
 
-    $null = Invoke-RestMethod "$url/shutdown" -Method Post -TimeoutSec 20 -NoProxy
+    try {
+        $null = Invoke-RestMethod "$url/shutdown" -Method Post -TimeoutSec 20 -NoProxy
+    } catch [System.Net.Http.HttpRequestException] {
+        # The daemon may close the connection before the SDK sends the acknowledgement.
+        $cause = $_.Exception.GetBaseException()
+        if ($_.Exception.HttpRequestError -ne [System.Net.Http.HttpRequestError]::ResponseEnded -and
+            !($cause -is [System.Net.Sockets.SocketException] -and
+              $cause.SocketErrorCode -eq [System.Net.Sockets.SocketError]::ConnectionReset)) {
+            throw
+        }
+    }
     if (!$daemon.WaitForExit(35000) -or (Test-Path -LiteralPath $discovery)) {
         throw 'HTTP shutdown did not exit the daemon and clear its discovery file.'
     }

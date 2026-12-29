@@ -209,6 +209,7 @@ internal static class DefaultDaemonLifecycle
         }
 
         // HTTP shutdown marks the SDK manager as shutting down but leaves teardown to its owner.
+        int exitCode;
         try
         {
             await sdk.WaitForShutdownRequestAsync(shutdownTrigger.Token).ConfigureAwait(false);
@@ -217,12 +218,14 @@ internal static class DefaultDaemonLifecycle
         {
             // Signal, IPC shutdown, or idle timeout.
         }
+        finally
+        {
+            // Use a fresh token for cleanup, including when polling the SDK fails.
+            using var shutdownCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            exitCode = await shutdown.RunAsync(shutdownCts.Token).ConfigureAwait(false);
+            hostLogger.LogInformation("Shutdown sequence completed; disposing remaining daemon hosts");
+        }
 
-        // Use a fresh CT so cleanup isn't pre-cancelled by the SIGINT trigger.
-        using var shutdownCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var exitCode = await shutdown.RunAsync(shutdownCts.Token).ConfigureAwait(false);
-        hostLogger.LogInformation(
-            "Shutdown sequence completed; disposing remaining daemon hosts");
         return exitCode;
     }
 
