@@ -81,6 +81,12 @@ public sealed partial class IpcServer : IIpcServer
 
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken = default)
+        => StartAsync(null, null, cancellationToken);
+
+    internal Task StartAsync(
+        Func<NamedPipeServerStream, CancellationToken, Task>? waitForWindowsConnection,
+        Action<NamedPipeServerStream>? onWindowsReplacementCreated,
+        CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_started)
@@ -126,7 +132,8 @@ public sealed partial class IpcServer : IIpcServer
                 ReleaseWindowsSingleton();
                 throw;
             }
-            _acceptLoop = RunWindowsAcceptLoopAsync(firstInstance, user, _shutdownCts.Token);
+            _acceptLoop = RunWindowsAcceptLoopAsync(
+                firstInstance, user, waitForWindowsConnection, onWindowsReplacementCreated, _shutdownCts.Token);
         }
         else
         {
@@ -317,7 +324,10 @@ public sealed partial class IpcServer : IIpcServer
 
     [SupportedOSPlatform("windows")]
     private async Task RunWindowsAcceptLoopAsync(
-        NamedPipeServerStream firstInstance, SecurityIdentifier user, CancellationToken cancellationToken)
+        NamedPipeServerStream firstInstance, SecurityIdentifier user,
+        Func<NamedPipeServerStream, CancellationToken, Task>? waitForConnection,
+        Action<NamedPipeServerStream>? onReplacementCreated,
+        CancellationToken cancellationToken)
     {
         var pipe = firstInstance;
         try
@@ -328,7 +338,8 @@ public sealed partial class IpcServer : IIpcServer
                 var connected = false;
                 try
                 {
-                    await accepted.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+                    await (waitForConnection?.Invoke(accepted, cancellationToken)
+                        ?? accepted.WaitForConnectionAsync(cancellationToken)).ConfigureAwait(false);
                     connected = true;
                 }
                 catch (IOException ex)
@@ -339,7 +350,17 @@ public sealed partial class IpcServer : IIpcServer
 
                 cancellationToken.ThrowIfCancellationRequested();
                 // Keep the previous instance alive until its replacement exists.
-                pipe = CreateWindowsPipeInstance(user);
+                var replacement = CreateWindowsPipeInstance(user);
+                try
+                {
+                    onReplacementCreated?.Invoke(replacement);
+                }
+                catch
+                {
+                    replacement.Dispose();
+                    throw;
+                }
+                pipe = replacement;
                 if (connected)
                 {
                     await DispatchConnectionAsync(accepted, cancellationToken, () => IsWindowsPeer(accepted, user))
@@ -365,7 +386,7 @@ public sealed partial class IpcServer : IIpcServer
     }
 
     [SupportedOSPlatform("windows")]
-    private static bool IsWindowsPeer(NamedPipeServerStream pipe, SecurityIdentifier user)
+    internal static bool IsWindowsPeer(NamedPipeServerStream pipe, SecurityIdentifier user)
     {
         if (!ImpersonateNamedPipeClient(pipe.SafePipeHandle))
         {
