@@ -1,13 +1,18 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+using Foundry.Core.Config;
 using Foundry.Core.Daemon;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Daemon.Ipc.Contracts;
 using Foundry.Core.Errors;
+using Foundry.Core.Sdk.Dtos;
 using Foundry.DaemonClient.Gateway;
 using Foundry.DaemonClient.Process;
+using Foundry.DaemonClient.Progress;
+using Foundry.DaemonClient.Sdk;
 using Foundry.DaemonClient.Tests.TestDoubles;
+using NSubstitute;
 
 namespace Foundry.DaemonClient.Tests.Gateway;
 
@@ -24,13 +29,15 @@ public class DaemonGatewayConnectTests
         var spawnLock = new RecordingLock();
         var launcher = new RecordingLauncher();
 
-        var gateway = NewGateway(connector, spawnLock, launcher);
+        var config = Substitute.For<IConfigResolver>();
+        var gateway = NewGateway(connector, spawnLock, launcher, config: config);
 
         var client = await gateway.ConnectAsync(CancellationToken.None);
 
         Assert.Same(existing, client);
         Assert.Empty(launcher.SpawnCalls);
         Assert.Equal(0, spawnLock.AcquireCount);
+        Assert.Empty(config.ReceivedCalls());
     }
 
     [Fact]
@@ -114,13 +121,15 @@ public class DaemonGatewayConnectTests
         var spawnLock = new RecordingLock();
         var launcher = new RecordingLauncher();
 
-        var gateway = NewGateway(connector, spawnLock, launcher);
+        var config = Substitute.For<IConfigResolver>();
+        var gateway = NewGateway(connector, spawnLock, launcher, config: config);
 
         var client = await gateway.ConnectAsync(CancellationToken.None);
 
         Assert.Same(existing, client);
         Assert.Empty(launcher.SpawnCalls);
         Assert.Equal(1, spawnLock.ReleaseCount);
+        Assert.Empty(config.ReceivedCalls());
     }
 
     [Fact]
@@ -208,9 +217,11 @@ public class DaemonGatewayConnectTests
         Assert.Equal(1, spawnLock.ReleaseCount);
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(null)]
+    [InlineData(15)]
     [Trait("Category", "Unit")]
-    public async Task ConnectAsync_PassesSpawnOptionsToLauncher_OnFreshSpawn()
+    public async Task ConnectAsync_ExplicitSpawnOptionsReplaceDefaults(int? idleMinutes)
     {
         var connectsBeforeSuccess = 0;
         var existing = new FakeIpcClient();
@@ -222,6 +233,8 @@ public class DaemonGatewayConnectTests
         var spawnLock = new RecordingLock();
         var launcher = new RecordingLauncher();
 
+        var config = Substitute.For<IConfigResolver>();
+        config.ResolveIdleTimeout().Returns(TimeSpan.FromMinutes(7));
         var gateway = NewGateway(connector, spawnLock, launcher,
             options: new DaemonGatewayOptions
             {
@@ -229,16 +242,50 @@ public class DaemonGatewayConnectTests
                 InitialConnectPollInterval = TimeSpan.FromMilliseconds(1),
                 MaxConnectPollInterval = TimeSpan.FromMilliseconds(5),
                 SpawnLockTimeout = TimeSpan.FromSeconds(1),
-            });
+            }, config: config);
 
-        var spawnOptions = new Foundry.Core.Sdk.Dtos.DaemonSpawnOptions(
-            Port: 6000,
-            IdleTimeout: TimeSpan.FromMinutes(15));
+        var spawnOptions = new DaemonSpawnOptions(
+            Port: 0,
+            IdleTimeout: idleMinutes is { } minutes ? TimeSpan.FromMinutes(minutes) : null);
 
         await gateway.ConnectAsync(spawnOptions, CancellationToken.None);
 
-        var args = Assert.Single(launcher.SpawnArguments);
-        Assert.Equal(new[] { "--port", "6000", "--idle-timeout", "15" }, args);
+        string[] expected = idleMinutes is null
+            ? ["--port", "0"]
+            : ["--port", "0", "--idle-timeout", "15"];
+        Assert.Equal(expected, Assert.Single(launcher.SpawnArguments));
+        Assert.Empty(config.ReceivedCalls());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0)]
+    [Trait("Category", "Unit")]
+    public async Task EmbeddingColdStart_ForwardsResolvedConfigToLauncher(int? port)
+    {
+        var config = Substitute.For<IConfigResolver>();
+        config.ResolveServerPortOverride().Returns(port);
+        config.ResolveIdleTimeout().Returns(TimeSpan.FromMinutes(7));
+        config.ResolveCacheDirectory().Returns("Model Cache");
+        config.ResolveLogLevel().Returns("debug");
+
+        var client = new FakeIpcClient();
+        client.EnqueueResponse<EmptyArgs, DaemonStatusResponse>((_, _) => new DaemonStatusResponse(DaemonState.Ready, null));
+        client.EnqueueResponse<EmptyArgs, DaemonWebUrlsResponse>((_, _) => new DaemonWebUrlsResponse(Array.Empty<string>()));
+        client.EnqueueStream<EmbeddingGenerateArgs>((op, args, ct) => FakeIpcClient.AsStream([
+            FakeIpcClient.Response(op, new EmbeddingResult(args.AliasOrId, [new[] { 1f }], 1, 1),
+                IpcDtosJsonContext.Default.EmbeddingResult),
+        ], ct));
+
+        var launcher = new RecordingLauncher();
+        var connector = new ScriptedConnector(_ => launcher.SpawnCalls.Count == 0 ? null : client);
+        var gateway = NewGateway(connector, new RecordingLock(), launcher, config: config);
+        var service = new IpcEmbeddingService(gateway, new NullDaemonStartupProgressReporter());
+
+        await service.GenerateAsync("embedding", ["hello"]);
+
+        string[] expected = ["--idle-timeout", "7", "--cache-directory", "Model Cache", "--log-level", "debug"];
+        Assert.Equal(port.HasValue ? ["--port", "0", .. expected] : expected, Assert.Single(launcher.SpawnArguments));
     }
 
     [Fact]
@@ -291,11 +338,12 @@ public class DaemonGatewayConnectTests
         ScriptedConnector connector,
         RecordingLock spawnLock,
         RecordingLauncher launcher,
-        DaemonGatewayOptions? options = null)
+        DaemonGatewayOptions? options = null,
+        IConfigResolver? config = null)
     {
         var addr = new ScriptedAddressProvider(Address);
         var processLauncher = new DaemonProcessLauncher(launcher, () => Path.Combine(AppContext.BaseDirectory, "foundry"));
-        return new DaemonGateway(addr, connector, spawnLock, processLauncher, options);
+        return new DaemonGateway(addr, connector, spawnLock, processLauncher, options, config: config);
     }
 
     private sealed class ScriptedAddressProvider : IDaemonAddressProvider

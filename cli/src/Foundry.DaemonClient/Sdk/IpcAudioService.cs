@@ -200,7 +200,7 @@ internal sealed class IpcAudioService : IAudioService
     }
 
     private Task<IIpcClient> ConnectReadyAsync(CancellationToken ct)
-        => DaemonReadyConnector.AttachAsync(_gateway, _startupProgress, spawnOptions: null, ct);
+        => DaemonReadyConnector.AttachAsync(_gateway, _startupProgress, ct);
 
     private sealed class IpcLiveSession : IAudioLiveSession
     {

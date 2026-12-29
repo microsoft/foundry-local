@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-using Foundry.Core.Config;
 using Foundry.Core.Daemon;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Daemon.Ipc.Contracts;
@@ -688,42 +687,6 @@ public class IpcServerServiceTests
         Assert.Null(gateway.ConnectSpawnOptions[0]);
     }
 
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task StartAsync_ConfigResolverWithoutPortOverride_OmitsPort()
-    {
-        var client = new FakeIpcClient();
-        client.EnqueueResponse<EmptyArgs, DaemonWebUrlsResponse>(
-            (_, _) => new DaemonWebUrlsResponse(new[] { "http://127.0.0.1:6000" }));
-        var gateway = new FakeFoundryDaemonGateway(client) { DaemonAvailable = false };
-        var sut = new IpcServerService(
-            gateway,
-            config: new TestConfigResolver(portOverride: null, idleTimeout: TimeSpan.FromMinutes(5)));
-
-        await sut.StartAsync();
-
-        Assert.Single(gateway.ConnectSpawnOptions);
-        Assert.Null(gateway.ConnectSpawnOptions[0]!.Port);
-        Assert.Equal(TimeSpan.FromMinutes(5), gateway.ConnectSpawnOptions[0]!.IdleTimeout);
-        Assert.Equal(FoundryConfig.DefaultLogLevel, gateway.ConnectSpawnOptions[0]!.LogLevel);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task StartAsync_ConfigResolverWithPortOverride_ForwardsPort()
-    {
-        var client = new FakeIpcClient();
-        client.EnqueueResponse<EmptyArgs, DaemonWebUrlsResponse>(
-            (_, _) => new DaemonWebUrlsResponse(new[] { "http://127.0.0.1:6500" }));
-        var gateway = new FakeFoundryDaemonGateway(client) { DaemonAvailable = false };
-        var sut = new IpcServerService(gateway, config: new TestConfigResolver(portOverride: 6500));
-
-        await sut.StartAsync();
-
-        Assert.Single(gateway.ConnectSpawnOptions);
-        Assert.Equal(6500, gateway.ConnectSpawnOptions[0]!.Port);
-    }
-
     private sealed class ThrowingGateway : IFoundryDaemonGateway
     {
         private readonly Exception _ex;
@@ -736,26 +699,5 @@ public class IpcServerServiceTests
             => throw _ex;
         public Task EnsureReadyAsync(IIpcClient client, IProgress<DaemonStartupEvent>? sink, CancellationToken ct)
             => throw _ex;
-    }
-
-    private sealed class TestConfigResolver : IConfigResolver
-    {
-        private readonly int? _portOverride;
-        private readonly TimeSpan? _idleTimeout;
-
-        public TestConfigResolver(int? portOverride = null, TimeSpan? idleTimeout = null)
-        {
-            _portOverride = portOverride;
-            _idleTimeout = idleTimeout;
-        }
-
-        public int ResolveServerPort(int? cliOverride = null) => cliOverride ?? _portOverride ?? FoundryConfig.DefaultServerPort;
-        public int? ResolveServerPortOverride(int? cliOverride = null) => cliOverride ?? _portOverride;
-        public string? ResolveCacheDirectory(string? cliOverride = null) => cliOverride;
-        public TimeSpan? ResolveIdleTimeout(int? cliOverrideMinutes = null) =>
-            cliOverrideMinutes is { } minutes ? TimeSpan.FromMinutes(minutes) : _idleTimeout;
-        public string ResolveLogLevel(string? cliOverride = null) => cliOverride ?? FoundryConfig.DefaultLogLevel;
-        public bool ResolveNoColor() => false;
-        public bool ResolveForceColor() => false;
     }
 }

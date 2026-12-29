@@ -138,7 +138,7 @@ internal sealed class IpcResponsesService : IResponsesService
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
                 var client = await DaemonReadyConnector.AttachAsync(
-                    _gateway, _startupProgress, spawnOptions: null, operationCts.Token).ConfigureAwait(false);
+                    _gateway, _startupProgress, operationCts.Token).ConfigureAwait(false);
                 await using (client.ConfigureAwait(false))
                 {
                     var stream = client.RequestStreamAsync(
