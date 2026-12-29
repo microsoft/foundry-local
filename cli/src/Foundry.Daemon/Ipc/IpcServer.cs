@@ -4,7 +4,6 @@
 using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -30,7 +29,8 @@ namespace Foundry.Daemon.Ipc;
 /// An endpoint lifetime lock is the daemon-singleton guard — a second
 /// daemon process attempting to bind the same address fails fast at
 /// <see cref="StartAsync"/>, and that's how callers know "another daemon
-/// is already running."
+/// is already running." On Windows this applies across logon sessions,
+/// matching the per-user pipe.
 /// </para>
 /// </remarks>
 public sealed class IpcServer : IIpcServer
@@ -48,9 +48,10 @@ public sealed class IpcServer : IIpcServer
     private Socket? _unixListener;
     private FileStream? _unixSingleton;
     private Mutex? _windowsSingletonMutex;
-    private bool _ownsWindowsSingleton;
     private bool _started;
     private bool _disposed;
+
+    internal TimeSpan HandshakeTimeout { get; init; } = IpcConnectionHandler.DefaultHandshakeTimeout;
 
     public IpcServer(
         DaemonAddress address,
@@ -91,19 +92,17 @@ public sealed class IpcServer : IIpcServer
         // Bind synchronously (in StartAsync rather than the accept loop) so
         // the "address busy" failure surfaces deterministically as a
         // StartAsync exception, not as a silent background failure.
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        if (OperatingSystem.IsWindows())
         {
             AcquireWindowsSingleton();
 
-            // Pre-create the first pipe instance NOW so any local pipe setup
-            // failure surfaces synchronously here. The named mutex above is the
-            // daemon-singleton guard; the pipe itself can allow multiple server
-            // instances so the daemon keeps accepting new CLI connections while
-            // an existing command is still connected.
+            // Require a new pipe at startup: an older daemon may already have bound
+            // it without the cross-session mutex. Later instances omit this check
+            // so the daemon can accept new connections while commands are active.
             NamedPipeServerStream firstInstance;
             try
             {
-                firstInstance = CreateWindowsPipeInstance();
+                firstInstance = CreateWindowsPipeInstance(firstInstance: true);
             }
             catch (IOException ex)
             {
@@ -115,14 +114,16 @@ public sealed class IpcServer : IIpcServer
             {
                 ReleaseWindowsSingleton();
                 throw new DaemonBindContentionException(
-                    $"Could not bind named pipe '{Address.Value}' (access denied — another user's daemon may own it).", ex);
+                    $"Could not bind named pipe '{Address.Value}' (already in use or access denied).", ex);
             }
             catch
             {
                 ReleaseWindowsSingleton();
                 throw;
             }
-            _acceptLoop = Task.Run(() => RunWindowsAcceptLoopAsync(firstInstance, _shutdownCts.Token), _shutdownCts.Token);
+            // Always run the loop so it closes the first instance even on immediate shutdown.
+            var shutdownToken = _shutdownCts.Token;
+            _acceptLoop = Task.Run(() => RunWindowsAcceptLoopAsync(firstInstance, shutdownToken), CancellationToken.None);
         }
         else
         {
@@ -254,7 +255,7 @@ public sealed class IpcServer : IIpcServer
     // ---- Windows: NamedPipeServerStream accept loop --------------------
 
     [SupportedOSPlatform("windows")]
-    private NamedPipeServerStream CreateWindowsPipeInstance()
+    private NamedPipeServerStream CreateWindowsPipeInstance(bool firstInstance = false)
     {
         using var identity = WindowsIdentity.GetCurrent();
         var user = identity.User ?? throw new InvalidOperationException("Unable to determine the daemon's Windows user SID.");
@@ -267,7 +268,7 @@ public sealed class IpcServer : IIpcServer
             direction: PipeDirection.InOut,
             maxNumberOfServerInstances: NamedPipeServerStream.MaxAllowedServerInstances,
             transmissionMode: PipeTransmissionMode.Byte,
-            options: PipeOptions.Asynchronous,
+            options: PipeOptions.Asynchronous | (firstInstance ? PipeOptions.FirstPipeInstance : PipeOptions.None),
             inBufferSize: 0,
             outBufferSize: 0,
             pipeSecurity: security);
@@ -276,7 +277,21 @@ public sealed class IpcServer : IIpcServer
     private void AcquireWindowsSingleton()
     {
         var mutexName = BuildWindowsSingletonMutexName(Address.Value);
-        var mutex = new Mutex(initiallyOwned: true, mutexName, out var createdNew);
+        // The pipe name is already user-specific; use the same user SID for access
+        // and a session-independent namespace. The handle, not thread ownership, is the lock.
+        var scope = new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false };
+        Mutex mutex;
+        bool createdNew;
+        try
+        {
+            mutex = new Mutex(initiallyOwned: false, mutexName, scope, out createdNew);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
+        {
+            throw new DaemonBindContentionException(
+                $"Could not acquire the lifetime lock for named pipe '{Address.Value}'.", ex);
+        }
+
         if (!createdNew)
         {
             mutex.Dispose();
@@ -285,7 +300,6 @@ public sealed class IpcServer : IIpcServer
         }
 
         _windowsSingletonMutex = mutex;
-        _ownsWindowsSingleton = true;
     }
 
     private void ReleaseWindowsSingleton()
@@ -297,20 +311,15 @@ public sealed class IpcServer : IIpcServer
         }
 
         _windowsSingletonMutex = null;
-        if (_ownsWindowsSingleton)
-        {
-            _ownsWindowsSingleton = false;
-            try { mutex.ReleaseMutex(); }
-            catch (ApplicationException) { /* already released */ }
-        }
         mutex.Dispose();
     }
 
-    private static string BuildWindowsSingletonMutexName(string pipeName)
+    internal static string BuildWindowsSingletonMutexName(string pipeName)
     {
-        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(pipeName));
+        // Pipe names are case-insensitive; names in the mutex namespace are not.
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(pipeName.ToUpperInvariant()));
         var hash = Convert.ToHexString(bytes);
-        return $@"Local\FoundryLocalCliDaemon-{hash}";
+        return $"FoundryLocalCliDaemon-{hash}";
     }
 
     private async Task RunWindowsAcceptLoopAsync(NamedPipeServerStream firstInstance, CancellationToken cancellationToken)
@@ -320,10 +329,11 @@ public sealed class IpcServer : IIpcServer
         // First iteration uses the pre-bound instance from StartAsync so the
         // singleton guard already fired synchronously up there.
         var pipe = firstInstance;
-        while (!cancellationToken.IsCancellationRequested)
+        while (true)
         {
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 await pipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
 
                 var stream = pipe;
@@ -493,21 +503,32 @@ public sealed class IpcServer : IIpcServer
         // Acquire a concurrency slot. If we can't get one immediately the
         // accept loop pauses here — that IS the back-pressure mechanism.
         // We release the slot when the per-connection task completes.
-        await _connectionSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _connectionSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
 
         var connectionTask = Task.Run(async () =>
         {
             try
             {
                 var handlerLogger = _loggerFactory?.CreateLogger<IpcConnectionHandler>();
-                var handler = new IpcConnectionHandler(stream, ownsStream: true, _dispatcher, _serverAppVersion, handlerLogger);
+                var handler = new IpcConnectionHandler(stream, ownsStream: true, _dispatcher, _serverAppVersion, handlerLogger)
+                {
+                    HandshakeTimeout = HandshakeTimeout,
+                };
                 await handler.RunAsync(cancellationToken).ConfigureAwait(false);
             }
             finally
             {
                 _connectionSlots.Release();
             }
-        }, cancellationToken);
+        }, CancellationToken.None);
 
         TrackConnection(connectionTask);
     }

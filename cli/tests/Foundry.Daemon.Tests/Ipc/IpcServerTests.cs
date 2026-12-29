@@ -10,6 +10,7 @@ using Foundry.Core.Daemon;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Errors;
 using Foundry.Daemon.Ipc;
+using Foundry.Daemon.Lifecycle.Contracts;
 
 namespace Foundry.Daemon.Tests.Ipc;
 
@@ -107,6 +108,86 @@ public class IpcServerTests
         var rule = Assert.Single(rules.OfType<PipeAccessRule>());
         Assert.Equal(AccessControlType.Allow, rule.AccessControlType);
         Assert.Equal(identity.User, rule.IdentityReference);
+    }
+
+    [Fact]
+    public async Task WindowsServer_HoldsUserOnlyGlobalSingletonForPipe()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var address = CreateIsolatedAddress();
+        var dispatcher = new IpcDispatcher(new StubStateProvider());
+        await using var server = new IpcServer(address, dispatcher, "daemon-test");
+        await server.StartAsync();
+
+        var mutexName = IpcServer.BuildWindowsSingletonMutexName(address.Value);
+        using var mutex = Mutex.OpenExisting($@"Global\{mutexName}",
+            new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false });
+
+        var samePipe = DaemonAddress.FromEndpoint(address.Kind, address.Value.ToUpperInvariant());
+        await using var duplicate = new IpcServer(samePipe, dispatcher, "daemon-test");
+        await Assert.ThrowsAsync<DaemonBindContentionException>(() => duplicate.StartAsync());
+    }
+
+    [Fact]
+    public async Task WindowsServer_RejectsPipeAlreadyBoundWithoutGlobalSingleton()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var address = CreateIsolatedAddress();
+        var dispatcher = new IpcDispatcher(new StubStateProvider());
+        using var identity = WindowsIdentity.GetCurrent();
+        var user = Assert.IsType<SecurityIdentifier>(identity.User);
+        var security = new PipeSecurity();
+        security.SetOwner(user);
+        security.AddAccessRule(new PipeAccessRule(user, PipeAccessRights.FullControl, AccessControlType.Allow));
+        await using (var legacyPipe = NamedPipeServerStreamAcl.Create(address.Value, PipeDirection.InOut,
+            NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte, PipeOptions.Asynchronous,
+            inBufferSize: 0, outBufferSize: 0, pipeSecurity: security))
+        {
+            await using var server = new IpcServer(address, dispatcher, "daemon-test");
+            await Assert.ThrowsAsync<DaemonBindContentionException>(() => server.StartAsync());
+        }
+
+        await using var replacement = new IpcServer(address, dispatcher, "daemon-test");
+        await replacement.StartAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Server_reclaims_slot_after_incomplete_handshake(bool sendPartialFrame)
+    {
+        var address = CreateIsolatedAddress();
+        var dispatcher = new IpcDispatcher(new StubStateProvider());
+        await using var server = new IpcServer(address, dispatcher, "daemon-test", maxConcurrency: 1)
+        {
+            HandshakeTimeout = TimeSpan.FromMilliseconds(500),
+        };
+        await server.StartAsync();
+
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var incomplete = await ConnectClientAsync(address, watchdog.Token);
+        if (sendPartialFrame)
+        {
+            await incomplete.WriteAsync("{"u8.ToArray(), watchdog.Token);
+        }
+
+        Assert.Equal(0, await incomplete.ReadAsync(new byte[1], watchdog.Token));
+        await using var healthy = await ConnectClientAsync(address, watchdog.Token);
+        await SendAsync(healthy, new DaemonHandshakeMessage(HandshakeRoles.Client, ProtocolVersion.Current, "client-test"),
+            watchdog.Token);
+        await using var frames = NdjsonFramer.ReadFramesAsync(healthy, watchdog.Token).GetAsyncEnumerator();
+        Assert.True(await frames.MoveNextAsync());
+        var reply = Assert.IsType<DaemonHandshakeMessage>(
+            JsonSerializer.Deserialize(frames.Current.Span, IpcJsonContext.Default.IpcMessage));
+        Assert.Equal(HandshakeRoles.Server, reply.Role);
     }
 
     [Fact]

@@ -11,6 +11,7 @@ using Foundry.Core.Sdk.Dtos;
 using Foundry.Daemon.Ipc;
 using Foundry.Daemon.Sdk;
 using NSubstitute;
+using Pipe = System.IO.Pipelines.Pipe;
 
 namespace Foundry.Daemon.Tests.Ipc;
 
@@ -21,6 +22,19 @@ public class IpcConnectionHandlerTests
     {
         public DaemonState CurrentState { get; set; } = DaemonState.Ready;
         public string? StartupFailureDiagnostic { get; set; }
+    }
+
+    private sealed class CallbackOnDisposeTimer(TimerCallback callback, object? state) : ITimer
+    {
+        public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+
+        public void Dispose() => callback(state);
+
+        public ValueTask DisposeAsync()
+        {
+            Dispose();
+            return ValueTask.CompletedTask;
+        }
     }
 
     private static IpcDispatcher BuildDispatcherWithEcho(IDaemonStateProvider state, string opId = IpcOpRegistry.DaemonStatus)
@@ -199,24 +213,31 @@ public class IpcConnectionHandlerTests
     }
 
     [Fact]
-    public async Task Server_replies_with_handshake_then_processes_request()
+    public async Task Late_handshake_timer_callback_does_not_cancel_established_connection()
     {
         var (clientStream, serverStream) = DuplexPipePair.Create();
+        await using var clientLifetime = clientStream;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
-        var dispatcher = BuildDispatcherWithEcho(new StubStateProvider());
-        var handler = new IpcConnectionHandler(serverStream, ownsStream: true, dispatcher, "daemon-test-1.0");
-        var serverTask = handler.RunAsync(cts.Token);
+        var clock = Substitute.For<TimeProvider>();
+        // Model a queued expiration during the handoff to the request loop.
+        clock.CreateTimer(Arg.Any<TimerCallback>(), Arg.Any<object?>(), Arg.Any<TimeSpan>(), Arg.Any<TimeSpan>())
+            .Returns(call => new CallbackOnDisposeTimer(call.Arg<TimerCallback>(), call.ArgAt<object?>(1)));
 
-        // Client sends handshake.
+        var dispatcher = BuildDispatcherWithEcho(new StubStateProvider());
+        var handler = new IpcConnectionHandler(serverStream, ownsStream: true, dispatcher, "daemon-test-1.0")
+        {
+            HandshakeTimeProvider = clock,
+        };
+
         await SendAsync(clientStream, new DaemonHandshakeMessage(HandshakeRoles.Client, ProtocolVersion.Current, "client-1.0"), cts.Token);
+        var serverTask = handler.RunAsync(cts.Token);
 
         // Read server handshake reply.
         var serverHs = await ReceiveHandshakeAsync(clientStream, cts.Token);
         Assert.Equal(HandshakeRoles.Server, serverHs.Role);
         Assert.Equal("daemon-test-1.0", serverHs.AppVersion);
 
-        // Send request, expect echoed response.
         await SendAsync(clientStream, new IpcRequest(IpcOpRegistry.DaemonStatus, JsonDocument.Parse("{}").RootElement) { CorrelationId = "abc" }, cts.Token);
 
         await using var clientFrames = NdjsonFramer.ReadFramesAsync(clientStream, cts.Token).GetAsyncEnumerator(cts.Token);
@@ -229,6 +250,37 @@ public class IpcConnectionHandlerTests
         // Tear down.
         clientStream.Dispose();
         await serverTask;
+    }
+
+    [Fact]
+    public async Task Server_times_out_while_writing_handshake_reply()
+    {
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var input = new MemoryStream();
+        await SendAsync(input, new DaemonHandshakeMessage(HandshakeRoles.Client, ProtocolVersion.Current, "client-test"),
+            watchdog.Token);
+        input.Position = 0;
+        // The reply cannot flush until the peer consumes it.
+        var output = new Pipe(new System.IO.Pipelines.PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        await using var stream = new SplitDuplexStream(input, output.Writer.AsStream());
+        var handler = new IpcConnectionHandler(stream, ownsStream: true,
+            BuildDispatcherWithEcho(new StubStateProvider()), "daemon-test")
+        {
+            HandshakeTimeout = TimeSpan.FromMilliseconds(500),
+        };
+
+        try
+        {
+            await handler.RunAsync(watchdog.Token).WaitAsync(TimeSpan.FromSeconds(5), watchdog.Token);
+            var reply = await output.Reader.ReadAsync(watchdog.Token);
+            Assert.True(reply.IsCompleted);
+            Assert.False(reply.Buffer.IsEmpty);
+            output.Reader.AdvanceTo(reply.Buffer.End);
+        }
+        finally
+        {
+            await output.Reader.CompleteAsync();
+        }
     }
 
     [Fact]
