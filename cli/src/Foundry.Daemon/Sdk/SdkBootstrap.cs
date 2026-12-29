@@ -126,6 +126,16 @@ internal sealed class SdkBootstrap : ISdkBootstrap
         await manager.StartWebServiceAsync(ct).ConfigureAwait(false);
     }
 
+    internal async Task WaitForShutdownRequestAsync(CancellationToken ct)
+    {
+        var manager = await _managerFactory.GetAsync(ct).ConfigureAwait(false);
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+        while (!manager.IsShutdownRequested)
+        {
+            await timer.WaitForNextTickAsync(ct).ConfigureAwait(false);
+        }
+    }
+
     public async Task StopWebServiceAsync(CancellationToken ct)
     {
         var manager = await _managerFactory.GetAsync(ct).ConfigureAwait(false);
