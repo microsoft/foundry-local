@@ -27,9 +27,6 @@ internal interface ISdkBootstrap : IAsyncDisposable
     /// <summary>Wraps <c>StartWebServiceAsync</c> (the SDK's external HTTP surface).</summary>
     Task StartWebServiceAsync(CancellationToken ct);
 
-    /// <summary>Wraps <c>StopWebServiceAsync</c>. Idempotent.</summary>
-    Task StopWebServiceAsync(CancellationToken ct);
-
     /// <summary>Reports the URLs the SDK web service is listening on (post-Start).</summary>
     string[] GetWebUrls();
 

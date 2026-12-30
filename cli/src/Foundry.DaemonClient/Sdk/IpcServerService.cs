@@ -231,13 +231,8 @@ internal sealed class IpcServerService : IServerService
 
         // Discovery may still identify a dead predecessor while a replacement
         // accepts IPC. PID disappearance alone cannot identify our connection.
-        // The daemon's shutdown sequence (see Foundry.Daemon.Lifecycle.DaemonShutdown):
-        //   1. ipc.stop                 — IPC pipe closes first
-        //   2. models.unload
-        //   3. sdk.web-service.stop     — web port released here
-        //   4. sdk.dispose              — native/GPU resources released here
-        //   5. logs.flush
-        //   6. discovery.delete         — daemon.json deleted last
+        // The daemon closes IPC before draining sessions and disposing the SDK.
+        // It deletes daemon.json after the HTTP port and native resources are released.
         // IPC-unreachable alone is therefore too eager: the new daemon spawn
         // could race the old one's web-port release. We additionally require
         // the discovery file to be gone, matching `server status`'s
