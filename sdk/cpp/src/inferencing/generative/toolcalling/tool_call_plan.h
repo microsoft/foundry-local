@@ -44,6 +44,8 @@ class ToolCallPlan final {
   std::string Grammar(std::string_view root_rule = "start") const;
   /// Structural grammar for a single argument object, with the same JSON syntax and root-rule contract.
   std::string ObjectGrammar(std::string_view root_rule = "start") const;
+  // The first opener is already in the prompt. Any later call needs its own token-owned boundaries.
+  std::string NativeTaggedJsonRecoveryGrammar(int32_t opener, int32_t closer) const;
   std::vector<std::string> AllowedNames() const;
   std::vector<ParsedToolCall> ParseCalls(std::string_view canonical_json) const;
   /// Validate an entire batch without changing IDs, argument bytes, or custom-tool argument sources.

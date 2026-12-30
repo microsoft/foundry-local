@@ -469,9 +469,14 @@ void OnnxChatEngine::RouteEvents() {
         conversation->turn_finished = true;
       }
       if ((flags & OgaEngineEventFlag_Failed) != 0) {
-        conversation->error = std::make_exception_ptr(
-            std::runtime_error("ORT GenAI Engine request failed with error code " +
-                               std::to_string(event->ErrorCode())));
+        const auto error = event->ErrorCode();
+        auto detail = "ORT GenAI Engine request failed with error code " + std::to_string(error);
+#ifdef OgaErrorCode_GuidanceDeadEnd
+        if (error == OgaErrorCode_GuidanceDeadEnd) {
+          detail = "No finite token satisfies the guidance grammar";
+        }
+#endif
+        conversation->error = std::make_exception_ptr(std::runtime_error(detail));
         conversation->turn_finished = true;
       }
     }

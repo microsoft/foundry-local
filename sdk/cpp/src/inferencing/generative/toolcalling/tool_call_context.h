@@ -91,6 +91,7 @@ struct ToolCallContext {
   bool native_tool_history = false;
   std::shared_ptr<const ToolCallPlan> tool_plan;
   std::optional<std::string> tool_body_grammar;
+  std::optional<std::string> native_retry_grammar;
   std::string automatic_retry_instruction;
   bool fenced_tool_call_output = false;
 
