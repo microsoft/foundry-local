@@ -21,6 +21,11 @@ ManagerRoot::ManagerRoot(const Configuration& configuration) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "shared hosting cannot use an external service");
   }
 
+  if (effective.use_shared_host && effective.model_http_transport) {
+    // The host resolves public models through its own catalog and cannot use process-local callbacks.
+    FL_THROW(FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED, "shared hosting does not support custom model HTTP transports");
+  }
+
 #if FOUNDRY_LOCAL_HAS_SHARED_HOST
   std::optional<hosting::ChildHostRole> child;
 #endif
