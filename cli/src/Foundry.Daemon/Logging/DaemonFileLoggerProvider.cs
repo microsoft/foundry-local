@@ -63,8 +63,6 @@ internal sealed class DaemonFileLoggerProvider : ILoggerProvider
         _minLevel = minLevel;
         _retention = retention ?? DefaultRetention;
         _openStream = openStream ?? OpenLogStream;
-
-        Directory.CreateDirectory(_logsDirectory);
     }
 
     /// <summary>Directory all log files are written to. Exposed for diagnostics / <c>daemon.json</c>.</summary>
@@ -179,7 +177,10 @@ internal sealed class DaemonFileLoggerProvider : ILoggerProvider
     }
 
     private static Stream OpenLogStream(string path)
-        => new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        return new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+    }
 
     private void CloseWriter()
     {

@@ -135,6 +135,42 @@ public class DaemonFileLoggerProviderTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void Write_WhenLogDirectoryCannotBeCreated_RecoversWhenPathBecomesAvailable()
+    {
+        var clock = new FrozenClock { UtcNow = new DateTimeOffset(2025, 1, 15, 0, 0, 0, TimeSpan.Zero) };
+        var logs = Path.Combine(_root, "logs");
+        File.WriteAllText(logs, "blocks directory creation");
+
+        using var provider = new DaemonFileLoggerProvider(logs, clock, MEL.LogLevel.Information);
+        var logger = provider.CreateLogger("test");
+        logger.LogInformation("cannot be written");
+
+        File.Delete(logs);
+        logger.LogInformation("logging recovered");
+
+        Assert.Contains("logging recovered", ReadShared(Path.Combine(logs, "foundrylocald-2025-01-15.log")));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Rotation_RecreatesRemovedLogDirectory()
+    {
+        var clock = new FrozenClock { UtcNow = new DateTimeOffset(2025, 1, 15, 23, 59, 0, TimeSpan.Zero) };
+        var logs = Path.Combine(_root, "logs");
+        using var provider = new DaemonFileLoggerProvider(logs, clock, MEL.LogLevel.Information);
+        var logger = provider.CreateLogger("test");
+        logger.LogInformation("before midnight");
+
+        File.Move(Path.Combine(logs, "foundrylocald-2025-01-15.log"), Path.Combine(_root, "archived.log"));
+        Directory.Delete(logs);
+        clock.UtcNow = clock.UtcNow.AddMinutes(2);
+        logger.LogInformation("after midnight");
+
+        Assert.Contains("after midnight", ReadShared(Path.Combine(logs, "foundrylocald-2025-01-16.log")));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void PruneOnRotation_DeletesFilesOlderThanRetention()
     {
         // Seed 10 days of empty log files dated relative to the "now" we'll
