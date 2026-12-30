@@ -51,10 +51,11 @@ public class DaemonSpawnOptionsTests
     }
 
     [Fact]
-    public void BuildArguments_CacheDirectoryOnly()
+    public void BuildArguments_RelativeCacheDirectory_UsesCallingDirectory()
     {
-        var args = new DaemonSpawnOptions(CacheDirectory: @"C:\Models").BuildArguments();
-        Assert.Equal(new[] { "--cache-directory", @"C:\Models" }, args);
+        var cache = Path.Combine("my models", "cache");
+        var args = new DaemonSpawnOptions(CacheDirectory: cache).BuildArguments();
+        Assert.Equal(new[] { "--cache-directory", Path.Combine(Environment.CurrentDirectory, cache) }, args);
     }
 
     [Fact]
@@ -74,14 +75,15 @@ public class DaemonSpawnOptionsTests
     [Fact]
     public void BuildArguments_AllOverrides_AppearTogether()
     {
+        var cache = Path.Combine(AppContext.BaseDirectory, "models");
         var args = new DaemonSpawnOptions(
             Port: 6000,
             IdleTimeout: TimeSpan.FromMinutes(15),
-            CacheDirectory: @"C:\Models",
+            CacheDirectory: cache,
             LogLevel: "debug").BuildArguments();
 
         Assert.Equal(
-            new[] { "--port", "6000", "--idle-timeout", "15", "--cache-directory", @"C:\Models", "--log-level", "debug" },
+            new[] { "--port", "6000", "--idle-timeout", "15", "--cache-directory", cache, "--log-level", "debug" },
             args);
     }
 }
