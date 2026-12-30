@@ -627,7 +627,11 @@ foundry server start --idle-timeout 30
 | Option | Description |
 |---|---|
 | `--port`, `-p <port>` | TCP port for the local service. Use `0` for an OS-assigned port; omit to use configuration. |
-| `--idle-timeout <minutes>` | Stop after this many inactive minutes. Omit or use `0` to keep the daemon running. |
+| `--idle-timeout <minutes>` | Stop after this many minutes with no CLI requests in flight. Use `0` to disable or omit to use configuration (disabled by default). |
+
+**Known limitation:** Requests sent directly to the OpenAI-compatible HTTP endpoint do not count toward
+CLI idle activity. Keep idle shutdown disabled if the daemon serves direct HTTP traffic; otherwise it can
+shut down during an active HTTP request.
 
 Startup can continue after a failed SDK execution-provider registration result only when at least one failed or still-unregistered provider is identified and every such name is nonblank and exactly matches a requested provider. This fallback applies to any requested execution provider. The daemon logs a warning with the SDK status and unavailable providers and continues with any providers still available; inspect `foundry server logs` for diagnostics.
 
@@ -661,7 +665,7 @@ foundry server restart --idle-timeout 30
 | Option | Description |
 |---|---|
 | `--port`, `-p <port>` | TCP port for the local service. Use `0` for an OS-assigned port; omit to use configuration. |
-| `--idle-timeout <minutes>` | Stop after this many inactive minutes. Omit or use `0` to keep the daemon running. |
+| `--idle-timeout <minutes>` | Same CLI-only idle timeout as [`foundry server start`](#foundry-server-start). |
 
 ### `foundry server status`
 
@@ -781,6 +785,9 @@ foundry config set idle-timeout-minutes 30
 | `--force`, `-f` | Apply daemon-affecting changes without an interactive restart confirmation. |
 
 Supported keys are `port`, `cache-directory`, and `idle-timeout-minutes`.
+
+`idle-timeout-minutes` counts only CLI requests. Leave it disabled when serving direct HTTP traffic,
+because an idle shutdown can interrupt an active HTTP request.
 
 ### `foundry config reset [key]`
 

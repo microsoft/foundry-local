@@ -8,8 +8,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Foundry.Daemon.Lifecycle;
 
 /// <summary>
-/// Idle-timeout monitor. Tracks the most recent activity timestamp;
-/// when no activity has been recorded for at least the configured timeout,
+/// Idle-timeout monitor. When no IPC request has been in flight for the configured timeout,
 /// invokes the supplied shutdown callback (the host wires it to
 /// <see cref="DaemonShutdown.RunAsync"/>).
 /// </summary>
@@ -19,17 +18,7 @@ namespace Foundry.Daemon.Lifecycle;
 /// <c>timeout</c> disables the monitor entirely (<see cref="IsEnabled"/>
 /// is <see langword="false"/>); <see cref="Start"/> becomes a no-op.
 /// </para>
-/// <para>
-/// <strong>Composition.</strong> The IPC dispatcher hooks
-/// <see cref="RecordIpcActivity"/> via <c>IpcDispatcher.SetActivityCallback</c>
-/// — every dispatched request resets the idle timer. Because all CLI-driven
-/// model operations (<c>chat.complete</c>, <c>model.load</c>,
-/// <c>model.unload</c>, etc.) flow through the IPC dispatcher, IPC activity
-/// already covers active-model usage; <see cref="RecordModelActivity"/> exists
-/// for callers that drive the SDK without going through IPC (e.g. future
-/// in-process daemon tooling). The monitor itself owns no I/O — just a clock,
-/// a tick, and a callback.
-/// </para>
+/// Requests sent directly to the SDK HTTP service do not go through this monitor.
 /// </remarks>
 internal sealed class IdleTimeoutMonitor : IAsyncDisposable
 {
@@ -40,7 +29,10 @@ internal sealed class IdleTimeoutMonitor : IAsyncDisposable
     private readonly ILogger<IdleTimeoutMonitor> _logger;
     private readonly bool _enabled;
 
-    private long _lastActivityTicks;
+    private readonly object _gate = new();
+    private DateTimeOffset _idleSince;
+    private int _activeIpcRequests;
+    private bool _shutdownCommitted;
     private CancellationTokenSource? _cts;
     private Task? _loop;
 
@@ -59,7 +51,7 @@ internal sealed class IdleTimeoutMonitor : IAsyncDisposable
         _timeout = _enabled ? timeout!.Value : TimeSpan.Zero;
         _pollInterval = pollInterval ?? TimeSpan.FromSeconds(15);
 
-        _lastActivityTicks = clock.UtcNow.UtcTicks;
+        _idleSince = clock.UtcNow;
     }
 
     /// <summary><see langword="false"/> when constructed with a null or non-positive timeout.</summary>
@@ -68,22 +60,25 @@ internal sealed class IdleTimeoutMonitor : IAsyncDisposable
     /// <summary>Configured idle timeout (<see cref="TimeSpan.Zero"/> when disabled).</summary>
     public TimeSpan Timeout => _timeout;
 
-    /// <summary>Last recorded activity timestamp (UTC).</summary>
-    public DateTimeOffset LastActivity =>
-        new(Volatile.Read(ref _lastActivityTicks), TimeSpan.Zero);
-
-    /// <summary>Records an IPC request — call from the dispatcher's request entry path.</summary>
-    public void RecordIpcActivity()
+    internal bool TryBeginIpcRequest()
     {
-        if (!_enabled) return;
-        Volatile.Write(ref _lastActivityTicks, _clock.UtcNow.UtcTicks);
+        lock (_gate)
+        {
+            if (_shutdownCommitted) return false;
+            _activeIpcRequests++;
+            return true;
+        }
     }
 
-    /// <summary>Records a loaded-model interaction — call from chat/completion handlers.</summary>
-    public void RecordModelActivity()
+    internal void EndIpcRequest()
     {
-        if (!_enabled) return;
-        Volatile.Write(ref _lastActivityTicks, _clock.UtcNow.UtcTicks);
+        lock (_gate)
+        {
+            if (--_activeIpcRequests == 0)
+            {
+                _idleSince = _clock.UtcNow;
+            }
+        }
     }
 
     /// <summary>
@@ -95,6 +90,11 @@ internal sealed class IdleTimeoutMonitor : IAsyncDisposable
     {
         if (!_enabled) return;
         if (_cts is not null) throw new InvalidOperationException("IdleTimeoutMonitor already started.");
+
+        lock (_gate)
+        {
+            _idleSince = _clock.UtcNow;
+        }
 
         _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var token = _cts.Token;
@@ -127,12 +127,19 @@ internal sealed class IdleTimeoutMonitor : IAsyncDisposable
     {
         if (!_enabled) return false;
 
-        var now = _clock.UtcNow.UtcTicks;
-        var idleTicks = now - Volatile.Read(ref _lastActivityTicks);
-        if (idleTicks < _timeout.Ticks) return false;
+        TimeSpan idle;
+        lock (_gate)
+        {
+            if (_shutdownCommitted || _activeIpcRequests != 0) return false;
+            idle = _clock.UtcNow - _idleSince;
+            if (idle < _timeout) return false;
 
-        _logger.LogInformation("Idle timeout reached (idle for {Idle}); invoking shutdown", TimeSpan.FromTicks(idleTicks));
+            // Serialize the shutdown decision with IPC admission, not with the callback.
+            _shutdownCommitted = true;
+        }
+
         await _onTimeout(cancellationToken).ConfigureAwait(false);
+        TryLog(() => _logger.LogInformation("Idle timeout reached (no IPC requests for {Idle}); shutdown requested", idle));
         return true;
     }
 
@@ -158,9 +165,21 @@ internal sealed class IdleTimeoutMonitor : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Idle timeout shutdown callback threw");
+                TryLog(() => _logger.LogWarning(ex, "Idle timeout shutdown callback threw"));
                 return;
             }
+        }
+    }
+
+    private static void TryLog(Action log)
+    {
+        try
+        {
+            log();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A failed log write must not fault the idle monitor during teardown.
         }
     }
 

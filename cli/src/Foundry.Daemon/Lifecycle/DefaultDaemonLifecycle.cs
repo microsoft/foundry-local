@@ -79,8 +79,17 @@ internal static class DefaultDaemonLifecycle
         // client can connect, otherwise concurrent CLI invocations during the
         // ~ms bind window would see "registered but no handler" errors.
         using var shutdownTrigger = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        await using var idleMonitor = new IdleTimeoutMonitor(
+            options.IdleTimeout,
+            SystemFileSystemClock.Instance,
+            onTimeout: _ =>
+            {
+                shutdownTrigger.Cancel();
+                return Task.CompletedTask;
+            },
+            logger: loggerFactory.CreateLogger<IdleTimeoutMonitor>());
         var stateProvider = new DaemonStateProviderAdapter(state);
-        var dispatcher = new IpcDispatcher(stateProvider, loggerFactory.CreateLogger<IpcDispatcher>());
+        var dispatcher = new IpcDispatcher(stateProvider, loggerFactory.CreateLogger<IpcDispatcher>(), idleMonitor);
 
         await using var managerFactory = new FoundryManagerFactory(
             options.PortOverride ?? FoundryManagerFactory.DefaultPort,
@@ -187,26 +196,7 @@ internal static class DefaultDaemonLifecycle
             return startupCode;
         }
 
-        // Optional idle-timeout monitor. Activity is recorded on every
-        // successful IPC dispatch via the dispatcher's activity callback;
-        // when the configured quiet window elapses the monitor cancels
-        // shutdownTrigger — same path as a daemon.shutdown IPC request.
-        await using var idleMonitor = new IdleTimeoutMonitor(
-            options.IdleTimeout,
-            SystemFileSystemClock.Instance,
-            onTimeout: _ =>
-            {
-                try { shutdownTrigger.Cancel(); }
-                catch (ObjectDisposedException) { /* shutting down already */ }
-                return Task.CompletedTask;
-            },
-            logger: loggerFactory.CreateLogger<IdleTimeoutMonitor>());
-
-        if (idleMonitor.IsEnabled)
-        {
-            dispatcher.SetActivityCallback(idleMonitor.RecordIpcActivity);
-            idleMonitor.Start(shutdownTrigger.Token);
-        }
+        idleMonitor.Start(shutdownTrigger.Token);
 
         // Hold Ready until cancellation fires — either external (SIGINT) or
         // internal (a daemon.shutdown IPC request that flips shutdownTrigger).
