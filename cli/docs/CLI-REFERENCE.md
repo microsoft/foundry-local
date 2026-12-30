@@ -688,6 +688,8 @@ foundry --output json server status
 
 Show or follow daemon and SDK log lines.
 
+The daemon's own file logging is best effort. If a log file can't be opened or written, affected log lines may be missing, but the logging failure does not block operations such as `foundry server stop`.
+
 ```bash
 foundry server logs
 foundry server logs --lines 200
