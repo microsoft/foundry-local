@@ -62,16 +62,20 @@ public class DefaultProcessRunnerTests
                 arguments = ["-c", script, "foundry-pipe", directory.FullName];
             }
 
-            var error = Record.Exception(() => runner.Run(executable, arguments, timeoutMs: 4500));
+            const int timeoutMs = 4500;
+            var error = Record.Exception(() => runner.Run(executable, arguments, timeoutMs: timeoutMs));
             var startedAtReturn = Directory.Exists(started);
             var finishedAtReturn = Directory.Exists(finished);
 
             // Let the bounded writer finish before removing its directory.
             var completed = SpinWait.SpinUntil(() => Directory.Exists(finished), TimeSpan.FromSeconds(15));
-            Assert.IsType<TimeoutException>(error);
+            var timeout = Assert.IsType<TimeoutException>(error);
             Assert.True(startedAtReturn, "The writer must have observed the direct process exit.");
             Assert.False(finishedAtReturn, "Run waited for the inherited pipe to close.");
             Assert.True(completed, "The writer did not finish.");
+            Assert.Contains(executable, timeout.Message, StringComparison.Ordinal);
+            Assert.Contains($"{timeoutMs}ms", timeout.Message, StringComparison.Ordinal);
+            Assert.IsType<TimeoutException>(timeout.InnerException);
         }
         finally
         {

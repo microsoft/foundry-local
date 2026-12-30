@@ -70,7 +70,18 @@ internal sealed partial class DefaultProcessRunner : IProcessRunner
                     $"Process '{fileName}' did not exit within {timeoutMs}ms.");
             }
 
-            var output = reads.WaitAsync(Remaining()).GetAwaiter().GetResult();
+            string[] output;
+            try
+            {
+                output = reads.WaitAsync(Remaining()).GetAwaiter().GetResult();
+            }
+            catch (TimeoutException ex) when (ex != reads.Exception?.InnerException)
+            {
+                // Only annotate WaitAsync's deadline, not a fault from the reads themselves.
+                throw new TimeoutException(
+                    $"Process '{fileName}' did not finish draining output within {timeoutMs}ms.", ex);
+            }
+
             return new ProcessRunResult(process.ExitCode, output[0], output[1]);
         }
         catch (TimeoutException)
