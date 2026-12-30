@@ -505,19 +505,25 @@ bool ShouldDiscardTruncatedNativeToolBatch(const ToolCallContext& context,
           backend_termination == BackendTerminationCause::kSessionTokenLimit);
 }
 
+bool SelectNativeQwenXmlDialect(ToolCallContext& context) {
+  auto incompatible = QwenXmlIncompatibleTools(context.tools_json, context.tool_kinds);
+  if (incompatible.empty()) return true;
+  if (context.native_tagged_json_tool_calls || context.backend_supports_guidance == true ||
+      !context.HasDistinctToolBoundaryTokens()) {
+    return false;
+  }
+
+  context.native_json_only_tools = std::move(incompatible);
+  return true;
+}
+
 void SelectSupportedToolProtocol(ToolCallContext& context) {
-  if (context.native_qwen_xml_tool_calls) {
-    auto incompatible = QwenXmlIncompatibleTools(context.tools_json, context.tool_kinds);
-    if (!incompatible.empty()) {
-      if (context.native_tagged_json_tool_calls || context.backend_supports_guidance == true) {
-        context.native_qwen_xml_tool_calls = false;
-      } else if (context.HasDistinctToolBoundaryTokens()) {
-        context.native_json_only_tools = std::move(incompatible);
-      } else {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-                 "The native XML protocol cannot represent these tool schemas without authoritative tool markers "
-                 "or guided fallback; generation has not started.");
-      }
+  if (context.native_qwen_xml_tool_calls && !SelectNativeQwenXmlDialect(context)) {
+    context.native_qwen_xml_tool_calls = false;
+    if (!context.native_tagged_json_tool_calls && context.backend_supports_guidance != true) {
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
+               "The native XML protocol cannot represent these tool schemas without authoritative tool markers "
+               "or guided fallback; generation has not started.");
     }
   }
   if (context.UsesNativeQwenToolCalls()) {
@@ -1656,8 +1662,7 @@ ToolCallContext BuildToolCallContextForRequest(const Request& request,
         tool_ctx.tool_output
             ? tool_ctx.UsesNativeQwenToolCalls()
             : model.HasNativeTaggedJsonToolCalls() ||
-                  (model.HasNativeQwenXmlToolCalls() &&
-                   CanDecodeQwenXmlToolSchemas(tool_ctx.tools_json, tool_ctx.tool_kinds));
+                  (model.HasNativeQwenXmlToolCalls() && chat_session_internal::SelectNativeQwenXmlDialect(tool_ctx));
   }
 
   return tool_ctx;

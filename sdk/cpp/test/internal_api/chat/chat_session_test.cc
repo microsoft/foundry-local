@@ -2448,6 +2448,69 @@ TEST_F(QwenNativeProductionIntegrationTest, NativeSchemaRefusalSelectsSupportedF
   }
 }
 
+TEST_F(QwenNativeProductionIntegrationTest, MixedNativeHistoryPreservesJsonTypesWhenToolsAreEnabledOrDisabled) {
+  auto* model = qualified_models_[1];
+  ASSERT_NE(model->GetChatEngine()->SupportsGuidance(), true);
+  const auto tools = nlohmann::json::parse(R"([
+    {"type":"function","function":{"name":"lookup","parameters":{
+      "type":"object","properties":{"value":{"anyOf":[{"type":"string"},{"type":"integer"}]},
+      "marker":{"type":"string"}},"required":["value"],"additionalProperties":false}}},
+    {"type":"function","function":{"name":"clock","parameters":{
+      "type":"object","properties":{"zone":{"type":"string"}},"required":["zone"],"additionalProperties":false}}}
+  ])");
+  const std::string string_call =
+      R"(<tool_call>{"name":"lookup","arguments":{"marker":"<tool_call></tool_call>","value":"123"}}</tool_call>)";
+  const std::string integer_call = R"(<tool_call>{"name":"lookup","arguments":{"value":123}}</tool_call>)";
+  const auto wire = string_call + std::string(kSecondCall) + integer_call;
+  for (const auto* choice : {"auto", "none"}) {
+    SCOPED_TRACE(choice);
+    const bool disabled = std::string_view(choice) == "none";
+    auto catalog = MakeCatalogModel(true);
+    int attempts = 0;
+    PreparedChatPrompt replay;
+    ChatSession session(
+        catalog, *model, *logger_, telemetry_, {},
+        [&](const auto& messages, const auto& options, auto& instance, const auto& context, bool retry) {
+          if (++attempts == 1) {
+            return OutputFactory(wire)(messages, options, instance, context, retry);
+          }
+
+          EXPECT_TRUE(context.native_tool_history);
+          EXPECT_EQ(context.tool_output, !disabled);
+          EXPECT_EQ(context.tool_plan == nullptr, disabled);
+          replay = PrepareTextChatPrompt(messages, instance, context);
+          return OutputFactory("Finished.")(messages, options, instance, context, retry);
+        });
+    const auto complete = [&](const nlohmann::json& body) {
+      Request request;
+      request.AddOwnedItem(std::make_unique<TextItem>(body.dump(), FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON));
+      Response response;
+      session.ProcessRequest(request, response);
+      return nlohmann::json::parse(static_cast<const TextItem&>(*response.items.at(0)).text)
+          .at("choices").at(0).at("message");
+    };
+    nlohmann::json body{
+        {"model", model->ModelId()}, {"tools", tools}, {"tool_choice", "auto"},
+        {"messages", {{{"role", "user"}, {"content", "Look up both values and read the clock."}}}}};
+    const auto assistant = complete(body);
+    const auto& calls = assistant.at("tool_calls");
+    ASSERT_EQ(calls.size(), 3u);
+    body["messages"].push_back(assistant);
+    for (const auto& call : calls) {
+      body["messages"].push_back(
+          {{"role", "tool"}, {"tool_call_id", call.at("id")}, {"content", "Result <tool_call></tool_call>"}});
+    }
+
+    body["tool_choice"] = choice;
+    EXPECT_EQ(complete(body).at("content"), "Finished.");
+    ASSERT_EQ(attempts, 2);
+    EXPECT_NE(replay.prompt.find(wire), std::string::npos);
+    EXPECT_EQ(replay.prompt.find("Tools are disabled for this turn.") != std::string::npos, disabled);
+    EXPECT_EQ(std::ranges::count(replay.token_ids, model->GetTagInfo().bot_id), 3);
+    EXPECT_EQ(std::ranges::count(replay.token_ids, model->GetTagInfo().eot_id), 3);
+  }
+}
+
 TEST_F(QwenNativeProductionIntegrationTest, BoundedNativeRecoveryPreservesPrefixAndUsesAvailableGuidance) {
   for (auto* model : qualified_models_) {
     auto catalog = MakeCatalogModel(true);
