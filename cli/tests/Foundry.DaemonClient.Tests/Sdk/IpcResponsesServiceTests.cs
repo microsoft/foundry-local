@@ -144,13 +144,16 @@ public class IpcResponsesServiceTests
         Assert.Equal(1, gateway.TryConnectCount);
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     [Trait("Category", "Unit")]
-    public async Task Lost_owner_requires_a_new_conversation_instead_of_retrying_the_stale_id()
+    public async Task Lost_owner_requires_a_new_conversation_instead_of_retrying_the_stale_id(bool canReconnect)
     {
         var turn = new FakeIpcClient { SupportsResponsesOwnership = true };
         var owner = new FakeIpcClient { SupportsResponsesOwnership = true };
         owner.EnqueueResponse<EmptyArgs, ResponsesOpenResponse>((_, _) => new ResponsesOpenResponse("stale"));
+        owner.EnqueueResponse<ResponsesCloseArgs, EmptyArgs>((_, _) => new EmptyArgs());
         turn.EnqueueStream<ResponsesCompleteArgs>((op, args, ct) =>
         {
             Assert.Equal("stale", args.OwnerId);
@@ -161,6 +164,9 @@ public class IpcResponsesServiceTests
         var gateway = new FakeFoundryDaemonGateway(turn);
         gateway.TryConnectClients.Enqueue(owner);
         gateway.TryConnectClients.Enqueue(turn);
+        gateway.DaemonAvailable = canReconnect;
+        gateway.DaemonAvailabilitySequence.Enqueue(true);
+        gateway.DaemonAvailabilitySequence.Enqueue(canReconnect);
         var service = new IpcResponsesService(gateway);
         await using var session = await service.CreateSessionAsync("vision");
 
@@ -168,15 +174,66 @@ public class IpcResponsesServiceTests
         Assert.Contains("/clear", first.Hint, StringComparison.Ordinal);
         Assert.False(first.IsDaemonHealthFailure);
         await Assert.ThrowsAsync<ServerException>(ReadTurnAsync);
-        Assert.Equal(2, gateway.TryConnectCount);
+        Assert.Equal(canReconnect ? 2 : 3, gateway.TryConnectCount);
+        Assert.Equal(0, gateway.ConnectCount);
 
         await session.DisposeAsync();
         Assert.True(owner.Disposed);
-        Assert.Single(owner.Calls);
+        Assert.Equal(canReconnect ? 1 : 2, owner.Calls.Count);
 
         async Task ReadTurnAsync()
         {
-            await foreach (var _ in session.StreamResponseAsync(SampleInput, previousResponseId: null)) { }
+            await foreach (var _ in session.StreamResponseAsync(SampleInput, previousResponseId: "root")) { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RetryBeforeFirstAnswer_RestartsWithANewOwnerWhenDaemonDisappears()
+    {
+        var oldOwner = new FakeIpcClient { SupportsResponsesOwnership = true };
+        oldOwner.EnqueueResponse<EmptyArgs, ResponsesOpenResponse>((_, _) => new ResponsesOpenResponse("old"));
+        var oldTurn = new FakeIpcClient { SupportsResponsesOwnership = true };
+        oldTurn.EnqueueStream<ResponsesCompleteArgs>((_, _, _) => throw new DaemonUnreachableException("Daemon exited."));
+        var newOwner = new FakeIpcClient { SupportsResponsesOwnership = true };
+        newOwner.EnqueueResponse<EmptyArgs, DaemonWebUrlsResponse>((_, _) => new DaemonWebUrlsResponse([]));
+        newOwner.EnqueueResponse<EmptyArgs, ResponsesOpenResponse>((_, _) => new ResponsesOpenResponse("new"));
+        newOwner.EnqueueResponse<ResponsesCloseArgs, EmptyArgs>((_, _) => new EmptyArgs());
+        var newTurn = new FakeIpcClient { SupportsResponsesOwnership = true };
+        newTurn.EnqueueStream<ResponsesCompleteArgs>((op, args, ct) =>
+        {
+            Assert.Equal("new", args.OwnerId);
+            return FakeIpcClient.AsStream([
+                FakeIpcClient.Response(op, new ResponseChunk { ResponseId = "root" },
+                    IpcDtosJsonContext.Default.ResponseChunk),
+            ], ct);
+        });
+
+        var gateway = new FakeFoundryDaemonGateway(newOwner);
+        foreach (var client in new[] { oldOwner, oldTurn, newTurn })
+        {
+            gateway.TryConnectClients.Enqueue(client);
+        }
+        foreach (var available in new[] { true, true, false, false, true })
+        {
+            gateway.DaemonAvailabilitySequence.Enqueue(available);
+        }
+        await using var session = await new IpcResponsesService(gateway).CreateSessionAsync("vision");
+
+        await Assert.ThrowsAsync<DaemonUnreachableException>(ReadTurnAsync);
+        Assert.Equal(0, gateway.ConnectCount);
+        Assert.Equal("root", await ReadTurnAsync());
+        Assert.Equal(1, gateway.ConnectCount);
+        Assert.True(oldOwner.Disposed);
+
+        async Task<string?> ReadTurnAsync()
+        {
+            string? id = null;
+            await foreach (var chunk in session.StreamResponseAsync(SampleInput, previousResponseId: null))
+            {
+                id = chunk.ResponseId;
+            }
+            return id;
         }
     }
 

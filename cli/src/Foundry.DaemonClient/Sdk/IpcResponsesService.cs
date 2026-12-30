@@ -102,6 +102,7 @@ internal sealed class IpcResponsesService : IResponsesService
         private IIpcClient? _ownerConnection;
         private string? _ownerId;
         private bool _ownerLost;
+        private bool _hasCompletedTurn;
         private Task? _disposeTask;
         private int _disposed;
 
@@ -139,7 +140,7 @@ internal sealed class IpcResponsesService : IResponsesService
             try
             {
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-                var client = await ConnectForTurnAsync(operationCts.Token).ConfigureAwait(false);
+                var client = await ConnectForTurnAsync(previousResponseId, operationCts.Token).ConfigureAwait(false);
                 await using (client.ConfigureAwait(false))
                 {
                     var stream = client.RequestStreamAsync(
@@ -179,6 +180,7 @@ internal sealed class IpcResponsesService : IResponsesService
                                 {
                                     _ownedRootResponses.TryAdd(finalChunk.ResponseId, finalChunk.CatalogName);
                                 }
+                                _hasCompletedTurn = true;
                                 yield return finalChunk;
                                 yield break;
                             case IpcError err:
@@ -201,35 +203,64 @@ internal sealed class IpcResponsesService : IResponsesService
         private static ServerException OwnerLostException() =>
             new("The owning Responses connection was lost.", hint: "Use /clear to start a new conversation.");
 
-        private async Task<IIpcClient> ConnectForTurnAsync(CancellationToken cancellationToken)
+        private async Task<IIpcClient> ConnectForTurnAsync(string? previousResponseId, CancellationToken cancellationToken)
         {
+            var canStartFresh = !_hasCompletedTurn && previousResponseId is null;
             if (_ownerLost)
             {
-                throw OwnerLostException();
-            }
-
-            if (_ownerConnection is null)
-            {
-                var connection = await DaemonReadyConnector.AttachAsync(
-                    _gateway, _startupProgress, spawnOptions: null, cancellationToken).ConfigureAwait(false);
-                if (!connection.SupportsResponsesOwnership)
+                if (!canStartFresh)
                 {
-                    return connection;
+                    throw OwnerLostException();
                 }
 
-                // Reserve the owner on the first connection before trying to open a turn transport.
-                await OpenOwnerAsync(connection, cancellationToken).ConfigureAwait(false);
+                await ResetOwnerAsync().ConfigureAwait(false);
             }
 
-            var turnConnection = await _gateway.TryConnectAsync(cancellationToken).ConfigureAwait(false)
-                ?? throw new DaemonUnreachableException("Could not connect to the daemon for the Responses turn.");
-            if (!turnConnection.SupportsResponsesOwnership)
+            for (var attempt = 0; ; attempt++)
             {
-                _ownerLost = true;
-                await turnConnection.DisposeAsync().ConfigureAwait(false);
-                throw OwnerLostException();
+                if (_ownerConnection is null)
+                {
+                    var connection = await DaemonReadyConnector.AttachAsync(
+                        _gateway, _startupProgress, spawnOptions: null, cancellationToken).ConfigureAwait(false);
+                    if (!connection.SupportsResponsesOwnership)
+                    {
+                        return connection;
+                    }
+
+                    await OpenOwnerAsync(connection, cancellationToken).ConfigureAwait(false);
+                }
+
+                var turnConnection = await _gateway.TryConnectAsync(cancellationToken).ConfigureAwait(false);
+                if (turnConnection is { SupportsResponsesOwnership: true })
+                {
+                    return turnConnection;
+                }
+                if (turnConnection is not null)
+                {
+                    _ownerLost = true;
+                    await turnConnection.DisposeAsync().ConfigureAwait(false);
+                }
+
+                if (!canStartFresh || attempt > 0)
+                {
+                    throw OwnerLostException();
+                }
+
+                // No turn has been sent yet, so starting over cannot replay a request.
+                await ResetOwnerAsync().ConfigureAwait(false);
             }
-            return turnConnection;
+        }
+
+        private async Task ResetOwnerAsync()
+        {
+            var connection = _ownerConnection;
+            _ownerConnection = null;
+            _ownerId = null;
+            _ownerLost = false;
+            if (connection is not null)
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
         }
 
         private async Task OpenOwnerAsync(IIpcClient connection, CancellationToken cancellationToken)

@@ -232,12 +232,6 @@ public sealed class IpcConnectionHandler
     }
 }
 
-/// <summary>
-/// Default <see cref="IIpcResponseChannel"/> implementation: serializes
-/// messages with the source-gen <see cref="IpcJsonContext"/> and writes
-/// them as NDJSON frames over the per-connection stream. Serializes writes
-/// with a mutex so progress / response interleaving is deterministic.
-/// </summary>
 internal sealed class IpcResponsesOwnerBudget(int capacity)
 {
     private readonly Lock _sync = new();
@@ -267,6 +261,12 @@ internal sealed class IpcResponsesOwnerBudget(int capacity)
     }
 }
 
+/// <summary>
+/// Default <see cref="IIpcResponseChannel"/> implementation: serializes
+/// messages with the source-gen <see cref="IpcJsonContext"/> and writes
+/// them as NDJSON frames over the per-connection stream. Serializes writes
+/// with a mutex so progress / response interleaving is deterministic.
+/// </summary>
 internal sealed class IpcResponseChannel : IIpcResponseChannel, IDisposable
 {
     private readonly Stream _stream;
