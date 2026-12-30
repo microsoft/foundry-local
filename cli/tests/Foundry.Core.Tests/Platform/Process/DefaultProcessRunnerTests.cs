@@ -81,6 +81,40 @@ public class DefaultProcessRunnerTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void Run_DescendantWritesWithinRemainingTimeout_CapturesBothStreams()
+    {
+        var runner = new DefaultProcessRunner();
+        const int timeoutMs = 4500;
+        var result = OperatingSystem.IsWindows()
+            ? runner.Run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", """
+                $child = New-Object System.Diagnostics.ProcessStartInfo
+                $child.FileName = Join-Path $PSHOME 'powershell.exe'
+                $child.UseShellExecute = $false
+                $child.RedirectStandardInput = $true
+                $child.Arguments = "-NoProfile -NonInteractive -Command " +
+                    "Wait-Process -Id $PID -Timeout 3 -ErrorAction SilentlyContinue; " +
+                    "Start-Sleep 1; [Console]::Out.Write('late'); [Console]::Error.Write('error')"
+                [System.Diagnostics.Process]::Start($child).Dispose()
+                exit 17
+                """], timeoutMs: timeoutMs)
+            : runner.Run("/bin/sh", ["-c", """
+                (
+                    for i in 1 2 3 4 5 6 7 8 9 10; do
+                        kill -0 $$ 2>/dev/null || break
+                        sleep 0.1
+                    done
+                    sleep 1
+                    printf late
+                    printf error >&2
+                ) &
+                exit 17
+                """], timeoutMs: timeoutMs);
+
+        Assert.Equal(new ProcessRunResult(17, "late", "error"), result);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void Run_NormalExit_CapturesBothStreamsAndExitCode()
     {
         var runner = new DefaultProcessRunner();
