@@ -74,6 +74,7 @@ public class DefaultProcessRunnerTests
             Assert.False(finishedAtReturn, "Run waited for the inherited pipe to close.");
             Assert.True(completed, "The writer did not finish.");
             Assert.Contains(executable, timeout.Message, StringComparison.Ordinal);
+            Assert.Contains("draining output", timeout.Message, StringComparison.Ordinal);
             Assert.Contains($"{timeoutMs}ms", timeout.Message, StringComparison.Ordinal);
             Assert.IsType<TimeoutException>(timeout.InnerException);
         }
