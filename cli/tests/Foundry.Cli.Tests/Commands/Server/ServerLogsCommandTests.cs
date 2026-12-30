@@ -120,6 +120,175 @@ public class ServerLogsCommandTests
         Assert.DoesNotContain("── daemon ──", console.Output);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Logs_UsesLatestUtcLogInConfigHome(bool hasStartupDiscovery)
+    {
+        using var home = new FoundryHomeScope(separateConfigHome: true);
+        var logsDir = Path.Combine(home.ConfigHome, "logs");
+        var legacyDir = Path.Combine(home.Home, "logs");
+        Directory.CreateDirectory(logsDir);
+        Directory.CreateDirectory(legacyDir);
+        var startupLog = Path.Combine(logsDir, "foundrylocald-2025-01-01.log");
+        await File.WriteAllTextAsync(startupLog, "startup-log\n");
+        await File.WriteAllTextAsync(Path.Combine(logsDir, "foundrylocald-2025-01-02.log"), "current-log\n");
+        File.SetLastWriteTimeUtc(startupLog, DateTime.UtcNow.AddMinutes(1));
+        if (hasStartupDiscovery)
+        {
+            await WriteDiscoveryAsync(startupLog);
+        }
+
+        var (exit, console, _) = await ServerCommandTestHost.InvokeAsync(NewServerNoOp(), ["server", "logs"]);
+
+        Assert.Equal(0, exit);
+        Assert.Contains("current-log", console.Output);
+        Assert.DoesNotContain("startup-log", console.Output);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task Logs_PreservesLegacyDaemonPrecedenceOnlyWhileLive(bool isLive, bool startupFileExists)
+    {
+        using var home = new FoundryHomeScope(separateConfigHome: true);
+        var logsDir = Path.Combine(home.ConfigHome, "logs");
+        var legacyDir = Path.Combine(home.Home, "logs");
+        Directory.CreateDirectory(logsDir);
+        Directory.CreateDirectory(legacyDir);
+        var startupLog = Path.Combine(legacyDir, "foundrylocald-2025-01-01.log");
+        var legacyLog = Path.Combine(legacyDir, "foundrylocald-2025-01-02.log");
+        var configuredLog = Path.Combine(logsDir, "foundrylocald-2025-01-03.log");
+        if (startupFileExists)
+        {
+            await File.WriteAllTextAsync(startupLog, "legacy startup\n");
+        }
+        await File.WriteAllTextAsync(legacyLog, "legacy rotation\n");
+        await File.WriteAllTextAsync(configuredLog, "configured log\n");
+        File.SetLastWriteTimeUtc(legacyLog, DateTime.UtcNow.AddMinutes(1));
+        await WriteDiscoveryAsync(startupLog);
+
+        var sources = await ServerCommandTree.ResolveLogSourcesAsync(CancellationToken.None, isLive ? _ => true : null);
+
+        Assert.Equal(isLive ? legacyLog : configuredLog, Assert.Single(sources).Path);
+    }
+
+    [Fact]
+    public async Task Logs_DisplaysDiscoveredLogWhenOptionalDirectoryIsInaccessible()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var home = new FoundryHomeScope(separateConfigHome: true);
+        var unavailable = Directory.CreateDirectory(Path.Combine(home.ConfigHome, "logs")).FullName;
+        var discovered = Path.Combine(home.Home, "old-daemon.log");
+        await File.WriteAllTextAsync(discovered, "discovered log contents\n");
+        await WriteDiscoveryAsync(discovered);
+        var mode = File.GetUnixFileMode(unavailable);
+        try
+        {
+            File.SetUnixFileMode(unavailable, UnixFileMode.None);
+
+            var (exit, console, _) = await ServerCommandTestHost.InvokeAsync(
+                NewServerNoOp(), new[] { "server", "logs" });
+
+            Assert.Equal(0, exit);
+            Assert.Contains("discovered log contents", console.Output);
+        }
+        finally
+        {
+            File.SetUnixFileMode(unavailable, mode);
+        }
+    }
+
+    [Fact]
+    public async Task Logs_SelectsNewestSdkLogAcrossBothHomesWhenNoDaemonLogExists()
+    {
+        using var home = new FoundryHomeScope(separateConfigHome: true);
+        var logsDir = Path.Combine(home.ConfigHome, "logs");
+        var legacyDir = Path.Combine(home.Home, "logs");
+        Directory.CreateDirectory(logsDir);
+        Directory.CreateDirectory(legacyDir);
+        var managed = Path.Combine(legacyDir, "foundry20250101.log");
+        var native = Path.Combine(logsDir, "foundry.core20250101.log");
+        await File.WriteAllTextAsync(managed, "newer managed log\n");
+        await File.WriteAllTextAsync(native, "newer native log\n");
+        await File.WriteAllTextAsync(Path.Combine(logsDir, "foundry20250102.log"), "older managed log\n");
+        await File.WriteAllTextAsync(Path.Combine(legacyDir, "foundry.core20250102.log"), "older native log\n");
+        File.SetLastWriteTimeUtc(managed, DateTime.UtcNow.AddMinutes(1));
+        File.SetLastWriteTimeUtc(native, DateTime.UtcNow.AddMinutes(1));
+
+        var sources = await ServerCommandTree.ResolveLogSourcesAsync(CancellationToken.None);
+
+        Assert.Equal(new[] { managed, native }, sources.Select(source => source.Path));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Logs_PrefersSdkLogsBesideLiveDaemonWithPerCategoryFallback(bool hasSiblingNativeLog)
+    {
+        using var home = new FoundryHomeScope(separateConfigHome: true);
+        var logsDir = Path.Combine(home.ConfigHome, "logs");
+        var legacyDir = Path.Combine(home.Home, "logs");
+        Directory.CreateDirectory(logsDir);
+        Directory.CreateDirectory(legacyDir);
+        var daemonLog = Path.Combine(legacyDir, "foundrylocald-2025-01-01.log");
+        var managed = Path.Combine(legacyDir, "foundry20250101.log");
+        var native = Path.Combine(legacyDir, "foundry.core20250101.log");
+        var newerManaged = Path.Combine(logsDir, "foundry20250102.log");
+        var newerNative = Path.Combine(logsDir, "foundry.core20250102.log");
+        await File.WriteAllTextAsync(daemonLog, "live daemon log\n");
+        await File.WriteAllTextAsync(Path.Combine(logsDir, "foundrylocald-2025-01-02.log"), "other daemon log\n");
+        await File.WriteAllTextAsync(managed, "live daemon managed log\n");
+        if (hasSiblingNativeLog)
+        {
+            await File.WriteAllTextAsync(native, "live daemon native log\n");
+        }
+        await File.WriteAllTextAsync(newerManaged, "other managed log\n");
+        await File.WriteAllTextAsync(newerNative, "other native log\n");
+        File.SetLastWriteTimeUtc(newerManaged, DateTime.UtcNow.AddMinutes(1));
+        File.SetLastWriteTimeUtc(newerNative, DateTime.UtcNow.AddMinutes(1));
+        await WriteDiscoveryAsync(daemonLog);
+
+        var sources = await ServerCommandTree.ResolveLogSourcesAsync(CancellationToken.None, _ => true);
+
+        Assert.Equal(new[] { daemonLog, managed, hasSiblingNativeLog ? native : newerNative },
+            sources.Select(source => source.Path));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Logs_PreservesLegacyDiscovery(bool hasDiscoveredLog)
+    {
+        using var home = new FoundryHomeScope(separateConfigHome: true);
+        var discoveredLog = Path.Combine(home.Home, "old-daemon.log");
+        var legacyDir = Path.Combine(home.Home, "logs");
+        Directory.CreateDirectory(legacyDir);
+        await File.WriteAllTextAsync(Path.Combine(legacyDir, "foundrylocald-2025-01-01.log"), "legacy-glob\n");
+        await File.WriteAllTextAsync(Path.Combine(legacyDir, "foundry.core20250101.log"), "legacy-native\n");
+        if (hasDiscoveredLog)
+        {
+            await File.WriteAllTextAsync(discoveredLog, "discovered-legacy-log\n");
+        }
+        await WriteDiscoveryAsync(discoveredLog);
+
+        var (exit, console, _) = await ServerCommandTestHost.InvokeAsync(NewServerNoOp(), ["server", "logs"]);
+
+        Assert.Equal(0, exit);
+        Assert.Contains(hasDiscoveredLog ? "discovered-legacy-log" : "legacy-glob", console.Output);
+        Assert.Contains("legacy-native", console.Output);
+        Assert.DoesNotContain(hasDiscoveredLog ? "legacy-glob" : "discovered-legacy-log", console.Output);
+    }
+
+    private static Task WriteDiscoveryAsync(string logFile)
+        => DaemonDiscoveryFile.WriteAsync(new DaemonDiscoveryInfo(
+            int.MaxValue, [], 1, "test", "test", "test", DateTimeOffset.UtcNow, logFile));
+
     [Fact]
     public void IsSdkManagedLogName_AcceptsDigitSuffix_RejectsDaemonAndNative()
     {
@@ -235,14 +404,65 @@ public class ServerLogsCommandTests
         Assert.Contains("sdk-appended", console.Output);
     }
 
+    [Theory]
+    [InlineData("foundrylocald-")]
+    [InlineData("foundry_local_")]
+    public async Task Logs_FollowMode_DrainsOldLogAndReadsRotationsFromTheBeginning(string prefix)
+    {
+        using var home = new FoundryHomeScope(separateConfigHome: true);
+        var logsDir = Path.Combine(home.ConfigHome, "logs");
+        var legacyDir = Path.Combine(home.Home, "logs");
+        Directory.CreateDirectory(logsDir);
+        Directory.CreateDirectory(legacyDir);
+        var initialPath = Path.Combine(logsDir, $"{prefix}2025-01-01.log");
+        await File.WriteAllTextAsync(initialPath, "old-snapshot\n");
+
+        var tailer = new RotatingTailer(async () =>
+        {
+            await File.AppendAllTextAsync(initialPath, "last-old\n");
+            await File.WriteAllTextAsync(Path.Combine(logsDir, $"{prefix}2025-01-02-backup.log"), "not-a-rotation\n");
+            await File.WriteAllTextAsync(Path.Combine(legacyDir, $"{prefix}2025-01-02.log"), "unrelated-rotation\n");
+            await File.WriteAllTextAsync(Path.Combine(logsDir, $"{prefix}2025-01-03.log"), "first-rotated\n");
+            await File.WriteAllTextAsync(Path.Combine(logsDir, $"{prefix}2025-01-04.log"), "second-rotated\n");
+        });
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var (exit, console, _) = await ServerCommandTestHost.InvokeAsync(
+            NewServerNoOp(), ["server", "logs", "--follow"], tailer: tailer, cancellationToken: cts.Token);
+
+        Assert.Equal(0, exit);
+        Assert.Equal(new[] { "old-snapshot", "last-old", "first-rotated", "second-rotated" },
+            console.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Skip(1));
+    }
+
+    private sealed class RotatingTailer(Func<Task> rotate) : ILogTailer
+    {
+        private readonly FileLogTailer _tailer = new(TimeSpan.FromMilliseconds(10));
+
+        public Task<LogSnapshot> ReadLastLinesAsync(string path, int lines, CancellationToken cancellationToken)
+            => _tailer.ReadLastLinesAsync(path, lines, cancellationToken);
+
+        public async IAsyncEnumerable<string> FollowAsync(
+            string path, long offset, Func<string, string?>? findSuccessor, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await rotate();
+            await foreach (var chunk in _tailer.FollowAsync(path, offset, findSuccessor, cancellationToken))
+            {
+                yield return chunk;
+                if (chunk == "second-rotated\n") yield break;
+            }
+        }
+    }
+
     private sealed class PathScopedFakeTailer : ILogTailer
     {
         public Dictionary<string, IReadOnlyList<string>> ChunksFor { get; } = new();
 
-        public Task<IReadOnlyList<string>> ReadLastLinesAsync(string path, int lines, CancellationToken cancellationToken)
+        public Task<LogSnapshot> ReadLastLinesAsync(string path, int lines, CancellationToken cancellationToken)
             => new FileLogTailer().ReadLastLinesAsync(path, lines, cancellationToken);
 
-        public async IAsyncEnumerable<string> FollowAsync(string path, [EnumeratorCancellation] CancellationToken cancellationToken)
+        public async IAsyncEnumerable<string> FollowAsync(
+            string path, long offset, Func<string, string?>? findSuccessor, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             if (!ChunksFor.TryGetValue(path, out var chunks)) yield break;
             foreach (var chunk in chunks)
@@ -258,14 +478,15 @@ public class ServerLogsCommandTests
     {
         public List<string> AppendChunks { get; } = new();
 
-        public Task<IReadOnlyList<string>> ReadLastLinesAsync(string path, int lines, CancellationToken cancellationToken)
+        public Task<LogSnapshot> ReadLastLinesAsync(string path, int lines, CancellationToken cancellationToken)
         {
             // Defer to the production tailer for snapshot — keeps the
             // happy-path read consistent with what the user sees.
             return new FileLogTailer().ReadLastLinesAsync(path, lines, cancellationToken);
         }
 
-        public async IAsyncEnumerable<string> FollowAsync(string path, [EnumeratorCancellation] CancellationToken cancellationToken)
+        public async IAsyncEnumerable<string> FollowAsync(
+            string path, long offset, Func<string, string?>? findSuccessor, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             foreach (var chunk in AppendChunks)
             {

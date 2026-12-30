@@ -3,6 +3,8 @@
 
 using System.CommandLine;
 using System.CommandLine.Parsing;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using Foundry.Core.Config;
 using Foundry.Core.Daemon;
@@ -524,13 +526,15 @@ internal static class ServerCommandTree
         }
 
         var effectiveTailer = tailer ?? sp.GetService<ILogTailer>() ?? new FileLogTailer();
+        var offsets = new long[sources.Count];
         for (var i = 0; i < sources.Count; i++)
         {
             var source = sources[i];
             if (i > 0) ansi.WriteLine();
             ansi.MarkupLineInterpolated($"[grey]── {source.Label} ── {Path.GetFileName(source.Path)} ──[/]");
             var snapshot = await effectiveTailer.ReadLastLinesAsync(source.Path, lines, cancellationToken).ConfigureAwait(false);
-            foreach (var line in snapshot)
+            offsets[i] = snapshot.EndOffset;
+            foreach (var line in snapshot.Lines)
             {
                 ansi.WriteLine(line);
             }
@@ -551,11 +555,13 @@ internal static class ServerCommandTree
         for (var i = 0; i < sources.Count; i++)
         {
             var src = sources[i];
+            var offset = offsets[i];
             pumps[i] = Task.Run(async () =>
             {
                 try
                 {
-                    await foreach (var chunk in effectiveTailer.FollowAsync(src.Path, cancellationToken).ConfigureAwait(false))
+                    await foreach (var chunk in effectiveTailer.FollowAsync(src.Path, offset, src.FindSuccessor, cancellationToken)
+                        .ConfigureAwait(false))
                     {
                         lock (writeSync)
                         {
@@ -590,73 +596,177 @@ internal static class ServerCommandTree
     /// A single log file the <c>server logs</c> command will surface, with the
     /// human-readable label rendered above it as a section header.
     /// </summary>
-    internal sealed record DaemonLogSource(string Label, string Path);
+    internal sealed record DaemonLogSource(string Label, string Path, Func<string, string?>? FindSuccessor = null);
 
-    /// <summary>
-    /// Resolves the log files <c>server logs</c> should display, in render
-    /// order: the daemon's own log first (preferring <c>daemon.json.LogFile</c>
-    /// when present, otherwise the most recent <c>foundrylocald-*.log</c>),
-    /// then the SDK's managed-side log (<c>foundry&lt;digits&gt;.log</c>),
-    /// then the SDK's native-interop log (<c>foundry.core*.log</c>). Each
-    /// category contributes at most one file (the most recent by mtime); a
-    /// category with no matching file is omitted.
-    /// </summary>
-    internal static async Task<IReadOnlyList<DaemonLogSource>> ResolveLogSourcesAsync(CancellationToken cancellationToken)
+    private const string DaemonLogPattern = DaemonPaths.DaemonLogFilePrefix + "*" + DaemonPaths.DaemonLogFileExtension;
+    private const string SdkNativeLogPrefix = "foundry_local_";
+
+    internal static async Task<IReadOnlyList<DaemonLogSource>> ResolveLogSourcesAsync(
+        CancellationToken cancellationToken, Func<DaemonDiscoveryInfo, bool>? isDaemonLive = null)
     {
         var sources = new List<DaemonLogSource>(3);
-
-        string? daemonPath = null;
+        var logsDir = Path.GetFullPath(DaemonPaths.GetLogsDirectory());
+        var legacyDir = Path.GetFullPath(DaemonPaths.GetLegacyLogsDirectory());
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var logDirectories = new[] { logsDir, legacyDir }.Distinct(pathComparer);
         var discovery = await DaemonDiscoveryFile.TryReadAsync(cancellationToken).ConfigureAwait(false);
-        if (discovery is { } d && !string.IsNullOrEmpty(d.LogFile) && File.Exists(d.LogFile))
-        {
-            daemonPath = d.LogFile;
-        }
-
-        var logsDir = DaemonPaths.GetLogsDirectory();
-        if (!Directory.Exists(logsDir))
-        {
-            return daemonPath is null ? Array.Empty<DaemonLogSource>() : new[] { new DaemonLogSource("daemon", daemonPath) };
-        }
-
-        var dir = new DirectoryInfo(logsDir);
-
+        var daemonPath = ResolveDiscoveredDaemonLog(discovery?.LogFile);
+        var configuredLog = FindLatestDaemonLog(logsDir);
         if (daemonPath is null)
         {
-            var newestDaemon = dir
-                .EnumerateFiles(DaemonPaths.DaemonLogFilePrefix + "*" + DaemonPaths.DaemonLogFileExtension)
-                .OrderByDescending(f => f.LastWriteTimeUtc)
-                .FirstOrDefault();
-            if (newestDaemon is not null) daemonPath = newestDaemon.FullName;
+            daemonPath = configuredLog ?? FindLatestDaemonLog(legacyDir) ?? FindNewestLog(logDirectories, DaemonLogPattern);
         }
+        else
+        {
+            configuredLog ??= FindNewestLog([logsDir], DaemonLogPattern);
+            if (configuredLog is not null && !pathComparer.Equals(configuredLog, daemonPath)
+                && IsAtLeastAsRecent(configuredLog, daemonPath) && !(isDaemonLive ?? IsDaemonLive)(discovery!))
+            {
+                daemonPath = configuredLog;
+            }
+        }
+
         if (daemonPath is not null)
         {
-            sources.Add(new DaemonLogSource("daemon", daemonPath));
+            // A running daemon rotates within its own directory, not into another profile.
+            sources.Add(new DaemonLogSource("daemon", daemonPath,
+                GetDaemonLogDate(daemonPath) is not null ? FindNextDaemonLog : null));
         }
 
-        // SDK managed-side: filenames shaped "foundry<digits>.log" (e.g.
-        // foundry20260504.log). Glob "foundry*.log" overlaps with the daemon's
-        // and the SDK-native pattern, so post-filter to the digit-suffix shape.
-        var sdkManaged = dir
-            .EnumerateFiles("foundry*.log")
-            .Where(f => IsSdkManagedLogName(f.Name))
-            .OrderByDescending(f => f.LastWriteTimeUtc)
-            .FirstOrDefault();
+        var daemonDirectory = Path.GetDirectoryName(daemonPath);
+        var sdkFallbackDirectories = logDirectories.Where(directory => !pathComparer.Equals(directory, daemonDirectory));
+
+        var sdkManaged = FindSdkLog("foundry*.log", IsSdkManagedLogName);
         if (sdkManaged is not null)
         {
-            sources.Add(new DaemonLogSource("sdk (managed)", sdkManaged.FullName));
+            sources.Add(new DaemonLogSource("sdk (managed)", sdkManaged));
         }
 
-        // SDK native-interop: "foundry.core<...>.log".
-        var sdkNative = dir
-            .EnumerateFiles("foundry.core*.log")
-            .OrderByDescending(f => f.LastWriteTimeUtc)
-            .FirstOrDefault();
+        var sdkNative = (daemonDirectory is null ? null : FindNativeSdkLog([daemonDirectory]))
+            ?? FindNativeSdkLog(sdkFallbackDirectories);
         if (sdkNative is not null)
         {
-            sources.Add(new DaemonLogSource("sdk (native)", sdkNative.FullName));
+            sources.Add(new DaemonLogSource("sdk (native)", sdkNative,
+                GetLogDate(sdkNative, SdkNativeLogPrefix) is not null
+                    ? path => FindNextDatedLog(path, SdkNativeLogPrefix)
+                    : null));
         }
 
         return sources;
+
+        string? FindSdkLog(string pattern, Func<string, bool>? match = null)
+            => (daemonDirectory is null ? null : FindNewestLog([daemonDirectory], pattern, match))
+                ?? FindNewestLog(sdkFallbackDirectories, pattern, match);
+    }
+
+    private static string? ResolveDiscoveredDaemonLog(string? discoveredPath)
+    {
+        if (string.IsNullOrWhiteSpace(discoveredPath))
+        {
+            return null;
+        }
+
+        string path;
+        try
+        {
+            path = Path.GetFullPath(discoveredPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+
+        // daemon.json can still name the startup file after it has rotated or been pruned.
+        return (GetDaemonLogDate(path) is not null ? FindLatestDaemonLog(Path.GetDirectoryName(path)!) : null)
+            ?? (File.Exists(path) ? path : null);
+    }
+
+    private static bool IsAtLeastAsRecent(string candidate, string current)
+    {
+        var candidateDate = GetDaemonLogDate(candidate);
+        var currentDate = GetDaemonLogDate(current);
+        return candidateDate is not null && currentDate is not null
+            ? candidateDate >= currentDate
+            : File.GetLastWriteTimeUtc(candidate) >= File.GetLastWriteTimeUtc(current);
+    }
+
+    private static bool IsDaemonLive(DaemonDiscoveryInfo discovery)
+    {
+        // Check the process identity without connecting to (or starting) the daemon.
+        try
+        {
+            using var process = Process.GetProcessById(discovery.ProcessId);
+            return !process.HasExited
+                && string.Equals(process.ProcessName, "foundrylocald", StringComparison.OrdinalIgnoreCase)
+                && process.StartTime.ToUniversalTime() <= discovery.StartedAt.UtcDateTime;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception)
+        {
+            return false;
+        }
+    }
+
+    private static string? FindLatestDaemonLog(string directory)
+        => GetDatedLogs(directory, DaemonPaths.DaemonLogFilePrefix).OrderByDescending(log => log.Date).FirstOrDefault().Path;
+
+    private static string? FindNativeSdkLog(IEnumerable<string> directories)
+        => directories.SelectMany(directory => GetDatedLogs(directory, SdkNativeLogPrefix))
+            .OrderByDescending(log => log.Date)
+            .FirstOrDefault().Path ?? FindNewestLog(directories, "foundry.core*.log");
+
+    private static string? FindNextDaemonLog(string path)
+        => FindNextDatedLog(path, DaemonPaths.DaemonLogFilePrefix);
+
+    private static string? FindNextDatedLog(string path, string prefix)
+    {
+        var date = GetLogDate(path, prefix);
+        return GetDatedLogs(Path.GetDirectoryName(path)!, prefix)
+            .Where(log => log.Date > date)
+            .OrderBy(log => log.Date)
+            .FirstOrDefault().Path;
+    }
+
+    private static IEnumerable<(string Path, DateOnly Date)> GetDatedLogs(string directory, string prefix)
+    {
+        foreach (var file in GetLogFiles(directory, prefix + "*" + DaemonPaths.DaemonLogFileExtension))
+        {
+            if (GetLogDate(file.Name, prefix) is { } date)
+            {
+                yield return (file.FullName, date);
+            }
+        }
+    }
+
+    private static DateOnly? GetDaemonLogDate(string path)
+        => GetLogDate(path, DaemonPaths.DaemonLogFilePrefix);
+
+    private static DateOnly? GetLogDate(string path, string prefix)
+    {
+        var name = Path.GetFileName(path.AsSpan());
+        var suffix = DaemonPaths.DaemonLogFileExtension;
+        return name.Length > prefix.Length + suffix.Length
+            && name.StartsWith(prefix, StringComparison.Ordinal)
+            && name.EndsWith(suffix, StringComparison.Ordinal)
+            && DateOnly.TryParseExact(name[prefix.Length..^suffix.Length], "yyyy-MM-dd",
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out var date) ? date : null;
+    }
+
+    private static string? FindNewestLog(IEnumerable<string> directories, string pattern, Func<string, bool>? match = null)
+        => directories.SelectMany(directory => GetLogFiles(directory, pattern))
+            .Where(f => match is null || match(f.Name))
+            .OrderByDescending(f => f.LastWriteTimeUtc)
+            .FirstOrDefault()?.FullName;
+
+    private static FileInfo[] GetLogFiles(string directory, string pattern)
+    {
+        try
+        {
+            return new DirectoryInfo(directory).GetFiles(pattern);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
     }
 
     private static bool IsSdkManagedLogName(string fileName)
