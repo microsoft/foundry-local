@@ -89,7 +89,7 @@ public sealed record DaemonSpawnOptions(
     {
         try
         {
-            return Path.IsPathFullyQualified(directory) ? directory : Path.GetFullPath(directory);
+            return Path.GetFullPath(directory);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {

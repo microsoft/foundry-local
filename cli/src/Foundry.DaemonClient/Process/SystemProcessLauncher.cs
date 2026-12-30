@@ -63,10 +63,11 @@ internal sealed class SystemProcessLauncher : IProcessLauncher
                 $"foundrylocald not found at '{executablePath}'. The Foundry CLI install appears to be corrupt — please reinstall.");
         }
 
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var psi = new System.Diagnostics.ProcessStartInfo
         {
             FileName = executablePath,
-            WorkingDirectory = ResolveWorkingDirectory(executablePath),
+            WorkingDirectory = ResolveWorkingDirectory(executablePath, profile),
             WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden,
         };
         if (OperatingSystem.IsWindows())
@@ -89,7 +90,7 @@ internal sealed class SystemProcessLauncher : IProcessLauncher
             psi.ArgumentList.Add(executablePath);
         }
 
-        DaemonLaunchEnvironment.AddPathOverrides(psi.ArgumentList, _environment);
+        DaemonLaunchEnvironment.AddPathOverrides(psi.ArgumentList, _environment, profile);
         foreach (var arg in arguments)
         {
             psi.ArgumentList.Add(arg);
@@ -116,11 +117,10 @@ internal sealed class SystemProcessLauncher : IProcessLauncher
         }
     }
 
-    private static string ResolveWorkingDirectory(string executablePath)
+    private static string ResolveWorkingDirectory(string executablePath, string profile)
     {
         // Prefer the profile to the install directory so the daemon does not pin an
         // invocation directory or prevent the CLI installation from being replaced.
-        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         return Path.IsPathFullyQualified(profile) && Directory.Exists(profile)
             ? profile
             : Path.GetDirectoryName(executablePath)!;

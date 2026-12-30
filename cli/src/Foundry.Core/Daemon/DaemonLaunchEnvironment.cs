@@ -14,7 +14,7 @@ public static class DaemonLaunchEnvironment
 
     // ShellExecute on Windows cannot specify a child environment. Use a private argv
     // prefix on both platforms instead of mutating the CLI's process environment.
-    public static void AddPathOverrides(IList<string> arguments, IEnvironmentReader environment)
+    public static void AddPathOverrides(IList<string> arguments, IEnvironmentReader environment, string userProfile)
     {
         foreach (var name in PathVariables)
         {
@@ -24,9 +24,18 @@ public static class DaemonLaunchEnvironment
             }
 
             var value = environment.Get(name);
-            if (value is null ||
-                (name == EnvironmentVariables.Home ? string.IsNullOrWhiteSpace(value) : value.Length == 0) ||
-                Path.IsPathFullyQualified(value))
+            if (string.IsNullOrEmpty(value) ||
+                (name == EnvironmentVariables.Home && string.IsNullOrWhiteSpace(value)))
+            {
+                if (name == DaemonAddress.RuntimeDirectoryEnvironmentVariable || Path.IsPathFullyQualified(userProfile))
+                {
+                    continue;
+                }
+
+                // Without an absolute profile, both default homes depend on the caller's directory.
+                value = Path.Combine(userProfile, DefaultConfigPathProvider.DefaultDirectoryName);
+            }
+            if (Path.IsPathFullyQualified(value))
             {
                 continue;
             }

@@ -158,15 +158,20 @@ public class DaemonGatewayConnectTests
         Assert.Equal(1, spawnLock.ReleaseCount);
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Unit")]
-    public async Task ConnectAsync_InvalidRelativeCachePath_ReportsInvalidArgumentWithoutSpawning()
+    public async Task ConnectAsync_InvalidCachePath_ReportsInvalidArgumentWithoutSpawning(bool absolute)
     {
         var connector = new ScriptedConnector(_ => null);
         var spawnLock = new RecordingLock();
         var launcher = new RecordingLauncher();
         var gateway = NewGateway(connector, spawnLock, launcher);
-        var options = new DaemonSpawnOptions(CacheDirectory: "relative\0cache");
+        const string invalidPath = "invalid\0cache";
+        var options = new DaemonSpawnOptions(CacheDirectory: absolute
+            ? Path.Combine(AppContext.BaseDirectory, invalidPath)
+            : invalidPath);
 
         var ex = await Assert.ThrowsAsync<FoundryException>(
             () => gateway.ConnectAsync(options, CancellationToken.None));

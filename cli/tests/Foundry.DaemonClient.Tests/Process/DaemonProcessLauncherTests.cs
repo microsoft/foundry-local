@@ -191,6 +191,22 @@ public class DaemonProcessLauncherTests
         }
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void PathOverrides_ForwardBothCallerResolvedDefaultsWhenProfileIsEmpty()
+    {
+        var environment = Substitute.For<IEnvironmentReader>();
+        var args = new List<string>();
+        DaemonLaunchEnvironment.AddPathOverrides(args, environment, userProfile: "");
+
+        var overrides = new Dictionary<string, string>(StringComparer.Ordinal);
+        Assert.Empty(DaemonLaunchEnvironment.ApplyPathOverrides(args.ToArray(), overrides.Add));
+        var expectedHome = Path.GetFullPath(DefaultConfigPathProvider.DefaultDirectoryName);
+        Assert.Equal(expectedHome, overrides[DaemonPaths.HomeEnvironmentVariable]);
+        Assert.Equal(expectedHome, overrides[EnvironmentVariables.Home]);
+        Assert.Equal(2, overrides.Count);
+    }
+
     private sealed class RecordingLauncher : IProcessLauncher
     {
         private readonly int _returnPid;
