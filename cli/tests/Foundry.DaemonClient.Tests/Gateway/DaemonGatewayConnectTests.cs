@@ -266,7 +266,8 @@ public class DaemonGatewayConnectTests
         var config = Substitute.For<IConfigResolver>();
         config.ResolveServerPortOverride().Returns(port);
         config.ResolveIdleTimeout().Returns(TimeSpan.FromMinutes(7));
-        config.ResolveCacheDirectory().Returns("Model Cache");
+        var cache = Path.Combine(AppContext.BaseDirectory, "Model Cache");
+        config.ResolveCacheDirectory().Returns(cache);
         config.ResolveLogLevel().Returns("debug");
 
         var client = new FakeIpcClient();
@@ -284,7 +285,7 @@ public class DaemonGatewayConnectTests
 
         await service.GenerateAsync("embedding", ["hello"]);
 
-        string[] expected = ["--idle-timeout", "7", "--cache-directory", "Model Cache", "--log-level", "debug"];
+        string[] expected = ["--idle-timeout", "7", "--cache-directory", cache, "--log-level", "debug"];
         Assert.Equal(port.HasValue ? ["--port", "0", .. expected] : expected, Assert.Single(launcher.SpawnArguments));
     }
 
