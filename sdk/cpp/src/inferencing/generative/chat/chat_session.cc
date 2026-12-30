@@ -461,13 +461,19 @@ ToolCallPayloadParser CreateToolCallPayloadParser(const ToolCallContext& context
                                                       context.tool_call_start, context.tool_call_end,
                                                       context.tool_plan);
       if (context.HasDistinctToolBoundaryTokens() && parse) {
-        // The stream router only enters this parser on the model's opening token, outside Markdown fences.
-        return [parse = std::move(parse)](std::string_view source, bool end_of_stream) {
+        // Even a model-owned opening token outside a Markdown fence can be a mention in prose.
+        return [parse = std::move(parse), body_offset = context.tool_call_start.size()](
+                   std::string_view source, bool end_of_stream) {
           auto result = parse(source, end_of_stream);
           if (result.disposition == ToolCallPayloadDisposition::kRejected) {
-            result.disposition = ToolCallPayloadDisposition::kMalformed;
-            result.error = "Invalid native tool-call framing or undeclared function name";
+            const auto body_start = source.find_first_not_of(" \t\r\n", body_offset);
+            if (body_start != std::string_view::npos &&
+                (source[body_start] == '{' || source.substr(body_start).starts_with("<function"))) {
+              result.disposition = ToolCallPayloadDisposition::kMalformed;
+              result.error = "Invalid native tool-call framing or undeclared function name";
+            }
           }
+
           return result;
         };
       }

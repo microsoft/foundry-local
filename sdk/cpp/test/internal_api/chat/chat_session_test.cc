@@ -2511,6 +2511,66 @@ TEST_F(QwenNativeProductionIntegrationTest, MixedNativeHistoryPreservesJsonTypes
   }
 }
 
+TEST_F(QwenNativeProductionIntegrationTest, NativeToolMarkerInProseDoesNotTriggerRecovery) {
+  for (auto* model : qualified_models_) {
+    SCOPED_TRACE(model->ModelId());
+    for (const std::string answer : {
+             "Qwen wraps calls in `<tool_call>` tags. That is all.",
+             "Qwen uses <tool_call> and </tool_call> as delimiters.",
+         }) {
+      SCOPED_TRACE(answer);
+      auto catalog = MakeCatalogModel(true);
+      int attempts = 0;
+      ChatSession session(
+          catalog, *model, *logger_, telemetry_, {},
+          [&](const auto& messages, const auto& options, auto& instance, const auto& context, bool retry) {
+            const auto wire = attempts++ == 0 ? answer : R"("lookup","arguments":{"city":"Paris"}}</tool_call>)";
+            return OutputFactory(wire)(messages, options, instance, context, retry);
+          });
+      std::vector<nlohmann::json> chunks;
+      const auto completion = RunChatCompletions(session, "auto", &chunks);
+      std::string streamed_text;
+      for (const auto& chunk : chunks) {
+        const auto& delta = chunk.at("choices").at(0).at("delta");
+        streamed_text += delta.value("content", "");
+        EXPECT_FALSE(delta.contains("tool_calls"));
+      }
+
+      const auto& choice = completion.at("choices").at(0);
+      EXPECT_EQ(choice.at("finish_reason"), "stop");
+      EXPECT_EQ(choice.at("message").at("content"), answer);
+      EXPECT_TRUE(choice.at("message").value("tool_calls", nlohmann::json::array()).empty());
+      EXPECT_EQ(streamed_text, answer);
+      EXPECT_EQ(attempts, 1);
+    }
+  }
+}
+
+TEST_F(QwenNativeProductionIntegrationTest, UndeclaredNativeFunctionStillTriggersRecovery) {
+  for (auto* model : qualified_models_) {
+    SCOPED_TRACE(model->ModelId());
+    auto catalog = MakeCatalogModel(true);
+    int attempts = 0;
+    ChatSession session(
+        catalog, *model, *logger_, telemetry_, {},
+        [&](const auto& messages, const auto& options, auto& instance, const auto& context, bool retry) {
+          const auto wire = attempts++ == 0
+                                ? "<tool_call>\n<function=undeclared>\n<parameter=city>\nParis\n"
+                                  "</parameter>\n</function>\n</tool_call>"
+                                : R"("lookup","arguments":{"city":"Paris"}}</tool_call>)";
+          return OutputFactory(wire)(messages, options, instance, context, retry);
+        });
+    const auto completion = RunChatCompletions(session, "auto");
+    const auto& choice = completion.at("choices").at(0);
+    EXPECT_EQ(choice.at("finish_reason"), "tool_calls");
+    const auto& calls = choice.at("message").at("tool_calls");
+    ASSERT_EQ(calls.size(), 1u);
+    EXPECT_EQ(calls.at(0).at("function").at("name"), "lookup");
+    EXPECT_EQ(calls.at(0).at("function").at("arguments"), R"({"city":"Paris"})");
+    EXPECT_EQ(attempts, 2);
+  }
+}
+
 TEST_F(QwenNativeProductionIntegrationTest, BoundedNativeRecoveryPreservesPrefixAndUsesAvailableGuidance) {
   for (auto* model : qualified_models_) {
     auto catalog = MakeCatalogModel(true);
