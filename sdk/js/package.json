@@ -49,8 +49,8 @@
     "@biomejs/biome": "^1.9.4",
     "@types/node": "^20.0.0",
     "@vitest/coverage-v8": "^4.1.8",
-    "node-gyp": "^12.1.0",
+    "node-gyp": "^12.4.0",
     "typescript": "^5.6.3",
-    "vitest": "^4.1.9"
+    "vitest": "^4.1.11"
   }
 }
