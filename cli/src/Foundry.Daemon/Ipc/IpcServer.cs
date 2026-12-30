@@ -14,6 +14,7 @@ using Foundry.Core.Daemon;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Daemon.Lifecycle.Contracts;
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32.SafeHandles;
 
 namespace Foundry.Daemon.Ipc;
 
@@ -33,7 +34,7 @@ namespace Foundry.Daemon.Ipc;
 /// is already running."
 /// </para>
 /// </remarks>
-public sealed class IpcServer : IIpcServer
+public sealed partial class IpcServer : IIpcServer
 {
     private readonly IpcDispatcher _dispatcher;
     private readonly string _serverAppVersion;
@@ -80,6 +81,12 @@ public sealed class IpcServer : IIpcServer
 
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken = default)
+        => StartAsync(null, null, cancellationToken);
+
+    internal Task StartAsync(
+        Func<NamedPipeServerStream, CancellationToken, Task>? waitForWindowsConnection,
+        Action<NamedPipeServerStream>? onWindowsReplacementCreated,
+        CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_started)
@@ -101,9 +108,12 @@ public sealed class IpcServer : IIpcServer
             // instances so the daemon keeps accepting new CLI connections while
             // an existing command is still connected.
             NamedPipeServerStream firstInstance;
+            SecurityIdentifier user;
             try
             {
-                firstInstance = CreateWindowsPipeInstance();
+                using var identity = WindowsIdentity.GetCurrent();
+                user = identity.User ?? throw new InvalidOperationException("Unable to determine the daemon's Windows user SID.");
+                firstInstance = CreateWindowsPipeInstance(user, firstInstance: true);
             }
             catch (IOException ex)
             {
@@ -122,7 +132,8 @@ public sealed class IpcServer : IIpcServer
                 ReleaseWindowsSingleton();
                 throw;
             }
-            _acceptLoop = Task.Run(() => RunWindowsAcceptLoopAsync(firstInstance, _shutdownCts.Token), _shutdownCts.Token);
+            _acceptLoop = RunWindowsAcceptLoopAsync(
+                firstInstance, user, waitForWindowsConnection, onWindowsReplacementCreated, _shutdownCts.Token);
         }
         else
         {
@@ -254,10 +265,8 @@ public sealed class IpcServer : IIpcServer
     // ---- Windows: NamedPipeServerStream accept loop --------------------
 
     [SupportedOSPlatform("windows")]
-    private NamedPipeServerStream CreateWindowsPipeInstance()
+    private NamedPipeServerStream CreateWindowsPipeInstance(SecurityIdentifier user, bool firstInstance = false)
     {
-        using var identity = WindowsIdentity.GetCurrent();
-        var user = identity.User ?? throw new InvalidOperationException("Unable to determine the daemon's Windows user SID.");
         // CurrentUserOnly uses the token owner, which can be a group on elevated Windows.
         var security = new PipeSecurity();
         security.SetOwner(user);
@@ -267,7 +276,7 @@ public sealed class IpcServer : IIpcServer
             direction: PipeDirection.InOut,
             maxNumberOfServerInstances: NamedPipeServerStream.MaxAllowedServerInstances,
             transmissionMode: PipeTransmissionMode.Byte,
-            options: PipeOptions.Asynchronous,
+            options: PipeOptions.Asynchronous | (firstInstance ? PipeOptions.FirstPipeInstance : PipeOptions.None),
             inBufferSize: 0,
             outBufferSize: 0,
             pipeSecurity: security);
@@ -313,57 +322,102 @@ public sealed class IpcServer : IIpcServer
         return $@"Local\FoundryLocalCliDaemon-{hash}";
     }
 
-    private async Task RunWindowsAcceptLoopAsync(NamedPipeServerStream firstInstance, CancellationToken cancellationToken)
+    [SupportedOSPlatform("windows")]
+    private async Task RunWindowsAcceptLoopAsync(
+        NamedPipeServerStream firstInstance, SecurityIdentifier user,
+        Func<NamedPipeServerStream, CancellationToken, Task>? waitForConnection,
+        Action<NamedPipeServerStream>? onReplacementCreated,
+        CancellationToken cancellationToken)
     {
-        System.Diagnostics.Debug.Assert(OperatingSystem.IsWindows());
-
-        // First iteration uses the pre-bound instance from StartAsync so the
-        // singleton guard already fired synchronously up there.
         var pipe = firstInstance;
-        while (!cancellationToken.IsCancellationRequested)
+        try
         {
-            try
+            while (!cancellationToken.IsCancellationRequested)
             {
-                await pipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+                var accepted = pipe;
+                var connected = false;
+                try
+                {
+                    await (waitForConnection?.Invoke(accepted, cancellationToken)
+                        ?? accepted.WaitForConnectionAsync(cancellationToken)).ConfigureAwait(false);
+                    connected = true;
+                }
+                catch (IOException ex)
+                {
+                    _logger?.LogWarning(ex, "Pipe accept failed; retrying.");
+                    await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+                }
 
-                var stream = pipe;
-                pipe = null!; // ownership transferred to handler
-                await DispatchConnectionAsync(stream, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                // Keep the previous instance alive until its replacement exists.
+                var replacement = CreateWindowsPipeInstance(user);
+                try
+                {
+                    onReplacementCreated?.Invoke(replacement);
+                }
+                catch
+                {
+                    replacement.Dispose();
+                    throw;
+                }
+                pipe = replacement;
+                if (connected)
+                {
+                    await DispatchConnectionAsync(accepted, cancellationToken, () => IsWindowsPeer(accepted, user))
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    accepted.Dispose();
+                }
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                pipe?.Dispose();
-                return;
-            }
-            catch (IOException ex)
-            {
-                _logger?.LogWarning(ex, "Pipe accept failed; retrying.");
-                pipe?.Dispose();
-                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _logger?.LogError(ex, "Unrecoverable pipe accept error; aborting accept loop.");
-                pipe?.Dispose();
-                return;
-            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogError(ex, "Unrecoverable pipe accept error; aborting accept loop.");
+        }
+        finally
+        {
+            pipe.Dispose();
+        }
+    }
 
-            if (cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
+    [SupportedOSPlatform("windows")]
+    internal static bool IsWindowsPeer(NamedPipeServerStream pipe, SecurityIdentifier user)
+    {
+        if (!ImpersonateNamedPipeClient(pipe.SafePipeHandle))
+        {
+            return false;
+        }
 
-            try
+        try
+        {
+            using var peer = WindowsIdentity.GetCurrent(ifImpersonating: true);
+            return peer?.User is { } peerUser && user.Equals(peerUser);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (!RevertToSelf())
             {
-                pipe = CreateWindowsPipeInstance();
-            }
-            catch (Exception ex)
-            {
-                _logger?.LogError(ex, "Failed to create next pipe instance; aborting accept loop.");
-                return;
+                Environment.FailFast("Failed to restore the daemon identity after IPC authentication.");
             }
         }
     }
+
+    [LibraryImport("advapi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ImpersonateNamedPipeClient(SafePipeHandle pipe);
+
+    [LibraryImport("advapi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool RevertToSelf();
 
     // ---- Unix: domain socket accept loop -------------------------------
 
@@ -488,26 +542,37 @@ public sealed class IpcServer : IIpcServer
         }
     }
 
-    private async Task DispatchConnectionAsync(Stream stream, CancellationToken cancellationToken)
+    private async Task DispatchConnectionAsync(
+        Stream stream, CancellationToken cancellationToken, Func<bool>? authenticatePeer = null)
     {
         // Acquire a concurrency slot. If we can't get one immediately the
         // accept loop pauses here — that IS the back-pressure mechanism.
         // We release the slot when the per-connection task completes.
-        await _connectionSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _connectionSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
 
         var connectionTask = Task.Run(async () =>
         {
             try
             {
+                await using var ownedStream = stream;
                 var handlerLogger = _loggerFactory?.CreateLogger<IpcConnectionHandler>();
-                var handler = new IpcConnectionHandler(stream, ownsStream: true, _dispatcher, _serverAppVersion, handlerLogger);
+                var handler = new IpcConnectionHandler(
+                    stream, ownsStream: false, _dispatcher, _serverAppVersion, handlerLogger, authenticatePeer);
                 await handler.RunAsync(cancellationToken).ConfigureAwait(false);
             }
             finally
             {
                 _connectionSlots.Release();
             }
-        }, cancellationToken);
+        }, CancellationToken.None);
 
         TrackConnection(connectionTask);
     }
