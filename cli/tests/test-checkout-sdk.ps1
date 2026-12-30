@@ -232,10 +232,15 @@ try {
     if ($status.running -ne $false -or $status.state -ne 'not_running') {
         throw 'The CLI did not report the daemon stopped after HTTP shutdown.'
     }
-    $status = Invoke-SmokeCli 'start-after-http-shutdown' $startArgs
+    $blockedConfigHome = New-Item -ItemType Directory (Join-Path $homeDir 'blocked-config')
+    $blockedLogs = Join-Path $blockedConfigHome.FullName 'logs'
+    Set-Content -LiteralPath $blockedLogs -Value 'not a directory'
+    $smokeEnvironment['FOUNDRYLOCAL_HOME'] = $blockedConfigHome.FullName
+    $status = Invoke-SmokeCli 'start-with-blocked-log-directory' $startArgs
     $replacement = Get-Content -LiteralPath $discovery -Raw | ConvertFrom-Json
-    if (!$status.running -or $replacement.pid -eq $daemon.Id -or !$replacement.web_urls[0]) {
-        throw 'The CLI did not start a replacement daemon after HTTP shutdown.'
+    if (!$status.running -or $replacement.pid -eq $daemon.Id -or !$replacement.web_urls[0] -or
+        !(Test-Path -LiteralPath $blockedLogs -PathType Leaf)) {
+        throw 'The CLI did not start a replacement daemon with a blocked log directory.'
     }
     if (!$IsWindows) {
         $daemon = Get-Process -Id $replacement.pid -ErrorAction SilentlyContinue |
@@ -252,7 +257,7 @@ try {
             throw 'SIGTERM did not complete daemon shutdown and clear discovery and socket files.'
         }
     }
-    "PASS: CLI loaded the SDK archive for $Rid, queried the native local catalog, and recovered after HTTP shutdown." |
+    "PASS: CLI loaded the SDK archive for $Rid, queried the native local catalog, and restarted with a blocked log directory." |
         Tee-Object -FilePath (Join-Path $results 'checkout-sdk-smoke.log')
 } finally {
     if ($daemonPath) {

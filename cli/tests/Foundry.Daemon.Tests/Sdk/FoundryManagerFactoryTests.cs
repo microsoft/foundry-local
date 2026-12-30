@@ -53,6 +53,52 @@ public sealed class FoundryManagerFactoryTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task ResolveLogsDirectory_UsesWritableFallbackWhenConfiguredPathIsBlocked()
+    {
+        var directory = Path.Combine(AppContext.BaseDirectory, $"log-test-{Guid.NewGuid():N}");
+        File.WriteAllText(directory, "not a directory");
+        string fallback;
+        try
+        {
+            await using (var factory = new FoundryManagerFactory(port: 0, logsDir: directory))
+            {
+                fallback = factory.ResolveLogsDirectory();
+                Assert.NotEqual(directory, fallback);
+                File.WriteAllText(Path.Combine(fallback, "sdk.log"), "test log");
+            }
+
+            Assert.False(Directory.Exists(fallback));
+            Assert.Equal("not a directory", File.ReadAllText(directory));
+        }
+        finally
+        {
+            File.Delete(directory);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ResolveLogsDirectory_PreservesConfiguredDirectoryWhenWritable()
+    {
+        var directory = Path.Combine(AppContext.BaseDirectory, $"log-test-{Guid.NewGuid():N}");
+        try
+        {
+            await using (var factory = new FoundryManagerFactory(port: 0, logsDir: directory))
+            {
+                Assert.Equal(directory, factory.ResolveLogsDirectory());
+                Assert.Empty(Directory.GetFileSystemEntries(directory));
+            }
+
+            Assert.True(Directory.Exists(directory));
+        }
+        finally
+        {
+            Directory.Delete(directory);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void IsInitialized_Is_False_Before_GetAsync_Is_Called()
     {
         var factory = new FoundryManagerFactory();

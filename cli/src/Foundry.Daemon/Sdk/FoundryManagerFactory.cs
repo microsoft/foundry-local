@@ -22,6 +22,7 @@ internal sealed class FoundryManagerFactory : IFoundryManagerFactory
     private readonly string? _logsDir;
     private readonly ILogger _logger;
     private WindowsCudaRuntimeSearchPath? _cudaRuntimeSearchPath;
+    private DirectoryInfo? _temporaryLogsDirectory;
     private int _disposed;
 
     public FoundryManagerFactory()
@@ -61,7 +62,7 @@ internal sealed class FoundryManagerFactory : IFoundryManagerFactory
         try
         {
             _cudaRuntimeSearchPath = WindowsCudaRuntimeSearchPath.Create(_logger);
-            var configuration = CreateConfiguration(_port, _modelCacheDir, _sdkLogLevel, _logsDir);
+            var configuration = CreateConfiguration(_port, _modelCacheDir, _sdkLogLevel, ResolveLogsDirectory());
             await FoundryLocalManager.CreateAsync(configuration, _logger).ConfigureAwait(false);
             manager = FoundryLocalManager.Instance;
             return manager;
@@ -71,6 +72,26 @@ internal sealed class FoundryManagerFactory : IFoundryManagerFactory
             manager?.Dispose();
             _cudaRuntimeSearchPath?.Dispose();
             throw;
+        }
+    }
+
+    internal string ResolveLogsDirectory()
+    {
+        var directory = _logsDir ?? DaemonPaths.GetLogsDirectory();
+        try
+        {
+            Directory.CreateDirectory(directory);
+            using var probe = new FileStream(Path.Combine(directory, $".write-test-{Guid.NewGuid():N}"),
+                FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+            return directory;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The pinned SDK uses its default log path if LogsDir is omitted.
+            _temporaryLogsDirectory ??= Directory.CreateTempSubdirectory("foundry-sdk-logs-");
+            _logger.LogWarning(ex, "SDK log directory {LogDirectory} is unavailable; using {TemporaryDirectory}.",
+                directory, _temporaryLogsDirectory.FullName);
+            return _temporaryLogsDirectory.FullName;
         }
     }
 
@@ -138,6 +159,14 @@ internal sealed class FoundryManagerFactory : IFoundryManagerFactory
         finally
         {
             _cudaRuntimeSearchPath?.Dispose();
+            try
+            {
+                _temporaryLogsDirectory?.Delete(recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "Could not remove temporary SDK logs.");
+            }
         }
     }
 }
