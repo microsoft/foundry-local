@@ -99,6 +99,38 @@ public sealed class FoundryManagerFactoryTests
         }
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ResolveLogsDirectory_UsesFallbackWithoutReplacingDanglingDailyLogLink()
+    {
+        var directory = Path.Combine(AppContext.BaseDirectory, $"log-test-{Guid.NewGuid():N}");
+        var dailyLog = GetDailyLogPath(directory);
+        var relativeTarget = Path.Combine("missing", "sdk.log");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            try
+            {
+                File.CreateSymbolicLink(dailyLog, relativeTarget);
+            }
+            catch (IOException ex) when (OperatingSystem.IsWindows() && (ex.HResult & 0xFFFF) == 1314)
+            {
+                return; // Windows symlink creation requires Developer Mode or the symlink privilege.
+            }
+
+            await using var factory = new FoundryManagerFactory(port: 0, logsDir: directory);
+
+            Assert.NotEqual(directory, factory.ResolveLogsDirectory());
+            Assert.Equal(relativeTarget, new FileInfo(dailyLog).LinkTarget);
+            Assert.False(Directory.Exists(Path.Combine(directory, "missing")));
+        }
+        finally
+        {
+            File.Delete(dailyLog);
+            Directory.Delete(directory);
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

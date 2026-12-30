@@ -101,14 +101,14 @@ internal sealed class FoundryManagerFactory : IFoundryManagerFactory
     {
         // The SDK's spdlog daily sink names its files using the local date.
         var date = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var path = Path.Combine(directory, $"foundry_local_{date}.log");
         try
         {
-            using var logFile = File.Open(Path.Combine(directory, $"foundry_local_{date}.log"),
-                FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+            using var logFile = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
         }
-        catch (FileNotFoundException)
+        catch (FileNotFoundException) when (new FileInfo(path).LinkTarget is null)
         {
-            // The SDK can create the file in the writable directory.
+            // Only a genuinely absent log can be assumed creatable in the writable directory.
         }
     }
 
