@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+using System.Globalization;
 using Foundry.Daemon.Sdk;
 
 namespace Foundry.Daemon.Tests.Sdk;
@@ -78,23 +79,69 @@ public sealed class FoundryManagerFactoryTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task ResolveLogsDirectory_PreservesConfiguredDirectoryWhenWritable()
+    public async Task ResolveLogsDirectory_UsesFallbackWhenDailyLogPathIsADirectory()
     {
         var directory = Path.Combine(AppContext.BaseDirectory, $"log-test-{Guid.NewGuid():N}");
+        var dailyLog = GetDailyLogPath(directory);
+        Directory.CreateDirectory(dailyLog);
         try
         {
-            await using (var factory = new FoundryManagerFactory(port: 0, logsDir: directory))
-            {
-                Assert.Equal(directory, factory.ResolveLogsDirectory());
-                Assert.Empty(Directory.GetFileSystemEntries(directory));
-            }
+            await using var factory = new FoundryManagerFactory(port: 0, logsDir: directory);
 
-            Assert.True(Directory.Exists(directory));
+            Assert.NotEqual(directory, factory.ResolveLogsDirectory());
+            Assert.Equal(new[] { dailyLog }, Directory.GetFileSystemEntries(directory));
+            Assert.True(Directory.Exists(dailyLog));
         }
         finally
         {
+            Directory.Delete(dailyLog);
             Directory.Delete(directory);
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Unit")]
+    public async Task ResolveLogsDirectory_PreservesConfiguredDirectoryWhenWritable(bool existingLog)
+    {
+        var directory = Path.Combine(AppContext.BaseDirectory, $"log-test-{Guid.NewGuid():N}");
+        var dailyLog = GetDailyLogPath(directory);
+        Directory.CreateDirectory(directory);
+        try
+        {
+            if (existingLog)
+            {
+                File.WriteAllText(dailyLog, "existing log");
+            }
+
+            await using (var factory = new FoundryManagerFactory(port: 0, logsDir: directory))
+            {
+                Assert.Equal(directory, factory.ResolveLogsDirectory());
+            }
+
+            var entries = Directory.GetFileSystemEntries(directory);
+            if (existingLog)
+            {
+                Assert.Equal(new[] { dailyLog }, entries);
+                Assert.Equal("existing log", File.ReadAllText(dailyLog));
+            }
+            else
+            {
+                Assert.Empty(entries);
+            }
+        }
+        finally
+        {
+            File.Delete(dailyLog);
+            Directory.Delete(directory);
+        }
+    }
+
+    private static string GetDailyLogPath(string directory)
+    {
+        var date = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        return Path.Combine(directory, $"foundry_local_{date}.log");
     }
 
     [Fact]

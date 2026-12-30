@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+using System.Globalization;
 using Foundry.Core.Config;
 using Foundry.Core.Daemon;
 using Microsoft.AI.Foundry.Local;
@@ -83,6 +84,7 @@ internal sealed class FoundryManagerFactory : IFoundryManagerFactory
             Directory.CreateDirectory(directory);
             using var probe = new FileStream(Path.Combine(directory, $".write-test-{Guid.NewGuid():N}"),
                 FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+            ProbeDailyLogFile(directory);
             return directory;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -92,6 +94,21 @@ internal sealed class FoundryManagerFactory : IFoundryManagerFactory
             _logger.LogWarning(ex, "SDK log directory {LogDirectory} is unavailable; using {TemporaryDirectory}.",
                 directory, _temporaryLogsDirectory.FullName);
             return _temporaryLogsDirectory.FullName;
+        }
+    }
+
+    private static void ProbeDailyLogFile(string directory)
+    {
+        // The SDK's spdlog daily sink names its files using the local date.
+        var date = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        try
+        {
+            using var logFile = File.Open(Path.Combine(directory, $"foundry_local_{date}.log"),
+                FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+        }
+        catch (FileNotFoundException)
+        {
+            // The SDK can create the file in the writable directory.
         }
     }
 
