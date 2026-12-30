@@ -175,6 +175,36 @@ public class ServerLogsCommandTests
     }
 
     [Fact]
+    public async Task Logs_DisplaysDiscoveredLogWhenOptionalDirectoryIsInaccessible()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var home = new FoundryHomeScope(separateConfigHome: true);
+        var unavailable = Directory.CreateDirectory(Path.Combine(home.ConfigHome, "logs")).FullName;
+        var discovered = Path.Combine(home.Home, "old-daemon.log");
+        await File.WriteAllTextAsync(discovered, "discovered log contents\n");
+        await WriteDiscoveryAsync(discovered);
+        var mode = File.GetUnixFileMode(unavailable);
+        try
+        {
+            File.SetUnixFileMode(unavailable, UnixFileMode.None);
+
+            var (exit, console, _) = await ServerCommandTestHost.InvokeAsync(
+                NewServerNoOp(), new[] { "server", "logs" });
+
+            Assert.Equal(0, exit);
+            Assert.Contains("discovered log contents", console.Output);
+        }
+        finally
+        {
+            File.SetUnixFileMode(unavailable, mode);
+        }
+    }
+
+    [Fact]
     public async Task Logs_SelectsNewestSdkLogAcrossBothHomesWhenNoDaemonLogExists()
     {
         using var home = new FoundryHomeScope(separateConfigHome: true);

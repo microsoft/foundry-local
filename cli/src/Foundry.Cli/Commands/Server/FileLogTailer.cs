@@ -15,10 +15,12 @@ namespace Foundry.Cli.Commands.Server;
 internal sealed class FileLogTailer : ILogTailer
 {
     private readonly TimeSpan _pollInterval;
+    private readonly Func<string, Stream> _openForFollow;
 
-    public FileLogTailer(TimeSpan? pollInterval = null)
+    public FileLogTailer(TimeSpan? pollInterval = null, Func<string, Stream>? openForFollow = null)
     {
         _pollInterval = pollInterval ?? TimeSpan.FromMilliseconds(250);
+        _openForFollow = openForFollow ?? OpenForFollow;
     }
 
     public async Task<LogSnapshot> ReadLastLinesAsync(
@@ -151,16 +153,11 @@ internal sealed class FileLogTailer : ILogTailer
 
             // Check for rotation before reading the old file so its final writes are drained.
             var successor = TryFindSuccessor(findSuccessor, path);
-            using (var stream = TryOpenForFollow(path))
+            bool drained;
+            using (var stream = TryOpenForFollow(path, out drained))
             {
-                if (stream is not null)
+                if (stream is not null && TryPrepareForFollow(stream, ref offset, out var end))
                 {
-                    var end = stream.Length;
-                    if (end < offset)
-                    {
-                        offset = 0;
-                    }
-                    stream.Seek(offset, SeekOrigin.Begin);
                     while (offset < end && !cancellationToken.IsCancellationRequested)
                     {
                         var count = (int)Math.Min(end - offset, buffer.Length);
@@ -182,10 +179,11 @@ internal sealed class FileLogTailer : ILogTailer
                         offset += read;
                         yield return Encoding.UTF8.GetString(buffer, 0, read);
                     }
+                    drained = offset >= end;
                 }
             }
 
-            if (successor is not null)
+            if (successor is not null && drained)
             {
                 path = successor;
                 offset = 0;
@@ -206,16 +204,42 @@ internal sealed class FileLogTailer : ILogTailer
         }
     }
 
-    private static FileStream? TryOpenForFollow(string path)
+    private static Stream OpenForFollow(string path) =>
+        new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: FollowChunkSize, useAsync: true);
+
+    private Stream? TryOpenForFollow(string path, out bool missing)
     {
+        missing = false;
         try
         {
-            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
-                bufferSize: FollowChunkSize, useAsync: true);
+            return _openForFollow(path);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            missing = true;
+            return null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
+        }
+    }
+
+    private static bool TryPrepareForFollow(Stream stream, ref long offset, out long end)
+    {
+        try
+        {
+            end = stream.Length;
+            var start = end < offset ? 0 : offset;
+            stream.Seek(start, SeekOrigin.Begin);
+            offset = start;
+            return true;
+        }
+        catch (IOException)
+        {
+            end = 0;
+            return false;
         }
     }
 }

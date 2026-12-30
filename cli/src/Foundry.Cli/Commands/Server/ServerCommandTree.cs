@@ -748,7 +748,7 @@ internal static class ServerCommandTree
         {
             return new DirectoryInfo(directory).GetFiles(pattern);
         }
-        catch (DirectoryNotFoundException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return [];
         }

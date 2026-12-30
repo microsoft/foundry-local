@@ -275,4 +275,51 @@ public class FileLogTailerTests
             directory.Delete(recursive: true);
         }
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FollowAsync_DrainsOldLogAfterTransientFailureBeforeSwitching(bool failOpen)
+    {
+        var oldBytes = System.Text.Encoding.UTF8.GetBytes("first\nlast\n");
+        var openedOld = false;
+        Stream Open(string path)
+        {
+            if (path == "rotated")
+            {
+                return new MemoryStream(System.Text.Encoding.UTF8.GetBytes("rotated\n"));
+            }
+            if (openedOld)
+            {
+                return new MemoryStream(oldBytes);
+            }
+            openedOld = true;
+            return failOpen
+                ? throw new IOException("Temporary open failure.")
+                : new PartialReadThenFailStream(oldBytes);
+        }
+
+        var tailer = new FileLogTailer(TimeSpan.Zero, Open);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await using var reader = tailer.FollowAsync("current", 0, path => path == "current" ? "rotated" : null,
+            cts.Token).GetAsyncEnumerator();
+
+        Assert.True(await reader.MoveNextAsync());
+        Assert.Equal(failOpen ? "first\nlast\n" : "first\n", reader.Current);
+        if (!failOpen)
+        {
+            Assert.True(await reader.MoveNextAsync());
+            Assert.Equal("last\n", reader.Current);
+        }
+        Assert.True(await reader.MoveNextAsync());
+        Assert.Equal("rotated\n", reader.Current);
+    }
+
+    private sealed class PartialReadThenFailStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => Position == 0
+                ? base.ReadAsync(buffer[.."first\n".Length], cancellationToken)
+                : ValueTask.FromException<int>(new IOException("Temporary read failure."));
+    }
 }
