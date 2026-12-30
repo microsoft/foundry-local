@@ -3,6 +3,7 @@
 
 using System.Runtime.Versioning;
 using System.Text;
+using Foundry.Core.Errors;
 
 namespace Foundry.Core.Daemon;
 
@@ -30,6 +31,8 @@ namespace Foundry.Core.Daemon;
 /// </remarks>
 public readonly record struct DaemonAddress
 {
+    internal const string RuntimeDirectoryEnvironmentVariable = "XDG_RUNTIME_DIR";
+
     /// <summary>
     /// Distinguishes the two transport flavours we support. Wire protocol is
     /// identical; only the bind/connect call sites differ.
@@ -81,9 +84,20 @@ public readonly record struct DaemonAddress
             return new DaemonAddress(AddressKind.WindowsNamedPipe, BuildWindowsPipeName(GetCurrentUserSid()));
         }
 
-        return new DaemonAddress(AddressKind.UnixDomainSocket, BuildUnixSocketPath(
-            xdgRuntimeDir: Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR"),
-            foundryHome: DaemonPaths.GetHome()));
+        try
+        {
+            return new DaemonAddress(AddressKind.UnixDomainSocket, BuildUnixSocketPath(
+                xdgRuntimeDir: Environment.GetEnvironmentVariable(RuntimeDirectoryEnvironmentVariable),
+                foundryHome: DaemonPaths.GetHome()));
+        }
+        catch (PathTooLongException ex)
+        {
+            throw new PermissionException(
+                ex.Message,
+                hint: "Use a shorter absolute path for FOUNDRY_HOME or XDG_RUNTIME_DIR.",
+                errorCode: ErrorCode.FileIoError,
+                innerException: ex);
+        }
     }
 
     /// <summary>
@@ -153,9 +167,8 @@ public readonly record struct DaemonAddress
     public const int MacOsSunPathMaxBytes = 104;
 
     /// <summary>
-    /// Builds the Unix domain-socket path. Pure — exposed so tests can table-
-    /// drive the XDG / home / length-boundary matrix without environment
-    /// mutation.
+    /// Builds the absolute Unix domain-socket path. Relative overrides are
+    /// resolved against the current directory before checking the length.
     /// </summary>
     /// <param name="xdgRuntimeDir">
     /// Value of <c>XDG_RUNTIME_DIR</c>, or <c>null</c>/empty if unset. When
@@ -168,7 +181,8 @@ public readonly record struct DaemonAddress
         ArgumentException.ThrowIfNullOrEmpty(foundryHome);
 
         var directory = !string.IsNullOrEmpty(xdgRuntimeDir) ? xdgRuntimeDir : foundryHome;
-        var path = Path.Combine(directory, "daemon.sock");
+        var path = Path.Combine(
+            Path.IsPathFullyQualified(directory) ? directory : Path.GetFullPath(directory), "daemon.sock");
 
         ValidateSunPathLength(path);
         return path;
@@ -184,8 +198,7 @@ public readonly record struct DaemonAddress
         if (byteLength > limit)
         {
             throw new PathTooLongException(
-                $"Daemon socket path '{path}' is {byteLength} bytes (UTF-8) which exceeds the {platform} AF_UNIX sun_path limit of {limit} bytes. " +
-                "Set FOUNDRY_HOME or XDG_RUNTIME_DIR to a shorter path.");
+                $"Daemon socket path '{path}' is {byteLength} bytes (UTF-8) and exceeds the {platform} AF_UNIX limit of {limit} bytes.");
         }
     }
 }

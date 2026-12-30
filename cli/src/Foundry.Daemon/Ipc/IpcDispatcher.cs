@@ -8,6 +8,7 @@ using Foundry.Core.Errors;
 using Foundry.Daemon.Sdk;
 using Microsoft.AI.Foundry.Local;
 using Microsoft.Extensions.Logging;
+using IdleTimeoutMonitor = Foundry.Daemon.Lifecycle.IdleTimeoutMonitor;
 
 namespace Foundry.Daemon.Ipc;
 
@@ -37,25 +38,22 @@ public sealed class IpcDispatcher
     private readonly Dictionary<string, IpcHandler> _handlers = new(StringComparer.Ordinal);
     private readonly IDaemonStateProvider _stateProvider;
     private readonly ILogger<IpcDispatcher>? _logger;
-    private Action? _activityCallback;
+    private readonly IdleTimeoutMonitor? _idleMonitor;
 
     public IpcDispatcher(IDaemonStateProvider stateProvider, ILogger<IpcDispatcher>? logger = null)
+        : this(stateProvider, logger, idleMonitor: null)
+    {
+    }
+
+    internal IpcDispatcher(
+        IDaemonStateProvider stateProvider,
+        ILogger<IpcDispatcher>? logger,
+        IdleTimeoutMonitor? idleMonitor)
     {
         ArgumentNullException.ThrowIfNull(stateProvider);
         _stateProvider = stateProvider;
         _logger = logger;
-    }
-
-    /// <summary>
-    /// Installs (or clears, when <paramref name="callback"/> is <c>null</c>)
-    /// a callback invoked once at the entry of every <see cref="DispatchAsync"/>.
-    /// Used by the idle-timeout monitor to reset its inactivity timer without
-    /// taking a hard reference to the dispatcher's internals. Replaces any
-    /// previously registered callback — registration is idempotent.
-    /// </summary>
-    public void SetActivityCallback(Action? callback)
-    {
-        _activityCallback = callback;
+        _idleMonitor = idleMonitor is { IsEnabled: true } ? idleMonitor : null;
     }
 
     /// <summary>
@@ -136,21 +134,27 @@ public sealed class IpcDispatcher
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(channel);
 
-        // Notify the activity callback (if any) before any state checks so the
-        // idle-timeout monitor counts even rejected requests as activity —
-        // matches the user-visible "the daemon got a request" intent.
+        var admittedByIdleMonitor = _idleMonitor?.TryBeginIpcRequest() ?? true;
         try
         {
-            _activityCallback?.Invoke();
+            var state = admittedByIdleMonitor ? _stateProvider.CurrentState : DaemonState.Stopping;
+            await DispatchCoreAsync(request, channel, state, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        finally
         {
-            // A buggy activity callback must never poison normal dispatch —
-            // log and swallow.
-            _logger?.LogWarning(ex, "Activity callback threw; continuing dispatch.");
+            if (admittedByIdleMonitor)
+            {
+                _idleMonitor?.EndIpcRequest();
+            }
         }
+    }
 
-        var state = _stateProvider.CurrentState;
+    private async Task DispatchCoreAsync(
+        IpcRequest request,
+        IIpcResponseChannel channel,
+        DaemonState state,
+        CancellationToken cancellationToken)
+    {
         var decision = IpcOpRegistry.Decide(state, request.OpId);
 
         switch (decision)

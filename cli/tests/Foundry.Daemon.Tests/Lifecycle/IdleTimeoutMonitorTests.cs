@@ -3,6 +3,8 @@
 
 using Foundry.Daemon.Lifecycle;
 using Foundry.Daemon.Logging;
+using Microsoft.Extensions.Logging;
+using MEL = Microsoft.Extensions.Logging;
 
 namespace Foundry.Daemon.Tests.Lifecycle;
 
@@ -18,6 +20,14 @@ public class IdleTimeoutMonitorTests
     {
         public DateTimeOffset UtcNow { get; set; } = new(2025, 1, 1, 12, 0, 0, TimeSpan.Zero);
         public void Advance(TimeSpan by) => UtcNow = UtcNow.Add(by);
+    }
+
+    private sealed class FailingLogger : ILogger<IdleTimeoutMonitor>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(MEL.LogLevel logLevel) => true;
+        public void Log<TState>(MEL.LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => throw new IOException("Log write failed.");
     }
 
     [Theory]
@@ -80,7 +90,8 @@ public class IdleTimeoutMonitorTests
         var monitor = new IdleTimeoutMonitor(TimeSpan.FromMinutes(10), clock, _ => { calls++; return Task.CompletedTask; });
 
         clock.Advance(TimeSpan.FromMinutes(2));
-        monitor.RecordIpcActivity();
+        Assert.True(monitor.TryBeginIpcRequest());
+        monitor.EndIpcRequest();
         clock.Advance(TimeSpan.FromMinutes(5));   // 5 min since last activity, well below 10 min
 
         var fired = await monitor.CheckOnceAsync(CancellationToken.None);
@@ -107,40 +118,18 @@ public class IdleTimeoutMonitorTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task CheckOnceAsync_ModelActivity_ResetsIdle()
+    public async Task CheckOnceAsync_LogWriteFails_StillSignalsShutdown()
     {
         var clock = new FrozenClock();
-        var calls = 0;
-        var monitor = new IdleTimeoutMonitor(TimeSpan.FromMinutes(10), clock, _ => { calls++; return Task.CompletedTask; });
+        var timeout = TimeSpan.FromMinutes(1);
+        using var shutdown = new CancellationTokenSource();
+        await using var monitor = new IdleTimeoutMonitor(timeout, clock, _ => shutdown.CancelAsync(),
+            logger: new FailingLogger());
 
-        clock.Advance(TimeSpan.FromMinutes(8));
-        monitor.RecordModelActivity();             // resets the clock
-        clock.Advance(TimeSpan.FromMinutes(5));    // only 5 min since reset
+        clock.Advance(timeout);
 
-        var fired = await monitor.CheckOnceAsync(CancellationToken.None);
-
-        Assert.False(fired);
-        Assert.Equal(0, calls);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task LastActivity_TracksMostRecentRecordedTimestamp()
-    {
-        var clock = new FrozenClock();
-        var monitor = new IdleTimeoutMonitor(TimeSpan.FromMinutes(10), clock, _ => Task.CompletedTask);
-
-        var initial = monitor.LastActivity;
-        clock.Advance(TimeSpan.FromMinutes(3));
-        monitor.RecordIpcActivity();
-        var afterIpc = monitor.LastActivity;
-        clock.Advance(TimeSpan.FromMinutes(2));
-        monitor.RecordModelActivity();
-        var afterModel = monitor.LastActivity;
-
-        Assert.True(afterIpc > initial);
-        Assert.True(afterModel > afterIpc);
-        await Task.CompletedTask;
+        Assert.True(await monitor.CheckOnceAsync(CancellationToken.None));
+        Assert.True(shutdown.IsCancellationRequested);
     }
 
     [Fact]

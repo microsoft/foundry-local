@@ -66,7 +66,6 @@ public class DaemonStartupTests
             Sdk.CreateAsync(Arg.Any<CancellationToken>()).Returns(Task.CompletedTask);
             Sdk.DownloadAndRegisterEpsAsync(Arg.Any<IProgress<DaemonStartupEvent>>(), Arg.Any<CancellationToken>()).Returns(Task.CompletedTask);
             Sdk.StartWebServiceAsync(Arg.Any<CancellationToken>()).Returns(Task.CompletedTask);
-            Sdk.StopWebServiceAsync(Arg.Any<CancellationToken>()).Returns(Task.CompletedTask);
             Sdk.GetWebUrls().Returns(Array.Empty<string>());
             Sdk.SdkPackageVersion.Returns("1.2.3-test");
             Sdk.RuntimePackageVersion.Returns("2.0.1-test");

@@ -19,9 +19,9 @@ namespace Foundry.Daemon.Lifecycle;
 ///   <item>Transition state machine → <see cref="DaemonState.Stopping"/>.</item>
 ///   <item><see cref="IIpcServerHost.StopAsync"/> — stop accepting new
 ///         connections and drain in-flight requests with grace period.</item>
-///   <item><see cref="IModelLifecycleHost.UnloadAllAsync"/> — evict loaded models.</item>
-///   <item><see cref="ISdkBootstrap.StopWebServiceAsync"/> — tear down the SDK web service.</item>
-///   <item><see cref="IAsyncDisposable.DisposeAsync"/> — release the process-wide SDK manager and native resources.</item>
+///   <item><see cref="IModelLifecycleHost.DrainSessionsAsync"/> — release daemon-owned sessions.</item>
+///   <item><see cref="IAsyncDisposable.DisposeAsync"/> — cancel HTTP generation, stop the SDK web
+///         service, and release the SDK manager and loaded models.</item>
 ///   <item>Flush logs (host-supplied callback).</item>
 ///   <item><see cref="IDaemonDiscoveryWriter.DeleteAsync"/> — remove <c>~/.foundry/daemon.json</c>.</item>
 /// </list>
@@ -84,30 +84,18 @@ internal sealed class DaemonShutdown
         // 1. Stop accepting new IPC connections + drain in-flight with grace.
         await SafeAsync("ipc.stop", () => _ipc.StopAsync(_options.GracePeriod, cancellationToken)).ConfigureAwait(false);
 
-        // 2. Unload all models before stopping the SDK web service.
-        await SafeAsync("models.unload", () => _models.UnloadAllAsync(cancellationToken)).ConfigureAwait(false);
-
-        // 3. Stop the SDK's web service. (The original prompt referenced
-        //    `IIpcServerHost.StopWebServiceAsync` but the SDK web service per
-        // lives behind ISdkBootstrap; documented as a deviation.)
-        await SafeAsync("sdk.web-service.stop", () => _sdk.StopWebServiceAsync(cancellationToken)).ConfigureAwait(false);
-
-        // 4. Dispose the process-wide SDK manager while shutdown is still
-        // observable. This is the managed boundary for native runtime and GPU
-        // teardown; the OS may continue kernel-level process deletion after
-        // it returns, so the client independently waits for PID disappearance.
         await SafeAsync("sdk.dispose", async () =>
         {
-            // Cancelled unloading may have left session work running. Never
-            // dispose its SDK resources until an uncancellable drain succeeds.
+            // Release daemon-owned sessions before tearing down their SDK resources.
             await _models.DrainSessionsAsync(CancellationToken.None).ConfigureAwait(false);
+            // Manager disposal cancels HTTP generation before joining the web service.
             await _sdk.DisposeAsync().ConfigureAwait(false);
         }).ConfigureAwait(false);
 
-        // 5. Flush logs so anything we wrote during shutdown reaches disk.
+        // Flush logs so anything we wrote during shutdown reaches disk.
         Safe("logs.flush", () => _options.LogFlush?.Invoke());
 
-        // 6. Delete daemon.json so no stale entry lingers for the CLI's
+        // Delete daemon.json so no stale entry lingers for the CLI's
         //    discovery scan. Idempotent in the contract — safe even if Step 7
         //    of startup never wrote the file.
         await SafeAsync("discovery.delete", () => _discovery.DeleteAsync(cancellationToken)).ConfigureAwait(false);

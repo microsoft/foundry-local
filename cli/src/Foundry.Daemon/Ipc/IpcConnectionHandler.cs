@@ -32,6 +32,8 @@ public sealed class IpcConnectionHandler
     private readonly IpcDispatcher _dispatcher;
     private readonly string _serverAppVersion;
     private readonly ILogger<IpcConnectionHandler>? _logger;
+    private readonly Func<bool>? _authenticatePeer;
+
     internal IpcResponsesOwnerBudget? ResponsesOwnerBudget { get; init; }
 
     public IpcConnectionHandler(
@@ -39,7 +41,8 @@ public sealed class IpcConnectionHandler
         bool ownsStream,
         IpcDispatcher dispatcher,
         string serverAppVersion,
-        ILogger<IpcConnectionHandler>? logger = null)
+        ILogger<IpcConnectionHandler>? logger = null,
+        Func<bool>? authenticatePeer = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -50,6 +53,7 @@ public sealed class IpcConnectionHandler
         _dispatcher = dispatcher;
         _serverAppVersion = serverAppVersion;
         _logger = logger;
+        _authenticatePeer = authenticatePeer;
     }
 
     /// <summary>
@@ -187,6 +191,13 @@ public sealed class IpcConnectionHandler
         if (!await frames.MoveNextAsync().ConfigureAwait(false))
         {
             return false; // client disconnected before sending handshake.
+        }
+
+        // Windows identifies the sender of the last pipe read. Verify before processing the frame.
+        if (_authenticatePeer is not null && !_authenticatePeer())
+        {
+            _logger?.LogWarning("Could not verify the IPC client's user; closing connection.");
+            return false;
         }
 
         IpcMessage? clientMessage;

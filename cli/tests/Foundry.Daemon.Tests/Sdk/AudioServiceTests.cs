@@ -257,27 +257,18 @@ public sealed class AudioServiceTests
     }
 
     [Fact]
-    public async Task ModelShutdown_StopsLiveSessionBeforeUnloadingModel()
+    public async Task ModelShutdown_DrainsLiveSession()
     {
         var backend = new FakeAudioBackend();
         await using var audio = new AudioService(backend);
         await audio.OpenLiveSessionAsync("whisper");
-        var catalog = Substitute.For<IModelCatalogService>();
-        catalog.ListLoadedAsync(Arg.Any<CancellationToken>())
-            .Returns([new ModelListItem { Id = "whisper-id", Alias = "whisper", DisplayName = "Whisper" }]);
-        catalog.UnloadAsync("whisper-id", Arg.Any<CancellationToken>())
-            .Returns(_ =>
-            {
-                Assert.Equal(1, backend.OpenedSessions[0].StopCalls);
-                Assert.Equal(1, backend.OpenedSessions[0].DisposeCalls);
-                return Task.CompletedTask;
-            });
         await using var chatSessions = new ChatSessionRegistry(Substitute.For<IChatService>());
-        var host = new SdkModelLifecycleHost(catalog, chatSessions, audio);
+        var host = new SdkModelLifecycleHost(chatSessions, audio);
 
-        await host.UnloadAllAsync(CancellationToken.None);
+        await host.DrainSessionsAsync(CancellationToken.None);
 
-        await catalog.Received(1).UnloadAsync("whisper-id", Arg.Any<CancellationToken>());
+        Assert.Equal(1, backend.OpenedSessions[0].StopCalls);
+        Assert.Equal(1, backend.OpenedSessions[0].DisposeCalls);
         Assert.Empty(audio.ActiveSessionIds);
     }
 

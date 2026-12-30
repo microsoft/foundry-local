@@ -56,8 +56,6 @@ public class DaemonShutdownTests
 
             Ipc.StopAsync(Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>()).Returns(Task.CompletedTask);
             Models.DrainSessionsAsync(Arg.Any<CancellationToken>()).Returns(Task.CompletedTask);
-            Models.UnloadAllAsync(Arg.Any<CancellationToken>()).Returns(Task.CompletedTask);
-            Sdk.StopWebServiceAsync(Arg.Any<CancellationToken>()).Returns(Task.CompletedTask);
 #pragma warning disable CA2012 // Configure the substitute's ValueTask without consuming it.
             Sdk.DisposeAsync().Returns(ValueTask.CompletedTask);
 #pragma warning restore CA2012
@@ -89,10 +87,6 @@ public class DaemonShutdownTests
         var order = new List<string>();
         fakes.Ipc.StopAsync(Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
             .Returns(_ => { order.Add("ipc.stop"); return Task.CompletedTask; });
-        fakes.Models.UnloadAllAsync(Arg.Any<CancellationToken>())
-            .Returns(_ => { order.Add("models.unload"); return Task.CompletedTask; });
-        fakes.Sdk.StopWebServiceAsync(Arg.Any<CancellationToken>())
-            .Returns(_ => { order.Add("sdk.stop"); return Task.CompletedTask; });
         fakes.Models.DrainSessionsAsync(Arg.Any<CancellationToken>())
             .Returns(_ => { order.Add("sessions.drain"); return Task.CompletedTask; });
 #pragma warning disable CA2012 // Configure the substitute's ValueTask without consuming it.
@@ -107,7 +101,7 @@ public class DaemonShutdownTests
 
         Assert.Equal(new[]
         {
-            "ipc.stop", "models.unload", "sdk.stop", "sessions.drain", "sdk.dispose", "logs.flush", "discovery.delete",
+            "ipc.stop", "sessions.drain", "sdk.dispose", "logs.flush", "discovery.delete",
         }, order);
     }
 
@@ -144,9 +138,7 @@ public class DaemonShutdownTests
 
         Assert.Equal(DaemonExitCodes.Success, exit);
         await fakes.Ipc.DidNotReceiveWithAnyArgs().StopAsync(default, default);
-        await fakes.Models.DidNotReceiveWithAnyArgs().UnloadAllAsync(default);
         await fakes.Models.DidNotReceiveWithAnyArgs().DrainSessionsAsync(default);
-        await fakes.Sdk.DidNotReceiveWithAnyArgs().StopWebServiceAsync(default);
         await fakes.Sdk.DidNotReceiveWithAnyArgs().DisposeAsync();
         await fakes.Discovery.DidNotReceiveWithAnyArgs().DeleteAsync(default);
     }
@@ -182,14 +174,12 @@ public class DaemonShutdownTests
     public async Task RunAsync_StepFailure_DoesNotShortCircuitSubsequentSteps()
     {
         var fakes = new Fakes();
-        // Models.UnloadAll throws — the chain must still call StopWebServiceAsync,
-        // log flush, and delete daemon.json.
-        fakes.Models.UnloadAllAsync(Arg.Any<CancellationToken>()).Throws(new InvalidOperationException("boom"));
+        fakes.Ipc.StopAsync(Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
+            .Throws(new InvalidOperationException("boom"));
 
         var exit = await fakes.Build().RunAsync(CancellationToken.None);
 
         Assert.Equal(DaemonExitCodes.Success, exit);
-        await fakes.Sdk.Received(1).StopWebServiceAsync(Arg.Any<CancellationToken>());
         await fakes.Models.Received(1).DrainSessionsAsync(CancellationToken.None);
         await fakes.Sdk.Received(1).DisposeAsync();
         await fakes.Discovery.Received(1).DeleteAsync(Arg.Any<CancellationToken>());
@@ -231,25 +221,12 @@ public class DaemonShutdownTests
             });
         await using var audio = new AudioService(backend);
         await using var chatSessions = new ChatSessionRegistry(Substitute.For<IChatService>());
-        var catalog = Substitute.For<IModelCatalogService>();
-        catalog.ListLoadedAsync(Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<IReadOnlyList<ModelListItem>>(Array.Empty<ModelListItem>()));
-        var models = new SdkModelLifecycleHost(catalog, chatSessions, audio);
+        var models = new SdkModelLifecycleHost(chatSessions, audio);
         var drainStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var protectedDrainStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        fakes.Models.UnloadAllAsync(Arg.Any<CancellationToken>()).Returns(call =>
+        fakes.Models.DrainSessionsAsync(Arg.Any<CancellationToken>()).Returns(call =>
         {
-            var token = call.Arg<CancellationToken>();
-            // Invoke the real host first: with no chat sessions, its first pending
-            // await is the real audio registry waiting for our transcription.
-            var drain = models.UnloadAllAsync(token);
+            var drain = models.DrainSessionsAsync(call.Arg<CancellationToken>());
             drainStarted.TrySetResult();
-            return drain;
-        });
-        fakes.Models.DrainSessionsAsync(CancellationToken.None).Returns(_ =>
-        {
-            var drain = models.DrainSessionsAsync(CancellationToken.None);
-            protectedDrainStarted.TrySetResult();
             return drain;
         });
         var sdkDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -277,10 +254,7 @@ public class DaemonShutdownTests
                 cancellation.Cancel();
             }
 
-            // No sleeps: either cancellation incorrectly finishes shutdown, or
-            // shutdown has entered a cancellation-protected real drain (including
-            // a retry). In either case it is now safe to inspect disposal.
-            await Task.WhenAny(shutdown, protectedDrainStarted.Task).WaitAsync(TimeSpan.FromSeconds(5));
+            await fakes.Models.Received(1).DrainSessionsAsync(CancellationToken.None);
             Assert.False(sdkDisposed.Task.IsCompleted,
                 "SDK manager was disposed while a real audio transcription was still active.");
             Assert.False(shutdown.IsCompleted,

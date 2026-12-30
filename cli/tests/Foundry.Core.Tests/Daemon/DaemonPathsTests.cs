@@ -63,13 +63,13 @@ public class DaemonPathsTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void GetLogsDirectory_IsHomeSlashLogs()
+    public void GetLegacyLogsDirectory_IsStateHomeSlashLogs()
     {
         using var scope = EnvironmentScope.SetFoundryHome(Path.Combine(Path.GetTempPath(), "fl-logs-path"));
 
         Assert.Equal(
             Path.Combine(scope.Home, "logs"),
-            DaemonPaths.GetLogsDirectory());
+            DaemonPaths.GetLegacyLogsDirectory());
     }
 
     [Fact]

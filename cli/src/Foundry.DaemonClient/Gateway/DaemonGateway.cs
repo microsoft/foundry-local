@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System.Text.Json;
+using Foundry.Core.Config;
 using Foundry.Core.Daemon;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Daemon.Ipc.Contracts;
@@ -45,6 +46,7 @@ internal sealed class DaemonGateway : IFoundryDaemonGateway
     private readonly DaemonGatewayOptions _options;
     private readonly TimeProvider _time;
     private readonly ILogger<DaemonGateway> _logger;
+    private readonly IConfigResolver? _config;
 
     public DaemonGateway(
         IDaemonAddressProvider addressProvider,
@@ -53,7 +55,8 @@ internal sealed class DaemonGateway : IFoundryDaemonGateway
         DaemonProcessLauncher launcher,
         DaemonGatewayOptions? options = null,
         TimeProvider? timeProvider = null,
-        ILogger<DaemonGateway>? logger = null)
+        ILogger<DaemonGateway>? logger = null,
+        IConfigResolver? config = null)
     {
         ArgumentNullException.ThrowIfNull(addressProvider);
         ArgumentNullException.ThrowIfNull(connector);
@@ -66,6 +69,7 @@ internal sealed class DaemonGateway : IFoundryDaemonGateway
         _options = options ?? new DaemonGatewayOptions();
         _time = timeProvider ?? TimeProvider.System;
         _logger = logger ?? NullLogger<DaemonGateway>.Instance;
+        _config = config;
     }
 
     public Task<IIpcClient> ConnectAsync(CancellationToken cancellationToken)
@@ -113,8 +117,8 @@ internal sealed class DaemonGateway : IFoundryDaemonGateway
 
         // Step 1: cheap try-connect. Healthy-daemon hot path costs one round-trip.
         // Note: when the daemon is already running we deliberately ignore
-        // spawnOptions — the existing process already chose its port and
-        // idle-timeout; honouring fresh args would require a restart that the
+        // spawnOptions — the existing process already chose its configuration;
+        // honouring fresh args would require a restart that the
         // gateway is not authorised to perform.
         var existing = await _connector.TryConnectAsync(address, cancellationToken).ConfigureAwait(false);
         if (existing is not null)
@@ -144,12 +148,13 @@ internal sealed class DaemonGateway : IFoundryDaemonGateway
             }
 
             // Step 5: spawn detached.
+            spawnOptions ??= ResolveConfiguredSpawnOptions();
             try
             {
                 var spawnArgs = spawnOptions?.BuildArguments() ?? Array.Empty<string>();
                 _launcher.Spawn(arguments: spawnArgs, ct: cancellationToken);
             }
-            catch (DaemonUnreachableException)
+            catch (FoundryException)
             {
                 // Already shaped for end-user display — re-throw as-is.
                 throw;
@@ -169,6 +174,15 @@ internal sealed class DaemonGateway : IFoundryDaemonGateway
             lockHandle.Dispose();
         }
     }
+
+    private DaemonSpawnOptions? ResolveConfiguredSpawnOptions() =>
+        _config is null
+            ? null
+            : new DaemonSpawnOptions(
+                Port: _config.ResolveServerPortOverride(),
+                IdleTimeout: _config.ResolveIdleTimeout(),
+                CacheDirectory: _config.ResolveCacheDirectory(),
+                LogLevel: _config.ResolveLogLevel());
 
     public async Task EnsureReadyAsync(
         IIpcClient client,

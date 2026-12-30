@@ -126,6 +126,8 @@ public static class DaemonHost
             // pattern in Foundry.Cli/Program.cs so the parser doesn't print
             // its own diagnostic before our handler runs.
             EnableDefaultExceptionHandler = false,
+            // Program owns signal handling; let the lifecycle finish shutdown.
+            ProcessTerminationTimeout = null,
             // Route parser-error and help/version output to the same writer
             // the test fixture captures, instead of process-global Console.*.
             Output = stdout,

@@ -26,6 +26,8 @@ public static partial class Program
 
     public static async Task<int> Main(string[] args)
     {
+        args = DaemonLaunchEnvironment.ApplyPathOverrides(args, Environment.SetEnvironmentVariable);
+
         if (!OperatingSystem.IsWindows() &&
             Environment.GetEnvironmentVariable(DaemonPaths.DetachSessionEnvironmentVariable) == "1")
         {

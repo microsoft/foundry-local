@@ -99,7 +99,7 @@ public sealed class EmbeddingServiceTests
         await using var service = new EmbeddingService(catalog, backend);
         await using var audio = new AudioService(Substitute.For<IAudioBackend>());
         await using var chatSessions = new ChatSessionRegistry(Substitute.For<IChatService>());
-        var host = new SdkModelLifecycleHost(catalog, chatSessions, audio, service);
+        var host = new SdkModelLifecycleHost(chatSessions, audio, service);
         var generate = service.GenerateAsync("alias", ["hello"]);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var unloaded = false;

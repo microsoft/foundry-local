@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using Foundry.Core.Daemon;
+using Foundry.Core.Errors;
 
 namespace Foundry.Core.Tests.Daemon;
 
@@ -92,6 +93,24 @@ public class DaemonAddressTests
         Assert.Equal(expected, DaemonAddress.BuildUnixSocketPath(xdg, home));
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("r")]
+    [Trait("Category", "Unit")]
+    public void BuildUnixSocketPath_ResolvesRelativeOverrideBeforeCheckingSocketLimit(string? xdg)
+    {
+        var expected = Path.Combine(Environment.CurrentDirectory, xdg ?? "h", "daemon.sock");
+        var limit = OperatingSystem.IsMacOS() ? DaemonAddress.MacOsSunPathMaxBytes : DaemonAddress.LinuxSunPathMaxBytes;
+        if (System.Text.Encoding.UTF8.GetByteCount(expected) > limit)
+        {
+            Assert.Throws<PathTooLongException>(() => DaemonAddress.BuildUnixSocketPath(xdg, "h"));
+        }
+        else
+        {
+            Assert.Equal(expected, DaemonAddress.BuildUnixSocketPath(xdg, "h"));
+        }
+    }
+
     [Fact]
     [Trait("Category", "Unit")]
     public void BuildUnixSocketPath_ThrowsWhenSunPathExceedsLinuxLimit()
@@ -108,6 +127,33 @@ public class DaemonAddressTests
         var ex = Assert.Throws<PathTooLongException>(() => DaemonAddress.BuildUnixSocketPath(null, longDir));
         Assert.Contains("Linux", ex.Message);
         Assert.Contains("108", ex.Message);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void ForCurrentUser_RelativeSocketPathTooLong_ReportsHowToFixIt()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        const string variable = "XDG_RUNTIME_DIR";
+        var previous = Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            var limit = OperatingSystem.IsMacOS() ? DaemonAddress.MacOsSunPathMaxBytes : DaemonAddress.LinuxSunPathMaxBytes;
+            Environment.SetEnvironmentVariable(variable, new string('a', limit - "/daemon.sock".Length));
+
+            var ex = Assert.Throws<PermissionException>(() => DaemonAddress.ForCurrentUser());
+            Assert.Equal(ErrorCode.FileIoError, ex.ErrorCode);
+            Assert.Contains("AF_UNIX", ex.Message);
+            Assert.Contains(variable, ex.Hint);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, previous);
+        }
     }
 
     [Fact]

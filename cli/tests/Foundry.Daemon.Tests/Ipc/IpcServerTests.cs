@@ -15,6 +15,7 @@ using Foundry.Core.Sdk.Dtos;
 using Foundry.Daemon.Ipc;
 using Foundry.Daemon.Sdk;
 using Foundry.Daemon.Tests.Sdk;
+using Microsoft.Win32.SafeHandles;
 using NSubstitute;
 
 namespace Foundry.Daemon.Tests.Ipc;
@@ -37,7 +38,8 @@ public class IpcServerTests
     {
         if (address.Kind == DaemonAddress.AddressKind.WindowsNamedPipe)
         {
-            var pipe = new NamedPipeClientStream(".", address.Value, PipeDirection.InOut, PipeOptions.Asynchronous);
+            var pipe = new NamedPipeClientStream(".", address.Value, PipeDirection.InOut,
+                PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
             await pipe.ConnectAsync(cancellationToken);
             return pipe;
         }
@@ -197,6 +199,205 @@ public class IpcServerTests
         var rule = Assert.Single(rules.OfType<PipeAccessRule>());
         Assert.Equal(AccessControlType.Allow, rule.AccessControlType);
         Assert.Equal(identity.User, rule.IdentityReference);
+    }
+
+    [Fact]
+    public async Task WindowsServer_RequiresExclusiveInitialPipe()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var address = CreateIsolatedAddress();
+        var dispatcher = new IpcDispatcher(new StubStateProvider());
+        await using var server = new IpcServer(address, dispatcher, "daemon-1.0");
+        await using (var existing = new NamedPipeServerStream(address.Value, PipeDirection.InOut,
+            NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
+        {
+            await Assert.ThrowsAsync<Foundry.Daemon.Lifecycle.Contracts.DaemonBindContentionException>(
+                () => server.StartAsync());
+        }
+
+        await using var replacement = new IpcServer(address, dispatcher, "daemon-1.0");
+        await replacement.StartAsync();
+    }
+
+    [Fact]
+    public async Task WindowsServer_RejectsAnonymousHandshake()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var address = CreateIsolatedAddress();
+        await using var server = new IpcServer(address, new IpcDispatcher(new StubStateProvider()), "daemon-1.0");
+        await server.StartAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var client = new NamedPipeClientStream(".", address.Value, PipeDirection.InOut,
+            PipeOptions.Asynchronous, TokenImpersonationLevel.Anonymous);
+        await client.ConnectAsync(cts.Token);
+        await SendAsync(client, new DaemonHandshakeMessage(HandshakeRoles.Client, ProtocolVersion.Current, "test"), cts.Token);
+
+        await using var frames = NdjsonFramer.ReadFramesAsync(client, cts.Token).GetAsyncEnumerator(cts.Token);
+        Assert.False(await frames.MoveNextAsync());
+    }
+
+    [Fact]
+    public async Task WindowsServer_RejectsHandshakeAndRequestsWhenPeerSidDoesNotMatch()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var address = CreateIsolatedAddress();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var listener = new NamedPipeServerStream(address.Value, PipeDirection.InOut, 1,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        var accept = listener.WaitForConnectionAsync(cts.Token);
+        await using var client = await ConnectClientAsync(address, cts.Token);
+        await accept;
+
+        using var identity = WindowsIdentity.GetCurrent();
+        var currentUser = identity.User!;
+        var otherUser = new SecurityIdentifier(
+            identity.IsSystem ? WellKnownSidType.LocalServiceSid : WellKnownSidType.LocalSystemSid, null);
+        var dispatcher = new IpcDispatcher(new StubStateProvider());
+        var dispatchCount = 0;
+        dispatcher.RegisterHandler(IpcOps.DaemonStatus, (_, _, _) =>
+        {
+            Interlocked.Increment(ref dispatchCount);
+            return Task.CompletedTask;
+        });
+        var peerWasIdentified = false;
+        var handler = new IpcConnectionHandler(listener, ownsStream: true, dispatcher, "daemon-1.0",
+            authenticatePeer: () =>
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    return false;
+                }
+
+                peerWasIdentified = IpcServer.IsWindowsPeer(listener, currentUser);
+                return IpcServer.IsWindowsPeer(listener, otherUser);
+            });
+
+        using var framesToSend = new MemoryStream();
+        await SendAsync(framesToSend, new DaemonHandshakeMessage(HandshakeRoles.Client, ProtocolVersion.Current, "test"),
+            cts.Token);
+        await SendAsync(framesToSend, new IpcRequest(IpcOps.DaemonStatus, JsonSerializer.SerializeToElement(new { }))
+        {
+            CorrelationId = "status",
+        }, cts.Token);
+        var connection = handler.RunAsync(cts.Token);
+        try
+        {
+            await client.WriteAsync(framesToSend.ToArray(), cts.Token);
+
+            await using var frames = NdjsonFramer.ReadFramesAsync(client, cts.Token).GetAsyncEnumerator(cts.Token);
+            Assert.False(await frames.MoveNextAsync());
+            await connection.WaitAsync(cts.Token);
+            Assert.True(peerWasIdentified);
+            Assert.Equal(0, dispatchCount);
+        }
+        finally
+        {
+            await cts.CancelAsync();
+            await connection.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WindowsServer_KeepsPreviousListenerOpenUntilReplacementExists(bool acceptFails)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var address = CreateIsolatedAddress();
+        await using var server = new IpcServer(address, new IpcDispatcher(new StubStateProvider()), "daemon-1.0");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        SafePipeHandle? firstHandle = null;
+        var firstReplacement = new TaskCompletionSource<(SafePipeHandle Previous, SafePipeHandle Next, bool PreviousWasOpen)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        await server.StartAsync(
+            waitForWindowsConnection: (pipe, token) =>
+            {
+                if (firstHandle is null)
+                {
+                    firstHandle = pipe.SafePipeHandle;
+                    if (acceptFails)
+                    {
+                        return Task.FromException(new IOException("Test accept failure."));
+                    }
+                }
+
+                return pipe.WaitForConnectionAsync(token);
+            },
+            onWindowsReplacementCreated: pipe =>
+            {
+                firstReplacement.TrySetResult((firstHandle!, pipe.SafePipeHandle, !firstHandle!.IsClosed));
+            });
+
+        async Task CompleteHandshakeAsync()
+        {
+            await using var client = await ConnectClientAsync(address, cts.Token);
+            await SendAsync(client, new DaemonHandshakeMessage(HandshakeRoles.Client, ProtocolVersion.Current, "test"),
+                cts.Token);
+            await using var frames = NdjsonFramer.ReadFramesAsync(client, cts.Token).GetAsyncEnumerator(cts.Token);
+            Assert.True(await frames.MoveNextAsync());
+            var response = JsonSerializer.Deserialize(frames.Current.Span, IpcJsonContext.Default.IpcMessage);
+            Assert.Equal(HandshakeRoles.Server, Assert.IsType<DaemonHandshakeMessage>(response).Role);
+        }
+
+        async Task WaitForCloseAsync(SafePipeHandle handle)
+        {
+            while (!handle.IsClosed)
+            {
+                await Task.Delay(10, cts.Token);
+            }
+        }
+
+        try
+        {
+            if (!acceptFails)
+            {
+                await CompleteHandshakeAsync();
+            }
+
+            var (previousHandle, replacementHandle, previousWasOpen) = await firstReplacement.Task.WaitAsync(cts.Token);
+            Assert.True(previousWasOpen);
+            await WaitForCloseAsync(previousHandle);
+            await CompleteHandshakeAsync();
+            await WaitForCloseAsync(replacementHandle);
+        }
+        finally
+        {
+            await server.StopAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task WindowsServer_ImmediateStopReleasesPipe()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var address = CreateIsolatedAddress();
+        await using var server = new IpcServer(address, new IpcDispatcher(new StubStateProvider()), "daemon-1.0");
+        await server.StartAsync();
+        await server.StopAsync(TimeSpan.FromSeconds(5));
+
+        await using var freshPipe = new NamedPipeServerStream(address.Value, PipeDirection.InOut,
+            NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance);
     }
 
     [Fact]

@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+using Foundry.Core.Config;
 using Foundry.Core.Daemon;
 using Foundry.Core.Errors;
 using SysProcess = System.Diagnostics.Process;
@@ -27,26 +28,27 @@ namespace Foundry.DaemonClient.Process;
 /// The returned PID is the daemon PID.
 /// </para>
 /// <para>
-/// When the executable does not exist (corrupt install), the
-/// <see cref="System.ComponentModel.Win32Exception"/> from
-/// <c>Process.Start</c> is wrapped in a
-/// <see cref="DaemonUnreachableException"/> with a clear hint so the
-/// user knows to reinstall rather than chasing a stack trace.
+/// A missing executable is reported as an installation problem. Other OS
+/// launch failures include the selected working directory and native error.
 /// </para>
 /// </remarks>
 internal sealed class SystemProcessLauncher : IProcessLauncher
 {
     private readonly Func<System.Diagnostics.ProcessStartInfo, SysProcess?> _start;
+    private readonly IEnvironmentReader _environment;
 
     public SystemProcessLauncher()
         : this(SysProcess.Start)
     {
     }
 
-    internal SystemProcessLauncher(Func<System.Diagnostics.ProcessStartInfo, SysProcess?> start)
+    internal SystemProcessLauncher(
+        Func<System.Diagnostics.ProcessStartInfo, SysProcess?> start,
+        IEnvironmentReader? environment = null)
     {
         ArgumentNullException.ThrowIfNull(start);
         _start = start;
+        _environment = environment ?? ProcessEnvironmentReader.Instance;
     }
 
     public int Launch(string executablePath, IReadOnlyList<string> arguments, CancellationToken ct)
@@ -61,9 +63,11 @@ internal sealed class SystemProcessLauncher : IProcessLauncher
                 $"foundrylocald not found at '{executablePath}'. The Foundry CLI install appears to be corrupt — please reinstall.");
         }
 
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var psi = new System.Diagnostics.ProcessStartInfo
         {
             FileName = executablePath,
+            WorkingDirectory = ResolveWorkingDirectory(executablePath, profile),
             WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden,
         };
         if (OperatingSystem.IsWindows())
@@ -86,6 +90,7 @@ internal sealed class SystemProcessLauncher : IProcessLauncher
             psi.ArgumentList.Add(executablePath);
         }
 
+        DaemonLaunchEnvironment.AddPathOverrides(psi.ArgumentList, _environment, profile);
         foreach (var arg in arguments)
         {
             psi.ArgumentList.Add(arg);
@@ -96,18 +101,28 @@ internal sealed class SystemProcessLauncher : IProcessLauncher
         {
             child = _start(psi)
                 ?? throw new DaemonUnreachableException(
-                    $"OS refused to start foundrylocald at '{executablePath}'.");
+                    $"OS refused to start foundrylocald at '{executablePath}' in working directory '{psi.WorkingDirectory}'.");
             return child.Id;
         }
         catch (System.ComponentModel.Win32Exception ex)
         {
             throw new DaemonUnreachableException(
-                $"Failed to start foundrylocald at '{executablePath}': {ex.Message}. Please reinstall the Foundry CLI.",
+                $"Failed to start foundrylocald at '{executablePath}' in working directory '{psi.WorkingDirectory}': {ex.Message}",
+                hint: "Check that the working directory is accessible and that foundrylocald can be executed.",
                 innerException: ex);
         }
         finally
         {
             child?.Dispose();
         }
+    }
+
+    private static string ResolveWorkingDirectory(string executablePath, string profile)
+    {
+        // Prefer the profile to the install directory so the daemon does not pin an
+        // invocation directory or prevent the CLI installation from being replaced.
+        return Path.IsPathFullyQualified(profile) && Directory.Exists(profile)
+            ? profile
+            : Path.GetDirectoryName(executablePath)!;
     }
 }

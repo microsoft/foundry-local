@@ -3,7 +3,6 @@
 
 using System.Net;
 using System.Net.Http;
-using Foundry.Core.Config;
 using Foundry.Core.Daemon;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Daemon.Composition;
@@ -28,7 +27,7 @@ namespace Foundry.Daemon.Lifecycle;
 /// Sequence: build deps → register lifecycle handlers → run
 /// <see cref="DaemonStartup"/> (binds IPC, runs no-op SDK init, reaches
 /// Ready) → hold Ready until <paramref name="cancellationToken"/> fires
-/// or an IPC <c>daemon.shutdown</c> request arrives → run
+/// or the IPC or SDK HTTP endpoint requests shutdown → run
 /// <see cref="DaemonShutdown"/> → return.
 /// </para>
 /// </summary>
@@ -48,7 +47,7 @@ internal static class DefaultDaemonLifecycle
 
         var level = options.Level;
 
-        var logDir = ResolveLogDirectory();
+        var logDir = DaemonPaths.GetLogsDirectory();
         using var loggerProvider = new DaemonFileLoggerProvider(
             logDir,
             SystemFileSystemClock.Instance,
@@ -79,8 +78,17 @@ internal static class DefaultDaemonLifecycle
         // client can connect, otherwise concurrent CLI invocations during the
         // ~ms bind window would see "registered but no handler" errors.
         using var shutdownTrigger = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        await using var idleMonitor = new IdleTimeoutMonitor(
+            options.IdleTimeout,
+            SystemFileSystemClock.Instance,
+            onTimeout: _ =>
+            {
+                shutdownTrigger.Cancel();
+                return Task.CompletedTask;
+            },
+            logger: loggerFactory.CreateLogger<IdleTimeoutMonitor>());
         var stateProvider = new DaemonStateProviderAdapter(state);
-        var dispatcher = new IpcDispatcher(stateProvider, loggerFactory.CreateLogger<IpcDispatcher>());
+        var dispatcher = new IpcDispatcher(stateProvider, loggerFactory.CreateLogger<IpcDispatcher>(), idleMonitor);
 
         await using var managerFactory = new FoundryManagerFactory(
             options.PortOverride ?? FoundryManagerFactory.DefaultPort,
@@ -153,7 +161,7 @@ internal static class DefaultDaemonLifecycle
             () => DaemonStateMap.ToWire(state.Current));
         var noise = new NoOpNoiseSuppressorHost();
         var discovery = new DaemonDiscoveryWriterAdapter();
-        var models = new SdkModelLifecycleHost(catalog, chatSessions, audio, embeddings, predictive);
+        var models = new SdkModelLifecycleHost(chatSessions, audio, embeddings, predictive);
 
         var startupOptions = new DaemonStartupOptions
         {
@@ -187,58 +195,27 @@ internal static class DefaultDaemonLifecycle
             return startupCode;
         }
 
-        // Optional idle-timeout monitor. Activity is recorded on every
-        // successful IPC dispatch via the dispatcher's activity callback;
-        // when the configured quiet window elapses the monitor cancels
-        // shutdownTrigger — same path as a daemon.shutdown IPC request.
-        await using var idleMonitor = new IdleTimeoutMonitor(
-            options.IdleTimeout,
-            SystemFileSystemClock.Instance,
-            onTimeout: _ =>
-            {
-                try { shutdownTrigger.Cancel(); }
-                catch (ObjectDisposedException) { /* shutting down already */ }
-                return Task.CompletedTask;
-            },
-            logger: loggerFactory.CreateLogger<IdleTimeoutMonitor>());
+        idleMonitor.Start(shutdownTrigger.Token);
 
-        if (idleMonitor.IsEnabled)
-        {
-            dispatcher.SetActivityCallback(idleMonitor.RecordIpcActivity);
-            idleMonitor.Start(shutdownTrigger.Token);
-        }
-
-        // Hold Ready until cancellation fires — either external (SIGINT) or
-        // internal (a daemon.shutdown IPC request that flips shutdownTrigger).
+        // HTTP shutdown marks the SDK manager as shutting down but leaves teardown to its owner.
+        int exitCode;
         try
         {
-            await Task.Delay(System.Threading.Timeout.InfiniteTimeSpan, shutdownTrigger.Token).ConfigureAwait(false);
+            await sdk.WaitForShutdownRequestAsync(shutdownTrigger.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (shutdownTrigger.IsCancellationRequested)
         {
-            // expected on Ctrl+C or daemon.shutdown
+            // Signal, IPC shutdown, or idle timeout.
+        }
+        finally
+        {
+            // Use a fresh token for cleanup, including when polling the SDK fails.
+            using var shutdownCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            exitCode = await shutdown.RunAsync(shutdownCts.Token).ConfigureAwait(false);
+            hostLogger.LogInformation("Shutdown sequence completed; disposing remaining daemon hosts");
         }
 
-        // Use a fresh CT so cleanup isn't pre-cancelled by the SIGINT trigger.
-        using var shutdownCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var exitCode = await shutdown.RunAsync(shutdownCts.Token).ConfigureAwait(false);
-        hostLogger.LogInformation(
-            "Shutdown sequence completed; disposing remaining daemon hosts");
         return exitCode;
-    }
-
-    private static string ResolveLogDirectory()
-    {
-        // Mirror DefaultConfigPathProvider's logic without taking a Foundry.Core
-        // dependency just for path resolution: $FOUNDRYLOCAL_HOME/logs or
-        // %USERPROFILE%/.foundry/logs.
-        var home = Environment.GetEnvironmentVariable(EnvironmentVariables.Home);
-        if (string.IsNullOrWhiteSpace(home))
-        {
-            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            home = Path.Combine(userProfile, DefaultConfigPathProvider.DefaultDirectoryName);
-        }
-        return Path.Combine(home, "logs");
     }
 
     private static MEL.LogLevel ToMelLevel(LogLevel level) => level switch

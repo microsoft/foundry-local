@@ -15,13 +15,15 @@ namespace Foundry.Cli.Commands.Server;
 internal sealed class FileLogTailer : ILogTailer
 {
     private readonly TimeSpan _pollInterval;
+    private readonly Func<string, Stream> _openForFollow;
 
-    public FileLogTailer(TimeSpan? pollInterval = null)
+    public FileLogTailer(TimeSpan? pollInterval = null, Func<string, Stream>? openForFollow = null)
     {
         _pollInterval = pollInterval ?? TimeSpan.FromMilliseconds(250);
+        _openForFollow = openForFollow ?? OpenForFollow;
     }
 
-    public async Task<IReadOnlyList<string>> ReadLastLinesAsync(
+    public async Task<LogSnapshot> ReadLastLinesAsync(
         string path,
         int lines,
         CancellationToken cancellationToken)
@@ -38,7 +40,7 @@ internal sealed class FileLogTailer : ILogTailer
         return await ReadLastLinesAsync(stream, lines, cancellationToken).ConfigureAwait(false);
     }
 
-    internal static async Task<IReadOnlyList<string>> ReadLastLinesAsync(
+    internal static async Task<LogSnapshot> ReadLastLinesAsync(
         FileStream stream,
         int lines,
         CancellationToken cancellationToken)
@@ -49,7 +51,8 @@ internal sealed class FileLogTailer : ILogTailer
             var end = stream.Length;
             try
             {
-                return await ReadSnapshotAsync(stream, end, lines, cancellationToken).ConfigureAwait(false);
+                var snapshot = await ReadSnapshotAsync(stream, end, lines, cancellationToken).ConfigureAwait(false);
+                return new LogSnapshot(snapshot, end);
             }
             catch (EndOfStreamException) when (attempt < 2 && stream.Length < end)
             {
@@ -129,19 +132,11 @@ internal sealed class FileLogTailer : ILogTailer
 
     public async IAsyncEnumerable<string> FollowAsync(
         string path,
+        long offset,
+        Func<string, string?>? findSuccessor,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
-
-        long lastLength = 0;
-        try
-        {
-            lastLength = new FileInfo(path).Length;
-        }
-        catch (FileNotFoundException)
-        {
-            // Will be created by the daemon shortly; start tail at 0.
-        }
 
         var buffer = new byte[FollowChunkSize];
 
@@ -156,83 +151,95 @@ internal sealed class FileLogTailer : ILogTailer
                 yield break;
             }
 
-            FileInfo info;
-            try
+            // Check for rotation before reading the old file so its final writes are drained.
+            var successor = TryFindSuccessor(findSuccessor, path);
+            bool drained;
+            using (var stream = TryOpenForFollow(path, out drained))
             {
-                info = new FileInfo(path);
-                if (!info.Exists)
+                if (stream is not null && TryPrepareForFollow(stream, ref offset, out var end))
                 {
-                    continue;
-                }
-            }
-            catch (IOException)
-            {
-                continue;
-            }
-
-            if (info.Length < lastLength)
-            {
-                // File was truncated or rotated — restart from the beginning.
-                lastLength = 0;
-            }
-
-            if (info.Length == lastLength)
-            {
-                continue;
-            }
-
-            // Drain the appended bytes in fixed-size chunks. Re-opens the
-            // stream once per poll iteration; multiple yields per poll keep
-            // memory flat under bursty writes (a 50 MB stack-trace dump
-            // would otherwise allocate one 50 MB byte[]).
-            var endSnapshot = info.Length;
-            FileStream? stream = null;
-            try
-            {
-                try
-                {
-                    stream = new FileStream(
-                        path,
-                        FileMode.Open,
-                        FileAccess.Read,
-                        FileShare.ReadWrite | FileShare.Delete,
-                        bufferSize: FollowChunkSize,
-                        useAsync: true);
-                    stream.Seek(lastLength, SeekOrigin.Begin);
-                }
-                catch (IOException)
-                {
-                    stream?.Dispose();
-                    stream = null;
-                }
-
-                while (stream is not null && lastLength < endSnapshot && !cancellationToken.IsCancellationRequested)
-                {
-                    var remaining = endSnapshot - lastLength;
-                    var toRead = (int)Math.Min(remaining, buffer.Length);
-                    int read;
-                    try
+                    while (offset < end && !cancellationToken.IsCancellationRequested)
                     {
-                        read = await stream.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (IOException)
-                    {
-                        break;
-                    }
+                        var count = (int)Math.Min(end - offset, buffer.Length);
+                        int read;
+                        try
+                        {
+                            read = await stream.ReadAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (IOException)
+                        {
+                            break;
+                        }
 
-                    if (read <= 0)
-                    {
-                        break;
-                    }
+                        if (read == 0)
+                        {
+                            break;
+                        }
 
-                    lastLength += read;
-                    yield return Encoding.UTF8.GetString(buffer, 0, read);
+                        offset += read;
+                        yield return Encoding.UTF8.GetString(buffer, 0, read);
+                    }
+                    drained = offset >= end;
                 }
             }
-            finally
+
+            if (successor is not null && drained)
             {
-                stream?.Dispose();
+                path = successor;
+                offset = 0;
             }
+        }
+    }
+
+    private static string? TryFindSuccessor(Func<string, string?>? findSuccessor, string path)
+    {
+        try
+        {
+            return findSuccessor?.Invoke(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Keep tailing the current file and retry discovery on the next poll.
+            return null;
+        }
+    }
+
+    private static Stream OpenForFollow(string path) =>
+        new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: FollowChunkSize, useAsync: true);
+
+    private Stream? TryOpenForFollow(string path, out bool missing)
+    {
+        missing = false;
+        try
+        {
+            return _openForFollow(path);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            missing = true;
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static bool TryPrepareForFollow(Stream stream, ref long offset, out long end)
+    {
+        try
+        {
+            end = stream.Length;
+            var start = end < offset ? 0 : offset;
+            stream.Seek(start, SeekOrigin.Begin);
+            offset = start;
+            return true;
+        }
+        catch (IOException)
+        {
+            end = 0;
+            return false;
         }
     }
 }

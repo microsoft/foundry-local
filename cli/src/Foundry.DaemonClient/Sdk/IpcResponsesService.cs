@@ -221,7 +221,7 @@ internal sealed class IpcResponsesService : IResponsesService
                 if (_ownerConnection is null)
                 {
                     var connection = await DaemonReadyConnector.AttachAsync(
-                        _gateway, _startupProgress, spawnOptions: null, cancellationToken).ConfigureAwait(false);
+                        _gateway, _startupProgress, cancellationToken).ConfigureAwait(false);
                     if (!connection.SupportsResponsesOwnership)
                     {
                         return connection;
