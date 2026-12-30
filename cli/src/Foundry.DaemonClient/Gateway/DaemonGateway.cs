@@ -149,7 +149,7 @@ internal sealed class DaemonGateway : IFoundryDaemonGateway
                 var spawnArgs = spawnOptions?.BuildArguments() ?? Array.Empty<string>();
                 _launcher.Spawn(arguments: spawnArgs, ct: cancellationToken);
             }
-            catch (DaemonUnreachableException)
+            catch (FoundryException)
             {
                 // Already shaped for end-user display — re-throw as-is.
                 throw;

@@ -20,7 +20,7 @@ foundry model download phi-4-mini
 foundry model load phi-4-mini
 ```
 
-The daemon persists by default. Use `--idle-timeout <minutes>` or the `idle-timeout-minutes` config key when you want it to stop automatically after inactivity.
+The daemon persists by default. Use `--idle-timeout <minutes>` or the `idle-timeout-minutes` config key to stop it after a period with no CLI requests in flight. Direct HTTP requests are not tracked and may be interrupted if idle shutdown is enabled. Leave it disabled when serving direct HTTP traffic.
 
 ## Discovering the local service
 
@@ -199,7 +199,7 @@ Useful keys:
 |---|---|
 | `port` | Preferred local service port. |
 | `cache-directory` | Model cache location. |
-| `idle-timeout-minutes` | Optional daemon idle shutdown. Use `0`, `off`, `none`, or `null` to disable. |
+| `idle-timeout-minutes` | Optional idle shutdown based on CLI requests only. Direct HTTP requests do not count. Use `0`, `off`, `none`, or `null` to disable. |
 
 Examples:
 

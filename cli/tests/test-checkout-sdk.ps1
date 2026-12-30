@@ -22,6 +22,38 @@ function Get-CanonicalPath([string]$Path) {
     Join-Path (Get-CanonicalPath $parent) $item.Name
 }
 
+function Invoke-SmokeCli([string]$Step, [string[]]$CommandArgs) {
+    $startInfo = [Diagnostics.ProcessStartInfo]::new($cli)
+    foreach ($arg in @('--output', 'json') + $CommandArgs) {
+        $startInfo.ArgumentList.Add($arg)
+    }
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    foreach ($entry in $smokeEnvironment.GetEnumerator()) {
+        if ($null -eq $entry.Value) { [void]$startInfo.Environment.Remove($entry.Key) }
+        else { $startInfo.Environment[$entry.Key] = $entry.Value }
+    }
+    $process = [Diagnostics.Process]::Start($startInfo)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit(60000) -or ![Threading.Tasks.Task]::WaitAll(@($output, $errors), 5000)) {
+            if (!$process.HasExited) { $process.Kill() }
+            throw "Timed out waiting for $Step or its captured output"
+        }
+        $stdout = Join-Path $results "smoke-$Step.stdout.log"
+        $stderr = Join-Path $results "smoke-$Step.stderr.log"
+        Set-Content -LiteralPath $stdout -Value $output.Result
+        Set-Content -LiteralPath $stderr -Value $errors.Result
+        Get-Content -LiteralPath $stdout, $stderr | Out-Host
+        if ($process.ExitCode -ne 0) { throw "$Step exited with code $($process.ExitCode)" }
+        $output.Result | ConvertFrom-Json
+    } finally {
+        $process.Dispose()
+    }
+}
+
 $native = Get-CanonicalPath (Resolve-Path -LiteralPath $NativeDir).Path
 $suffix = if ($IsWindows) { '.exe' } else { '' }
 $libraries = if ($IsWindows) {
@@ -127,34 +159,11 @@ try {
         XDG_RUNTIME_DIR = $null
     }
 
-    $stdout = Join-Path $results 'smoke-start.stdout.log'
-    $stderr = Join-Path $results 'smoke-start.stderr.log'
-    $startInfo = [Diagnostics.ProcessStartInfo]::new($cli, '--output json server start --port 0 --idle-timeout 1')
-    $startInfo.UseShellExecute = $false
-    $startInfo.RedirectStandardOutput = $true
-    $startInfo.RedirectStandardError = $true
-    foreach ($entry in $smokeEnvironment.GetEnumerator()) {
-        if ($null -eq $entry.Value) { [void]$startInfo.Environment.Remove($entry.Key) }
-        else { $startInfo.Environment[$entry.Key] = $entry.Value }
-    }
-    $process = [Diagnostics.Process]::Start($startInfo)
-    try {
-        $output = $process.StandardOutput.ReadToEndAsync()
-        $errors = $process.StandardError.ReadToEndAsync()
-        if (!$process.WaitForExit(60000) -or ![Threading.Tasks.Task]::WaitAll(@($output, $errors), 5000)) {
-            if (!$process.HasExited) { $process.Kill() }
-            throw 'Timed out waiting for foundry server start or its captured output'
-        }
-        Set-Content -LiteralPath $stdout -Value $output.Result
-        Set-Content -LiteralPath $stderr -Value $errors.Result
-        Get-Content -LiteralPath $stdout, $stderr | Out-Host
-        if ($process.ExitCode -ne 0) { throw "foundry server start exited with code $($process.ExitCode)" }
-        $null = $output.Result | ConvertFrom-Json
-    } finally {
-        $process.Dispose()
-    }
+    $startArgs = @('server', 'start', '--port', '0', '--idle-timeout', '1')
+    $null = Invoke-SmokeCli 'start' $startArgs
 
-    $info = Get-Content -LiteralPath (Join-Path $homeDir 'daemon.json') -Raw | ConvertFrom-Json
+    $discovery = Join-Path $homeDir 'daemon.json'
+    $info = Get-Content -LiteralPath $discovery -Raw | ConvertFrom-Json
     $daemon = Get-Process -Id $info.pid -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -and (Get-CanonicalPath $_.Path) -eq $daemonPath }
     if (!$daemon) { throw 'The CLI did not start the staged daemon.' }
@@ -203,6 +212,35 @@ try {
         } finally {
             $duplicate.Dispose()
         }
+    }
+
+    try {
+        $null = Invoke-RestMethod "$url/shutdown" -Method Post -TimeoutSec 20 -NoProxy
+    } catch [System.Net.Http.HttpRequestException] {
+        # The daemon may close the connection before the SDK sends the acknowledgement.
+        $cause = $_.Exception.GetBaseException()
+        if ($_.Exception.HttpRequestError -ne [System.Net.Http.HttpRequestError]::ResponseEnded -and
+            !($cause -is [System.Net.Sockets.SocketException] -and
+              $cause.SocketErrorCode -eq [System.Net.Sockets.SocketError]::ConnectionReset)) {
+            throw
+        }
+    }
+    if (!$daemon.WaitForExit(35000) -or (Test-Path -LiteralPath $discovery)) {
+        throw 'HTTP shutdown did not exit the daemon and clear its discovery file.'
+    }
+    $status = Invoke-SmokeCli 'status-after-http-shutdown' @('server', 'status')
+    if ($status.running -ne $false -or $status.state -ne 'not_running') {
+        throw 'The CLI did not report the daemon stopped after HTTP shutdown.'
+    }
+    $status = Invoke-SmokeCli 'start-after-http-shutdown' $startArgs
+    $replacement = Get-Content -LiteralPath $discovery -Raw | ConvertFrom-Json
+    if (!$status.running -or $replacement.pid -eq $daemon.Id -or !$replacement.web_urls[0]) {
+        throw 'The CLI did not start a replacement daemon after HTTP shutdown.'
+    }
+    if (!$IsWindows) {
+        $daemon = Get-Process -Id $replacement.pid -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and (Get-CanonicalPath $_.Path) -eq $daemonPath }
+        if (!$daemon) { throw 'The CLI did not launch the staged daemon after HTTP shutdown.' }
         /bin/kill -TERM $daemon.Id
         $deadline = [DateTime]::UtcNow.AddSeconds(35)
         while (((Test-Path -LiteralPath (Join-Path $homeDir 'daemon.json')) -or
@@ -214,7 +252,7 @@ try {
             throw 'SIGTERM did not complete daemon shutdown and clear discovery and socket files.'
         }
     }
-    "PASS: CLI started the staged daemon, queried the native local catalog, and loaded the SDK archive for $Rid." |
+    "PASS: CLI loaded the SDK archive for $Rid, queried the native local catalog, and recovered after HTTP shutdown." |
         Tee-Object -FilePath (Join-Path $results 'checkout-sdk-smoke.log')
 } finally {
     if ($daemonPath) {

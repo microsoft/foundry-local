@@ -72,7 +72,7 @@ internal static class ServerCommandTree
         };
         var idleTimeoutOption = new Option<int?>("--idle-timeout")
         {
-            Description = "Stop after this many inactive minutes. Omit or use 0 to keep the daemon running.",
+            Description = "Stop after this many minutes without CLI requests. Direct HTTP requests do not count. Use 0 to disable or omit to use configuration.",
             HelpName = "minutes",
         };
         command.Add(portOption);

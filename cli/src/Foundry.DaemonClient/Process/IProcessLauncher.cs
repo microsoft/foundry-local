@@ -26,7 +26,7 @@ public interface IProcessLauncher
     /// <param name="ct">Cancellation token (only honoured up to spawn).</param>
     /// <exception cref="Foundry.Core.Errors.DaemonUnreachableException">
     /// Thrown when the executable is missing (corrupt install) or the OS
-    /// refuses to spawn it. The hint guides the user to reinstall.
+    /// refuses to spawn it.
     /// </exception>
     int Launch(string executablePath, IReadOnlyList<string> arguments, CancellationToken ct);
 }
