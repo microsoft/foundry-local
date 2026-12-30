@@ -1,10 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-using Foundry.Core.Config;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Daemon.Ipc.Contracts;
-using Foundry.Core.Sdk.Dtos;
 using Foundry.DaemonClient.Gateway;
 using Foundry.DaemonClient.Progress;
 
@@ -20,19 +18,9 @@ namespace Foundry.DaemonClient.Sdk;
 /// </summary>
 internal static class DaemonReadyConnector
 {
-    internal static DaemonSpawnOptions? BuildSpawnOptions(IConfigResolver? config) =>
-        config is null
-            ? null
-            : new DaemonSpawnOptions(
-                Port: config.ResolveServerPortOverride(),
-                IdleTimeout: config.ResolveIdleTimeout(),
-                CacheDirectory: config.ResolveCacheDirectory(),
-                LogLevel: config.ResolveLogLevel());
-
     public static async Task<IIpcClient> AttachAsync(
         IFoundryDaemonGateway gateway,
         IDaemonStartupProgressReporter startupProgress,
-        DaemonSpawnOptions? spawnOptions,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(gateway);
@@ -43,7 +31,7 @@ internal static class DaemonReadyConnector
         if (client is null)
         {
             startupProgress.OnSpawnStarted();
-            client = await gateway.ConnectAsync(spawnOptions, cancellationToken).ConfigureAwait(false);
+            client = await gateway.ConnectAsync(cancellationToken).ConfigureAwait(false);
             spawned = true;
         }
         try

@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 using System.Text.Json;
-using Foundry.Core.Config;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Daemon.Ipc.Contracts;
 using Foundry.Core.Errors;
@@ -358,71 +357,10 @@ public class IpcModelCatalogServiceTests
         await Assert.ThrowsAsync<ArgumentException>(() => sut.GetAsync("   "));
     }
 
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task CatalogOperations_ConfigResolverWithoutPortOverride_OmitPortOnSpawn()
-    {
-        var client = new FakeIpcClient();
-        client.EnqueueResponse<EmptyArgs, DaemonWebUrlsResponse>(
-            (_, _) => new DaemonWebUrlsResponse(new[] { "http://127.0.0.1:6000" }));
-        IReadOnlyList<ModelListItem> models = new List<ModelListItem>();
-        client.EnqueueResponse<EmptyArgs, IReadOnlyList<ModelListItem>>((_, _) => models);
-        var gateway = new FakeFoundryDaemonGateway(client) { DaemonAvailable = false };
-        var sut = new IpcModelCatalogService(
-            gateway,
-            config: new TestConfigResolver(cacheDirectory: @"C:\Models"));
-
-        await sut.ListAsync();
-
-        Assert.Single(gateway.ConnectSpawnOptions);
-        Assert.Null(gateway.ConnectSpawnOptions[0]!.Port);
-        Assert.Equal(@"C:\Models", gateway.ConnectSpawnOptions[0]!.CacheDirectory);
-        Assert.Equal(FoundryConfig.DefaultLogLevel, gateway.ConnectSpawnOptions[0]!.LogLevel);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task CatalogOperations_ConfigResolverWithPortOverride_ForwardsPortOnSpawn()
-    {
-        var client = new FakeIpcClient();
-        client.EnqueueResponse<EmptyArgs, DaemonWebUrlsResponse>(
-            (_, _) => new DaemonWebUrlsResponse(new[] { "http://127.0.0.1:6500" }));
-        IReadOnlyList<ModelListItem> models = new List<ModelListItem>();
-        client.EnqueueResponse<EmptyArgs, IReadOnlyList<ModelListItem>>((_, _) => models);
-        var gateway = new FakeFoundryDaemonGateway(client) { DaemonAvailable = false };
-        var sut = new IpcModelCatalogService(gateway, config: new TestConfigResolver(portOverride: 6500));
-
-        await sut.ListAsync();
-
-        Assert.Single(gateway.ConnectSpawnOptions);
-        Assert.Equal(6500, gateway.ConnectSpawnOptions[0]!.Port);
-    }
-
     private sealed class TestProgress<T> : IProgress<T>
     {
         private readonly Action<T> _onReport;
         public TestProgress(Action<T> onReport) => _onReport = onReport;
         public void Report(T value) => _onReport(value);
-    }
-
-    private sealed class TestConfigResolver : IConfigResolver
-    {
-        private readonly int? _portOverride;
-        private readonly string? _cacheDirectory;
-
-        public TestConfigResolver(int? portOverride = null, string? cacheDirectory = null)
-        {
-            _portOverride = portOverride;
-            _cacheDirectory = cacheDirectory;
-        }
-
-        public int ResolveServerPort(int? cliOverride = null) => cliOverride ?? _portOverride ?? FoundryConfig.DefaultServerPort;
-        public int? ResolveServerPortOverride(int? cliOverride = null) => cliOverride ?? _portOverride;
-        public string? ResolveCacheDirectory(string? cliOverride = null) => cliOverride ?? _cacheDirectory;
-        public TimeSpan? ResolveIdleTimeout(int? cliOverrideMinutes = null) =>
-            cliOverrideMinutes is { } minutes ? TimeSpan.FromMinutes(minutes) : null;
-        public string ResolveLogLevel(string? cliOverride = null) => cliOverride ?? FoundryConfig.DefaultLogLevel;
-        public bool ResolveNoColor() => false;
-        public bool ResolveForceColor() => false;
     }
 }

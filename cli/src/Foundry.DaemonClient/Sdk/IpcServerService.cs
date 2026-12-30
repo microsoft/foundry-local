@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-using Foundry.Core.Config;
 using Foundry.Core.Daemon;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Daemon.Ipc.Contracts;
@@ -47,7 +46,6 @@ internal sealed class IpcServerService : IServerService
 {
     private readonly IFoundryDaemonGateway _gateway;
     private readonly IDaemonStartupProgressReporter _startupProgress;
-    private readonly IConfigResolver? _config;
     private readonly DaemonGatewayOptions _options;
     private readonly TimeProvider _time;
     private readonly Func<CancellationToken, Task<bool>> _discoveryFileExists;
@@ -56,7 +54,6 @@ internal sealed class IpcServerService : IServerService
     public IpcServerService(
         IFoundryDaemonGateway gateway,
         IDaemonStartupProgressReporter? startupProgress = null,
-        IConfigResolver? config = null,
         DaemonGatewayOptions? options = null,
         TimeProvider? timeProvider = null,
         Func<CancellationToken, Task<bool>>? discoveryFileExists = null,
@@ -65,7 +62,6 @@ internal sealed class IpcServerService : IServerService
         ArgumentNullException.ThrowIfNull(gateway);
         _gateway = gateway;
         _startupProgress = startupProgress ?? new NullDaemonStartupProgressReporter();
-        _config = config;
         _options = options ?? new DaemonGatewayOptions();
         _time = timeProvider ?? TimeProvider.System;
         _discoveryFileExists = discoveryFileExists ?? (async ct =>
@@ -85,9 +81,7 @@ internal sealed class IpcServerService : IServerService
         if (client is null)
         {
             _startupProgress.OnSpawnStarted();
-            client = await _gateway.ConnectAsync(
-                spawnOptions ?? DaemonReadyConnector.BuildSpawnOptions(_config),
-                cancellationToken).ConfigureAwait(false);
+            client = await _gateway.ConnectAsync(spawnOptions, cancellationToken).ConfigureAwait(false);
             spawned = true;
         }
 

@@ -20,7 +20,7 @@ public interface IFoundryDaemonGateway
     /// <summary>
     /// Returns a connected <see cref="IIpcClient"/> usable in any daemon
     /// state. If the daemon is not running, the gateway acquires the spawn
-    /// lock, starts <c>foundrylocald</c> detached, and polls
+    /// lock, starts <c>foundrylocald</c> detached with configured defaults, and polls
     /// try-connect until the IPC connect timeout elapses.
     /// </summary>
     /// <exception cref="Foundry.Core.Errors.DaemonProtocolVersionMismatchException">
@@ -36,7 +36,8 @@ public interface IFoundryDaemonGateway
     /// <summary>
     /// Same as <see cref="ConnectAsync(CancellationToken)"/>, but forwards the
     /// supplied <paramref name="spawnOptions"/> to the daemon binary when a
-    /// fresh spawn happens. Honoured only on the spawn path — if a daemon is
+    /// fresh spawn happens. A non-null set replaces configured defaults, so
+    /// an explicitly disabled idle timeout stays disabled. If a daemon is
     /// already listening (try-connect succeeds before the spawn step),
     /// <paramref name="spawnOptions"/> is ignored and the existing daemon's
     /// configuration is used as-is.

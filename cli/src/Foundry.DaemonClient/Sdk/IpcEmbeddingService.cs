@@ -21,7 +21,7 @@ internal sealed class IpcEmbeddingService(
     {
         EmbeddingValidation.ValidateInput(aliasOrId, input);
         await using var client = await DaemonReadyConnector.AttachAsync(
-            gateway, startupProgress, spawnOptions: null, cancellationToken).ConfigureAwait(false);
+            gateway, startupProgress, cancellationToken).ConfigureAwait(false);
         EmbeddingResult? result = null;
         await foreach (var frame in client.RequestStreamAsync(
             IpcOps.EmbeddingGenerate, new EmbeddingGenerateArgs(aliasOrId, input),
