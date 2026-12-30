@@ -64,6 +64,31 @@ void ValidateCatalogDefault(const char* key, const char* value, const char* opti
 
 }  // namespace
 
+void ValidateImageTaskRequest(const ChatCompletionRequest& request, const nlohmann::ordered_json& json,
+                              size_t request_item_count) {
+  if (request_item_count != 1) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Chat Completions JSON must be the only item for an image task");
+  }
+
+  if (request.messages.size() != 1 || (request.tools && !request.tools->empty())) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "An image task requires a single user message without tools");
+  }
+
+  if (request.n.value_or(1) != 1 || request.logprobs.value_or(false) || request.top_logprobs.value_or(0) != 0) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "An image task supports one completion without log probabilities");
+  }
+
+  const auto& message = json.at("messages").front();
+  if (const auto content = message.find("content"); content != message.end() && content->is_array()) {
+    for (const auto& part : *content) {
+      const auto type = part.is_object() ? part.value("type", "") : "";
+      if (type != "text" && type != "input_text" && type != "image_url") {
+        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "An image task accepts only image and task text input");
+      }
+    }
+  }
+}
+
 std::string GenerateCompletionId() {
   static thread_local std::mt19937 rng(std::random_device{}());
   std::uniform_int_distribution<uint32_t> dist(0, 0xFFFFFFFF);

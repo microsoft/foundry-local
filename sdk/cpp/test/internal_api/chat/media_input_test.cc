@@ -75,6 +75,32 @@ TEST(MediaInputTest, NoMediaProducesAnEmptyCollection) {
   EXPECT_TRUE(media.messages.empty());
 }
 
+TEST(MediaInputTest, ImageTaskPreservesPromptBytesAndIgnoresWhitespacePlaceholder) {
+  const std::string task = "<TASK>A dog on a couch.";
+  auto message = ImageMessage(task);
+  message->content.push_back(MessagePart::Own(std::make_unique<TextItem>(" ")));
+  std::vector<MessageItem> messages;
+  messages.push_back(std::move(*message));
+  EXPECT_EQ(GetImageTaskPrompt(messages, 1), task);
+
+  messages.emplace_back(FOUNDRY_LOCAL_ROLE_ASSISTANT, "A previous answer");
+  EXPECT_THROW(GetImageTaskPrompt(messages, 1), fl::Exception);
+}
+
+TEST(MediaInputTest, ImageTaskRejectsMissingAmbiguousOrTruncatedTextAndMultipleImages) {
+  std::vector<MessageItem> messages;
+  messages.push_back(std::move(*ImageMessage(" ")));
+  EXPECT_THROW(GetImageTaskPrompt(messages, 1), fl::Exception);
+
+  messages.front() = std::move(*ImageMessage("<TASK>"));
+  EXPECT_THROW(GetImageTaskPrompt(messages, 2), fl::Exception);
+  messages.front().content.push_back(MessagePart::Own(std::make_unique<TextItem>("Another task")));
+  EXPECT_THROW(GetImageTaskPrompt(messages, 1), fl::Exception);
+
+  messages.front() = std::move(*ImageMessage(std::string("<TASK>dog") + '\0' + " and cat"));
+  EXPECT_THROW(GetImageTaskPrompt(messages, 1), fl::Exception);
+}
+
 TEST(MediaInputTest, ImageAndAudioPartsAreCollectedWithTheirMessages) {
   Request request;
   request.AddOwnedItem(std::make_unique<MessageItem>(FOUNDRY_LOCAL_ROLE_SYSTEM, "Be terse."));

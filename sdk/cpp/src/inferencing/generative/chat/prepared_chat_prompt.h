@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,13 @@ class GenAIModelInstance;
 struct ImageItem;
 struct MessageItem;
 struct ToolCallContext;
+
+struct DecoderTokenBudget {
+  int input_tokens;
+  int reserved_tokens;
+
+  int InputOverhead() const { return input_tokens + reserved_tokens; }
+};
 
 /// Fully rendered and tokenized model input. Constructing this value performs no generation or conversation mutation.
 struct PreparedChatPrompt {
@@ -34,7 +42,10 @@ struct PreparedChatPrompt {
   std::vector<int32_t> token_ids;
   std::unique_ptr<OgaNamedTensors> media_tensors;
   int64_t prompt_token_count = 0;
+  std::optional<DecoderTokenBudget> decoder_budget;
   std::optional<HarmonyContinuation> harmony_continuation;
+
+  int64_t OutputCapacity(int context_limit) const;
 
   bool HasMedia() const noexcept {
     return media_tensors != nullptr;

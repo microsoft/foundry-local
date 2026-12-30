@@ -35,8 +35,7 @@ struct GenAIConfig {
     };
     std::optional<Decoder> decoder;
 
-    /// Returns true if the model type is multimodal (phi3v, whisper, parakeet_tdt, phi4mm, fara,
-    /// qwen2_5_vl, qwen3_vl, qwen3_5, gemma4, mistral3).
+    /// Returns true if the model type uses multimodal preprocessing.
     bool IsMultiModal() const;
   };
 
@@ -58,6 +57,8 @@ struct GenAIConfig {
   std::optional<Search> search;
   std::optional<Engine> engine;
   std::optional<int> hidden_size;  // embedding dimension from genai_config.json
+
+  bool IsFlorence2() const { return model && model->type == "florence2"; }
 
   /// Returns the first provider key from decoder.session_options.provider_options,
   /// or empty string if not found.

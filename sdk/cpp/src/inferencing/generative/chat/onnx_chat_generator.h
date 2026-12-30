@@ -43,6 +43,18 @@ TurnTermination ClassifyTurnTermination(bool cancelled,
                                         int max_length,
                                         bool done);
 
+// Tracks decoder output when a reserved terminal token is not part of the content budget.
+class ContentTokenAccounting {
+ public:
+  bool RecordToken(int32_t token, bool is_eos);
+  ChatTurnUsage GetUsage(int prompt_tokens, int max_output_tokens, int sequence_length, int max_length,
+                         bool done, bool cancelled) const;
+
+ private:
+  int content_tokens_ = 0;
+  std::optional<int32_t> eos_token_;
+};
+
 }  // namespace onnx_chat_generator_internal
 
 /// Resolve the reasoning boundary markers for a request: request/catalog overrides first, then the markers the loaded
@@ -155,8 +167,10 @@ class OnnxChatGenerator : public ChatGenerator {
                     std::unique_ptr<OgaTokenizerStream> stream,
                     GenAIModelInstance& model,
                     int prompt_token_count,
+                    int decoder_input_token_count,
                     int max_length,
                     int max_output_tokens,
+                    bool reserve_terminal_token,
                     ReasoningMarkers reasoning_markers,
                     bool prompt_opens_reasoning,
                     std::unique_ptr<OgaNamedTensors> named_tensors = nullptr);
@@ -176,6 +190,7 @@ class OnnxChatGenerator : public ChatGenerator {
   int turn_start_token_count_ = 0;
   int max_length_ = 0;
   int max_output_tokens_ = 0;
+  std::optional<onnx_chat_generator_internal::ContentTokenAccounting> content_accounting_;
   // Kept so each appended turn can be re-probed for a template-opened reasoning block.
   ReasoningMarkers reasoning_markers_;
   bool prompt_opens_reasoning_ = false;

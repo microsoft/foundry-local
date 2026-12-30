@@ -9,6 +9,7 @@
 
 #include "inferencing/generative/openresponses/response_chain.h"
 #include "inferencing/generative/openresponses/response_store.h"
+#include "inferencing/model_load_manager.h"
 
 #include <cstdint>
 #include <memory>
@@ -21,7 +22,6 @@ struct ServiceContext;
 struct Request;
 class ChatSession;
 class Model;
-class GenAIModelInstance;
 class ActionTracker;
 
 namespace responses {
@@ -60,10 +60,10 @@ class ResponsesHandler : public HttpRequestHandler {
                                                             Request& prepared_request,
                                                             std::vector<fl::ToolDefinition>& tool_definitions);
 
-  /// Look up model in catalog and verify it's loaded. Sets output pointers.
+  /// Look up the catalog model and pin the loaded runtime until a session can own it.
   /// Returns an error response on failure, nullptr on success.
   std::shared_ptr<OutgoingResponse> ResolveModel(const std::string& model_name,
-                                                 Model*& model, GenAIModelInstance*& loaded);
+                                                 Model*& model, ModelLoadManager::SessionModelReference& loaded);
 
   /// Open the store lease for this request, validating the conversation named by `previous_response_id` against the
   /// model that will run it. Returns an error response when the chain is gone or belongs to another model.

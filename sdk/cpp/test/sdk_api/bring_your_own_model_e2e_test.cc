@@ -5,6 +5,10 @@
 #include <foundry_local/foundry_local_cpp.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
+#include <httplib.h>
+#include <sstream>
+#endif
 
 #include "internal_api/test_model_cache.h"
 #include "utils/temp_path.h"
@@ -316,6 +320,201 @@ TEST(ByomE2eTest, RegisterModelPreservesAssetsAndRunsChatInference) {
   ASSERT_TRUE(index.contains("models"));
   ASSERT_TRUE(index["models"].is_array());
   EXPECT_TRUE(index["models"].empty());
+}
+
+TEST(ByomE2eTest, IndependentImageTasksPreserveOutputAndUsageAcrossSurfaces) {
+  using namespace foundry_local;
+
+  const auto model_path = fl::test::SafeGetEnv("FOUNDRY_LOCAL_IMAGE_TASK_TEST_MODEL_PATH");
+  const auto image_path = fl::test::SafeGetEnv("FOUNDRY_LOCAL_IMAGE_TASK_TEST_IMAGE_PATH");
+  const auto task = fl::test::SafeGetEnv("FOUNDRY_LOCAL_IMAGE_TASK_TEST_PROMPT");
+  const auto expected_marker = fl::test::SafeGetEnv("FOUNDRY_LOCAL_IMAGE_TASK_TEST_OUTPUT_MARKER");
+  if (model_path.empty() || image_path.empty() || task.empty() || expected_marker.empty()) {
+    GTEST_SKIP() << "Set FOUNDRY_LOCAL_IMAGE_TASK_TEST_{MODEL_PATH,IMAGE_PATH,PROMPT,OUTPUT_MARKER} "
+                    "to an independent image task export, a JPEG, and a prompt and expected marker for that image.";
+  }
+
+  auto root = fl::test::TempPath::CreateTempDir("fl_image_task_e2e_");
+  Configuration config("foundry_local_image_task_test");
+  config.SetAppDataDir((root.path() / "appdata").string()).SetModelCacheDir((root.path() / "models").string());
+#ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
+  config.AddWebServiceEndpoint("http://127.0.0.1:0");
+#endif
+  Manager manager(std::move(config));
+  const auto ep = fl::test::SafeGetEnv("FOUNDRY_LOCAL_IMAGE_TASK_TEST_EP");
+  if (!ep.empty()) {
+    manager.DownloadAndRegisterEps({ep});
+  }
+  auto& catalog = manager.GetCatalog(FOUNDRY_LOCAL_CATALOG_LOCAL);
+  ModelInfo metadata;
+  metadata.SetStringProperty(FOUNDRY_LOCAL_MODEL_PROP_TASK_STR, "vision-language-chat");
+  const auto model_dir = fs::canonical(model_path).string();
+  constexpr auto model_id = "image-task-test:1";
+  LocalRegistrationGuard registered(catalog, catalog.RegisterModel(model_dir, model_id, metadata), model_id);
+  registered.model().Load();
+
+  std::ifstream image(image_path, std::ios::binary);
+  const std::vector<uint8_t> image_bytes{std::istreambuf_iterator<char>(image), std::istreambuf_iterator<char>()};
+  ASSERT_FALSE(image_bytes.empty());
+
+  const auto make_request = [&](int limit, RequestOptions options = {}) {
+    std::vector<Item> parts;
+    parts.push_back(Item::Text(task));
+    parts.push_back(Item::ImageFromData("jpeg", image_bytes.data(), image_bytes.size()));
+    Request request{MessageItem(FOUNDRY_LOCAL_ROLE_USER, std::move(parts))};
+    options.search.max_output_tokens = limit;
+    request.SetOptions(options);
+    return request;
+  };
+
+  ChatSession session(registered.model());
+  // Compare a short prefix to avoid amplifying numerical differences between runs.
+  constexpr int comparison_limit = 32;
+  auto task_request = make_request(comparison_limit);
+  const auto preflight = session.CaptureRequestPreflight(task_request).Execute();
+  EXPECT_TRUE(preflight.fits);
+  EXPECT_EQ(preflight.output_reserve_tokens, comparison_limit);
+  const auto response = session.ProcessRequest(task_request);
+  const auto output = CollectResponseText(response);
+  EXPECT_NE(output.find(expected_marker), std::string::npos) << output;
+  EXPECT_EQ(preflight.prompt_tokens, response.GetUsage().prompt_tokens);
+
+  std::string streamed;
+  session.SetStreamingCallback([&](Item item) {
+    if (item.GetType() == FOUNDRY_LOCAL_ITEM_TEXT) {
+      streamed += item.GetText().text;
+    }
+    return 0;
+  });
+  const auto streamed_response = session.ProcessRequest(task_request);
+  session.SetStreamingCallback(nullptr);
+  EXPECT_EQ(streamed, output);
+  EXPECT_EQ(streamed_response.GetFinishReason(), response.GetFinishReason());
+
+  const auto limited = session.ProcessRequest(make_request(1));
+  EXPECT_EQ(limited.GetFinishReason(), FOUNDRY_LOCAL_FINISH_LENGTH);
+  EXPECT_EQ(limited.GetUsage().completion_tokens, 1);
+  EXPECT_THROW(session.ProcessRequest(Request{UserMessage(task)}), Error);
+
+  for (const bool frequency : {true, false}) {
+    RequestOptions options;
+    (frequency ? options.search.frequency_penalty : options.search.presence_penalty) = 0.5f;
+    auto request = make_request(1, std::move(options));
+    EXPECT_THROW(session.CaptureRequestPreflight(request).Execute(), Error);
+    EXPECT_THROW(session.ProcessRequest(request), Error);
+  }
+
+  const int capacity = static_cast<int>(preflight.context_limit_tokens - preflight.prompt_tokens);
+  auto exact = make_request(capacity);
+  const auto exact_budget = session.CaptureRequestPreflight(exact).Execute();
+  EXPECT_TRUE(exact_budget.fits);
+  EXPECT_EQ(exact_budget.required_tokens, exact_budget.context_limit_tokens);
+
+  auto overflow = make_request(capacity + 1);
+  const auto overflow_budget = session.CaptureRequestPreflight(overflow).Execute();
+  EXPECT_FALSE(overflow_budget.fits);
+  EXPECT_EQ(overflow_budget.deficit_tokens, 1);
+  EXPECT_THROW(session.ProcessRequest(overflow), Error);
+
+  const std::string image_url = "data:image/png;base64,"
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+  nlohmann::json body = {
+      {"model", model_id},
+      {"messages", nlohmann::json::array({{{"role", "user"}, {"content", nlohmann::json::array({
+          {{"type", "text"}, {"text", task}},
+          {{"type", "image_url"}, {"image_url", {{"url", image_url}}}},
+      })}}})},
+      {"max_completion_tokens", 1},
+  };
+  const auto run_json = [&] {
+    Request request;
+    request.AddItem(Item::Text(body.dump(), FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON));
+    return session.ProcessRequest(request);
+  };
+  const auto json_response = nlohmann::json::parse(CollectResponseText(run_json()));
+  EXPECT_EQ(json_response["choices"][0]["finish_reason"], "length");
+  EXPECT_EQ(json_response["usage"]["completion_tokens"], 1);
+
+#ifdef FOUNDRY_LOCAL_HAS_WEB_SERVICE
+  manager.StartWebService();
+  const auto endpoints = manager.GetWebServiceEndpoints();
+  ASSERT_FALSE(endpoints.empty());
+  httplib::Client client(endpoints.front());
+  client.set_read_timeout(120, 0);
+  constexpr auto route = "/catalogs/local/v1/chat/completions";
+  const std::string jpeg(image_bytes.begin(), image_bytes.end());
+  const auto jpeg_url = "data:image/jpeg;base64," + httplib::detail::base64_encode(jpeg);
+  body["messages"][0]["content"][1]["image_url"]["url"] = jpeg_url;
+  body["max_completion_tokens"] = comparison_limit;
+
+  const auto complete = client.Post(route, body.dump(), "application/json");
+  ASSERT_TRUE(complete);
+  ASSERT_EQ(complete->status, 200) << complete->body;
+  const auto expected = nlohmann::json::parse(complete->body);
+  EXPECT_EQ(expected["choices"][0]["message"]["content"], output);
+
+  body["stream"] = true;
+  body["stream_options"] = {{"include_usage", true}};
+  const auto stream = client.Post(route, body.dump(), "application/json");
+  ASSERT_TRUE(stream);
+  ASSERT_EQ(stream->status, 200) << stream->body;
+  std::istringstream events(stream->body);
+  std::string streamed_text;
+  nlohmann::json finish;
+  nlohmann::json usage;
+  bool done = false;
+  for (std::string line; std::getline(events, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.compare(0, 6, "data: ") != 0) continue;
+    if (line == "data: [DONE]") {
+      done = true;
+      break;
+    }
+
+    const auto event = nlohmann::json::parse(line.substr(6));
+    ASSERT_FALSE(event.contains("error")) << event;
+    for (const auto& choice : event.at("choices")) {
+      if (const auto text = choice.at("delta").find("content"); text != choice.at("delta").end() && text->is_string()) {
+        streamed_text += text->get<std::string>();
+      }
+      if (!choice.at("finish_reason").is_null()) finish = choice.at("finish_reason");
+    }
+    if (event.contains("usage") && event["usage"].is_object()) usage = event["usage"];
+  }
+  EXPECT_TRUE(done);
+  EXPECT_EQ(streamed_text, output);
+  EXPECT_EQ(finish, expected["choices"][0]["finish_reason"]);
+  EXPECT_EQ(usage, expected["usage"]);
+
+  constexpr auto responses_route = "/catalogs/local/v1/responses";
+  nlohmann::json response_request = {
+      {"model", body["model"]},
+      {"input", nlohmann::json::array({{{"role", "user"}, {"content", nlohmann::json::array({
+          {{"type", "input_text"}, {"text", task}},
+          {{"type", "input_image"}, {"image_url", jpeg_url}},
+      })}}})},
+      {"max_output_tokens", 16},
+      {"store", true},
+  };
+  const auto parent = client.Post(responses_route, response_request.dump(), "application/json");
+  ASSERT_TRUE(parent);
+  ASSERT_EQ(parent->status, 200) << parent->body;
+  const auto parent_id = nlohmann::json::parse(parent->body).at("id").get<std::string>();
+  response_request["previous_response_id"] = parent_id;
+  const auto expect_rejected_continuation = [&] {
+    const auto continuation = client.Post(responses_route, response_request.dump(), "application/json");
+    ASSERT_TRUE(continuation);
+    EXPECT_EQ(continuation->status, 400) << continuation->body;
+    EXPECT_NE(continuation->body.find("This model does not support previous_response_id"), std::string::npos)
+        << continuation->body;
+  };
+  expect_rejected_continuation();
+  const auto removed = client.Delete(std::string(responses_route) + "/" + parent_id);
+  ASSERT_TRUE(removed);
+  ASSERT_EQ(removed->status, 200) << removed->body;
+  expect_rejected_continuation();
+  manager.StopWebService();
+#endif
 }
 
 TEST(ByomE2eTest, RegistrationsPersistAcrossManagerRecreation) {

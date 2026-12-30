@@ -542,6 +542,11 @@ target_link_libraries(cache_only_tests
 
 add_dependencies(cache_only_tests foundry_local)
 
+if(FOUNDRY_LOCAL_BUILD_SERVICE)
+    target_compile_definitions(cache_only_tests PRIVATE FOUNDRY_LOCAL_HAS_WEB_SERVICE=1)
+    target_link_libraries(cache_only_tests PRIVATE ${FOUNDRY_LOCAL_HTTPLIB_LIBS})
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(cache_only_tests PRIVATE -Wl,--disable-new-dtags)
 endif()

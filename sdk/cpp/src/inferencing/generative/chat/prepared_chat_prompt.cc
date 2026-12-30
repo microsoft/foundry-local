@@ -4,6 +4,7 @@
 #include "inferencing/generative/chat/prepared_chat_prompt.h"
 
 #include "exception.h"
+#include "inferencing/generative/chat/media_input.h"
 #include "inferencing/generative/chat/onnx_chat_generator.h"
 #include "inferencing/generative/genai_model_instance.h"
 #include "inferencing/generative/toolcalling/tool_call_context.h"
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <unordered_map>
 
 namespace fl {
@@ -24,6 +26,11 @@ PreparedChatPrompt::PreparedChatPrompt() = default;
 PreparedChatPrompt::~PreparedChatPrompt() = default;
 PreparedChatPrompt::PreparedChatPrompt(PreparedChatPrompt&&) noexcept = default;
 PreparedChatPrompt& PreparedChatPrompt::operator=(PreparedChatPrompt&&) noexcept = default;
+
+int64_t PreparedChatPrompt::OutputCapacity(int context_limit) const {
+  const int64_t input_overhead = decoder_budget ? decoder_budget->InputOverhead() : prompt_token_count;
+  return context_limit - input_overhead;
+}
 
 PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessages& messages,
                                          GenAIModelInstance& model,
@@ -257,11 +264,16 @@ PreparedChatPrompt PrepareMediaChatPrompt(const std::vector<MessageItem>& messag
   }
 
   PreparedChatPrompt prepared;
-  const auto messages_json = OnnxChatGenerator::TransformMessagesForMedia(messages);
-  const char* tools = tool_ctx.tools_json.empty() ? nullptr : tool_ctx.tools_json.c_str();
-  const char* kwargs = tool_ctx.template_kwargs_json.empty() ? nullptr : tool_ctx.template_kwargs_json.c_str();
-  prepared.prompt =
-      model.GetPreprocessor().ApplyChatTemplateWithOptions(messages_json.c_str(), tools, kwargs, true);
+  const bool florence = model.GetGenAIConfig().IsFlorence2();
+  if (florence) {
+    prepared.prompt = GetImageTaskPrompt(messages, images.size());
+  } else {
+    const auto messages_json = OnnxChatGenerator::TransformMessagesForMedia(messages);
+    const char* tools = tool_ctx.tools_json.empty() ? nullptr : tool_ctx.tools_json.c_str();
+    const char* kwargs = tool_ctx.template_kwargs_json.empty() ? nullptr : tool_ctx.template_kwargs_json.c_str();
+    prepared.prompt =
+        model.GetPreprocessor().ApplyChatTemplateWithOptions(messages_json.c_str(), tools, kwargs, true);
+  }
 
   std::unique_ptr<OgaImages> oga_images;
   std::vector<std::vector<uint8_t>> image_bytes;
@@ -304,8 +316,13 @@ PreparedChatPrompt PrepareMediaChatPrompt(const std::vector<MessageItem>& messag
     oga_audios = OgaAudios::Load(buffers.data(), sizes.data(), buffers.size());
   }
 
-  prepared.media_tensors =
-      model.GetPreprocessor().ProcessMedia(prepared.prompt.c_str(), oga_images.get(), oga_audios.get());
+  try {
+    prepared.media_tensors =
+        model.GetPreprocessor().ProcessMedia(prepared.prompt.c_str(), oga_images.get(), oga_audios.get());
+  } catch (const std::runtime_error& e) {
+    if (!florence) throw;
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "invalid Florence-2 input: ", e.what());
+  }
   const auto input_ids = prepared.media_tensors->Get("input_ids");
   const auto shape = input_ids->Shape();
   if (shape.empty() || shape.back() <= 0) {
@@ -313,6 +330,24 @@ PreparedChatPrompt PrepareMediaChatPrompt(const std::vector<MessageItem>& messag
   }
 
   prepared.prompt_token_count = shape.back();
+  if (florence) {
+    const auto source_shape = prepared.media_tensors->Get("encoder_input_ids")->Shape();
+    const auto image_tokens = prepared.media_tensors->Get("num_image_tokens");
+    if (shape != std::vector<int64_t>{1, 2} || source_shape.size() != 2 || source_shape[0] != 1 ||
+        source_shape[1] <= 0 || image_tokens->Shape() != std::vector<int64_t>{1} ||
+        image_tokens->Type() != OgaElementType_int64) {
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "Florence-2 processor returned invalid token tensors");
+    }
+
+    const auto image_count = *static_cast<const int64_t*>(image_tokens->Data());
+    if (image_count <= 0 || source_shape[1] > (std::numeric_limits<int>::max)() - image_count) {
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "Florence-2 processor returned invalid encoder token count");
+    }
+
+    // The decoder starts with its own seed and reserves a final position for forced EOS.
+    prepared.decoder_budget = DecoderTokenBudget{.input_tokens = static_cast<int>(shape.back()), .reserved_tokens = 1};
+    prepared.prompt_token_count = source_shape[1] + image_count;
+  }
   return prepared;
 }
 

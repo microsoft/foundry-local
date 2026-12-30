@@ -7,6 +7,7 @@
 #include "contracts/tool_definitions.h"
 #include "contracts/chat_completions_converter.h"
 #include "inferencing/execution_provider.h"
+#include "inferencing/generative/chat/independent_image_task.h"
 #include "inferencing/generative/chat/media_input.h"
 #include "inferencing/generative/chat/onnx_chat_engine.h"
 #include "inferencing/generative/chat/onnx_chat_generator.h"
@@ -1649,6 +1650,7 @@ struct PreparedChatRequest {
   std::string json_model_name;
   std::optional<uint64_t> json_message_count{0};
   bool json_passthrough = false;
+  ChatTurnMode turn_mode = ChatTurnMode::kConversational;
 };
 
 namespace {
@@ -1670,6 +1672,15 @@ std::unique_ptr<PreparedChatRequest> PrepareChatRequest(
     ILogger& logger,
     const ChatMessagePreparer& message_preparer) {
   auto prepared = std::make_unique<PreparedChatRequest>();
+  prepared->turn_mode = model.GetChatTurnMode();
+  const bool independent_image_task = prepared->turn_mode == ChatTurnMode::kIndependentImageTask;
+  const auto prepare_image_task = [&](const Request& input, const KeyValuePairs& options,
+                                      const std::vector<ToolDefinition>& tools) {
+    auto task = PrepareIndependentImageTask(input, options, tools, model);
+    prepared->prompt = std::move(task.prompt);
+    prepared->options = std::move(task.options);
+    prepared->messages.emplace(chat_internal::PrepareChatMessages({}, false));
+  };
 
   for (const auto* item : request.items) {
     if (item->type != FOUNDRY_LOCAL_ITEM_TEXT) {
@@ -1711,6 +1722,9 @@ std::unique_ptr<PreparedChatRequest> PrepareChatRequest(
     prepared->json_message_count = TelemetryInternal::CountParsedJsonMessages(request_json);
     chat_completions::ApplyCatalogDefaults(chat_request, model_info.model_settings);
     prepared->json_model_name = chat_request.model;
+    if (independent_image_task) {
+      chat_completions::ValidateImageTaskRequest(chat_request, request_json, request.items.size());
+    }
 
     Request internal_request;
     internal_request.forced_tool_choice = request.forced_tool_choice;
@@ -1755,6 +1769,12 @@ std::unique_ptr<PreparedChatRequest> PrepareChatRequest(
     }
 
     const auto effective_kvp = MergeKeyValuePairs(base_session_options, internal_request.options);
+    if (independent_image_task) {
+      prepare_image_task(internal_request, effective_kvp, request_definitions);
+      prepared->json_passthrough = true;
+      return prepared;
+    }
+
     auto media = CollectMediaInput(internal_request);
     const bool media_turn = !media.Empty();
     if (media_turn) {
@@ -1787,6 +1807,11 @@ std::unique_ptr<PreparedChatRequest> PrepareChatRequest(
 
   auto effective_kvp = MergeKeyValuePairs(base_session_options, request.options);
   chat_completions::ApplyCatalogDefaults(effective_kvp, model_info.model_settings);
+  if (independent_image_task) {
+    prepare_image_task(request, effective_kvp, tool_definitions);
+    return prepared;
+  }
+
   auto media = CollectMediaInput(request);
   const bool media_turn = !media.Empty();
   if (media_turn) {
@@ -1884,7 +1909,9 @@ class ChatRequestPreflightOperation final : public Session::RequestPreflightOper
     request_.reset();
     auto prepared = PrepareChatRequest(request, transcript_, base_session_options_,
                                        tool_definitions_, model_info_, model_, logger_, message_preparer_);
-    auto context_limit = static_cast<int64_t>(GetModelMaxContextLength(model_.GetGenAIConfig()));
+    const auto prompt_tokens = prepared->prompt.prompt_token_count;
+    const auto model_context_limit = GetModelMaxContextLength(model_.GetGenAIConfig());
+    auto context_limit = prompt_tokens + prepared->prompt.OutputCapacity(model_context_limit);
     if (prepared->backend_kind == ChatBackendKind::kEngine && !prepared->prompt.HasMedia()) {
       const auto* engine = model_.GetChatEngine();
       if (!engine) {
@@ -1898,8 +1925,8 @@ class ChatRequestPreflightOperation final : public Session::RequestPreflightOper
 
     const auto output_reserve =
         ResolveOutputReserve(prepared->options, prepared->backend_kind, prepared->prompt.HasMedia(),
-                             prepared->prompt.prompt_token_count, context_limit);
-    return ComputeRequestBudget(prepared->prompt.prompt_token_count, output_reserve, context_limit);
+                             prompt_tokens, context_limit);
+    return ComputeRequestBudget(prompt_tokens, output_reserve, context_limit);
   }
 
  private:
@@ -2518,8 +2545,9 @@ void ChatSession::ProcessRequestImpl(const Request& request, Response& response)
     return;
   }
 
-  transcript_.CommitTurn(std::move(inputs), std::move(assistant_message),
-                         {pre_turn_token_count, total_tokens});
+  if (prepared->turn_mode == ChatTurnMode::kConversational) {
+    transcript_.CommitTurn(std::move(inputs), std::move(assistant_message), {pre_turn_token_count, total_tokens});
+  }
   turn_committed = true;
 
   if (discard_after_success || media_turn || generated_tool_calls || turn_guard.TurnEnded()) {

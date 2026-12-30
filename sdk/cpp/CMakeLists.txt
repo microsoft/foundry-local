@@ -304,6 +304,7 @@ set(FOUNDRY_LOCAL_SOURCES
     src/inferencing/generative/chat/chat_transcript.cc
     src/inferencing/generative/chat/media_input.cc
     src/inferencing/generative/chat/prepared_chat_prompt.cc
+    src/inferencing/generative/chat/independent_image_task.cc
     src/configuration.cc
     src/download/blob_download_state.cc
     src/download/blob_downloader.cc

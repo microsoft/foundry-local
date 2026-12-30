@@ -27,6 +27,10 @@ void ApplyCatalogDefaults(ChatCompletionRequest& req, const KeyValuePairs& model
 /// Apply the same catalog defaults to unset typed-session options, using canonical inference option names.
 void ApplyCatalogDefaults(KeyValuePairs& options, const KeyValuePairs& model_settings);
 
+/// Validate the wire fields an independent image task accepts, before conversion can discard them.
+void ValidateImageTaskRequest(const ChatCompletionRequest& request, const nlohmann::ordered_json& json,
+                              size_t request_item_count);
+
 /// Map flFinishReason to OpenAI finish_reason string ("stop", "length", "tool_calls").
 std::string MapFinishReason(flFinishReason reason);
 

@@ -53,6 +53,28 @@ TurnTermination ClassifyTurnTermination(bool cancelled,
   return {};
 }
 
+bool ContentTokenAccounting::RecordToken(int32_t token, bool is_eos) {
+  if (is_eos) {
+    eos_token_ = token;
+    return false;
+  }
+
+  eos_token_.reset();
+  ++content_tokens_;
+  return true;
+}
+
+ChatTurnUsage ContentTokenAccounting::GetUsage(int prompt_tokens, int max_output_tokens, int sequence_length,
+                                              int max_length, bool done, bool cancelled) const {
+  const auto eos_token = cancelled ? std::nullopt : eos_token_;
+  // An EOS in the reserved slot after the content cap is forced, not a natural stop.
+  const bool natural_eos = eos_token.has_value() && content_tokens_ < max_output_tokens;
+  const auto termination = ClassifyTurnTermination(cancelled, natural_eos,
+                                                   content_tokens_, max_output_tokens, sequence_length,
+                                                   max_length, done);
+  return {prompt_tokens, content_tokens_, termination.finish_reason, termination.cause, 0, eos_token};
+}
+
 }  // namespace onnx_chat_generator_internal
 
 ReasoningMarkers ResolveReasoningMarkers(const ToolCallContext& tool_ctx, GenAIModelInstance& model) {
@@ -85,8 +107,10 @@ OnnxChatGenerator::OnnxChatGenerator(std::unique_ptr<OgaGeneratorParams> gen_par
                                      std::unique_ptr<OgaTokenizerStream> stream,
                                      GenAIModelInstance& model,
                                      int prompt_token_count,
+                                     int decoder_input_token_count,
                                      int max_length,
                                      int max_output_tokens,
+                                     bool reserve_terminal_token,
                                      ReasoningMarkers reasoning_markers,
                                      bool prompt_opens_reasoning,
                                      std::unique_ptr<OgaNamedTensors> named_tensors)
@@ -96,11 +120,13 @@ OnnxChatGenerator::OnnxChatGenerator(std::unique_ptr<OgaGeneratorParams> gen_par
       named_tensors_(std::move(named_tensors)),
       model_(model),
       prompt_token_count_(prompt_token_count),
-      turn_start_token_count_(prompt_token_count),
+      turn_start_token_count_(decoder_input_token_count),
       max_length_(max_length),
       max_output_tokens_(max_output_tokens),
       reasoning_markers_(std::move(reasoning_markers)),
-      prompt_opens_reasoning_(prompt_opens_reasoning) {}
+      prompt_opens_reasoning_(prompt_opens_reasoning) {
+  if (reserve_terminal_token) content_accounting_.emplace();
+}
 
 // ---------------------------------------------------------------------------
 // ChatGenerator interface
@@ -132,7 +158,14 @@ void OnnxChatGenerator::GenerateNextToken() {
     const auto next_tokens = generator_->GetNextTokens();
     if (!next_tokens.empty()) {
       current_token_ = next_tokens[0];
-      last_generated_token_ = current_token_;
+      if (content_accounting_) {
+        const auto& eos = model_.GetPreprocessor().GetEosTokenIds();
+        if (!content_accounting_->RecordToken(*current_token_, std::ranges::find(eos, *current_token_) != eos.end())) {
+          current_token_.reset();
+        }
+      } else {
+        last_generated_token_ = current_token_;
+      }
     }
   } catch (const std::runtime_error& e) {
     // If cancelled while generating, the OGA engine throws when the session is terminated.
@@ -193,6 +226,11 @@ int OnnxChatGenerator::PromptTokenCount() const {
 
 std::optional<ChatTurnUsage> OnnxChatGenerator::GetTurnUsage() const {
   const int token_count = TokenCount();
+  if (content_accounting_) {
+    return content_accounting_->GetUsage(prompt_token_count_, max_output_tokens_, token_count, max_length_,
+                                         IsDone(), cancelled_);
+  }
+
   const int generated_tokens = token_count - turn_start_token_count_;
   bool eos_matched = false;
   if (!cancelled_ && last_generated_token_.has_value()) {
@@ -308,6 +346,7 @@ void OnnxChatGenerator::RewindTo(int token_count) {
 void OnnxChatGenerator::ResetTurnState() {
   current_token_.reset();
   last_generated_token_.reset();
+  if (content_accounting_) content_accounting_.emplace();
 }
 
 // ---------------------------------------------------------------------------
@@ -412,14 +451,16 @@ std::unique_ptr<OnnxChatGenerator> OnnxChatGenerator::CreatePrepared(
     const ToolCallContext& tool_ctx,
     bool use_full_context) {
   const int input_token_count = static_cast<int>(prepared.prompt_token_count);
+  const bool florence = model.GetGenAIConfig().IsFlorence2();
+  const auto decoder_budget = prepared.decoder_budget.value_or(DecoderTokenBudget{input_token_count, 0});
   auto gen_params = OgaGeneratorParams::Create(model.GetOgaModel());
   const int default_max_output_tokens = GetDefaultMaxOutputTokens(prepared.HasMedia());
-  const int max_length =
-      ApplySearchOptions(options, input_token_count, model.GetGenAIConfig(), *gen_params, model.EP(),
-                         use_full_context, default_max_output_tokens);
   const int max_output_tokens = ResolveMaxOutputTokens(options, default_max_output_tokens);
+  const int max_length =
+      ApplySearchOptions(options, decoder_budget.InputOverhead(), model.GetGenAIConfig(), *gen_params,
+                         model.EP(), use_full_context && !prepared.decoder_budget, default_max_output_tokens);
 
-  auto reasoning_markers = ResolveReasoningMarkers(tool_ctx, model);
+  auto reasoning_markers = florence ? ReasoningMarkers{} : ResolveReasoningMarkers(tool_ctx, model);
   const bool prompt_opens_reasoning =
       fl::PromptOpensReasoning(prepared.token_ids, reasoning_markers, prepared.prompt);
   ApplyGuidanceOptions(tool_ctx, prompt_opens_reasoning, *gen_params);
@@ -438,11 +479,13 @@ std::unique_ptr<OnnxChatGenerator> OnnxChatGenerator::CreatePrepared(
     FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, std::string("failed to create generator: ") + e.what());
   }
 
-  auto stream = model.GetPreprocessor().CreateTokenizerStream();
+  auto& preprocessor = model.GetPreprocessor();
+  auto stream = florence ? preprocessor.CreateMediaTokenizerStream() : preprocessor.CreateTokenizerStream();
   return std::unique_ptr<OnnxChatGenerator>(
       new OnnxChatGenerator(std::move(gen_params), std::move(generator), std::move(stream), model,
-                            input_token_count, max_length, max_output_tokens, std::move(reasoning_markers),
-                            prompt_opens_reasoning, std::move(prepared.media_tensors)));
+                            input_token_count, decoder_budget.input_tokens, max_length, max_output_tokens,
+                            decoder_budget.reserved_tokens > 0,
+                            std::move(reasoning_markers), prompt_opens_reasoning, std::move(prepared.media_tensors)));
 }
 
 }  // namespace fl

@@ -123,6 +123,15 @@ std::unique_ptr<OgaTokenizerStream> Preprocessor::CreateSpecialTokenizerStream()
   return OgaTokenizerStream::Create(*tokenizer_with_special_);
 }
 
+std::unique_ptr<OgaTokenizerStream> Preprocessor::CreateMediaTokenizerStream() {
+  if (!multimodal_processor_) {
+    FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "multimodal processor is null");
+  }
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  return OgaTokenizerStream::Create(*multimodal_processor_);
+}
+
 const std::vector<int32_t>& Preprocessor::GetEosTokenIds() {
   std::call_once(eos_token_ids_init_flag_, [this]() {
     auto ids = tokenizer_->GetEosTokenIds();
