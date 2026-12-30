@@ -176,7 +176,11 @@ public class IpcServerTests
             identity.IsSystem ? WellKnownSidType.LocalServiceSid : WellKnownSidType.LocalSystemSid, null);
         var dispatcher = new IpcDispatcher(new StubStateProvider());
         var dispatchCount = 0;
-        dispatcher.SetActivityCallback(() => Interlocked.Increment(ref dispatchCount));
+        dispatcher.RegisterHandler(IpcOps.DaemonStatus, (_, _, _) =>
+        {
+            Interlocked.Increment(ref dispatchCount);
+            return Task.CompletedTask;
+        });
         var peerWasIdentified = false;
         var handler = new IpcConnectionHandler(listener, ownsStream: true, dispatcher, "daemon-1.0",
             authenticatePeer: () =>
