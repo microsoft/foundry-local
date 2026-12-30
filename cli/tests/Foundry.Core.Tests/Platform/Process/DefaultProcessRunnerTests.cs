@@ -86,6 +86,113 @@ public class DefaultProcessRunnerTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task OutputDrain_Dispose_CompletesReadsBeforeWriterIsReleased()
+    {
+        var directory = Directory.CreateTempSubdirectory("foundry-held-");
+        var start = new System.Diagnostics.ProcessStartInfo
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        start.Environment["PIPE_DIR"] = directory.FullName;
+        // Both pipes stay open until the test signals release. The watchdog
+        // bounds a failing test and deliberately does not acknowledge release.
+        if (OperatingSystem.IsWindows())
+        {
+            start.FileName = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+            start.ArgumentList.Add("-NoProfile");
+            start.ArgumentList.Add("-NonInteractive");
+            start.ArgumentList.Add("-Command");
+            start.ArgumentList.Add("""
+                $child = New-Object System.Diagnostics.ProcessStartInfo
+                $child.FileName = Join-Path $PSHOME 'powershell.exe'
+                $child.UseShellExecute = $false
+                $child.RedirectStandardInput = $true
+                $child.Arguments = '-NoProfile -NonInteractive -Command ' +
+                    'New-Item $env:PIPE_DIR\ready -ItemType Directory | Out-Null; ' +
+                    'for ($i=0; $i -lt 150; $i++) { ' +
+                    'if (!$sent -and (Test-Path $env:PIPE_DIR\probe)) { ' +
+                    '[Console]::Out.Write([char]88); [Console]::Error.Write([char]89); ' +
+                    'New-Item $env:PIPE_DIR\sent -ItemType Directory | Out-Null; $sent=$true }; ' +
+                    'if (Test-Path $env:PIPE_DIR\release) { New-Item $env:PIPE_DIR\released -ItemType Directory | Out-Null; exit }; ' +
+                    'Start-Sleep -Milliseconds 100 }'
+                [System.Diagnostics.Process]::Start($child).Dispose()
+                """);
+        }
+        else
+        {
+            start.FileName = "/bin/sh";
+            start.ArgumentList.Add("-c");
+            start.ArgumentList.Add("""
+                (
+                    cd "$PIPE_DIR" || exit 1
+                    mkdir ready
+                    i=0
+                    while [ "$i" -lt 150 ]; do
+                        if [ -d probe ] && [ ! -d sent ]; then
+                            printf X
+                            printf Y >&2
+                            mkdir sent
+                        fi
+                        if [ -d release ]; then mkdir released; exit; fi
+                        sleep 0.1
+                        i=$((i+1))
+                    done
+                ) &
+                """);
+        }
+
+        bool Exists(string name) => Directory.Exists(Path.Combine(directory.FullName, name));
+        try
+        {
+            using var process = System.Diagnostics.Process.Start(start)!;
+            using var stdout = process.StandardOutput;
+            using var stderr = process.StandardError;
+            var drain = new DefaultProcessRunner.OutputDrain(stdout, stderr);
+            var ready = process.WaitForExit(10_000) &&
+                SpinWait.SpinUntil(() => Exists("ready"), TimeSpan.FromSeconds(5));
+            var pending = !drain.Completion.IsCompleted;
+            var cleanup = Task.Run(drain.Dispose);
+            Task markers = Task.CompletedTask;
+            try
+            {
+                Assert.True(ready && pending, "The descendant must be holding the pipes after its parent exits.");
+                await cleanup.WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.True(drain.Completion.IsCanceled, "Both reads must end before the writer is released.");
+
+                // A canceled WaitAsync wrapper can hide a read still consuming the pipe.
+                // Send fresh bytes before starting replacement reads on the original streams.
+                Directory.CreateDirectory(Path.Combine(directory.FullName, "probe"));
+                Assert.True(SpinWait.SpinUntil(() => Exists("sent"), TimeSpan.FromSeconds(5)));
+                var output = new byte[1];
+                var error = new byte[1];
+                var readOut = stdout.BaseStream.ReadAsync(output.AsMemory()).AsTask();
+                var readErr = stderr.BaseStream.ReadAsync(error.AsMemory()).AsTask();
+                markers = Task.WhenAll(readOut, readErr);
+                await Task.WhenAny(markers, Task.Delay(TimeSpan.FromSeconds(2)));
+                Assert.True(markers.IsCompletedSuccessfully,
+                    $"Missing post-cancellation markers. stdout={readOut.Status}, stderr={readErr.Status}");
+                Assert.Equal((byte)'X', output[0]);
+                Assert.Equal((byte)'Y', error[0]);
+            }
+            finally
+            {
+                Directory.CreateDirectory(Path.Combine(directory.FullName, "release"));
+                Assert.True(SpinWait.SpinUntil(() => Exists("released"), TimeSpan.FromSeconds(5)),
+                    "The writer must acknowledge the explicit release, not expire on its watchdog.");
+                await Task.WhenAll(cleanup, markers).WaitAsync(TimeSpan.FromSeconds(2));
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void Run_DescendantWritesWithinRemainingTimeout_CapturesBothStreams()
     {
         var runner = new DefaultProcessRunner();

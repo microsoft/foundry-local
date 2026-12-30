@@ -51,47 +51,72 @@ internal sealed partial class DefaultProcessRunner : IProcessRunner
         // Share one deadline across process exit and both concurrent reads.
         using var stdout = process.StandardOutput;
         using var stderr = process.StandardError;
-        using var cancellation = new CancellationTokenSource();
         var timer = Stopwatch.StartNew();
         TimeSpan Remaining() => timeoutMs < 0
             ? TimeSpan.FromMilliseconds(timeoutMs)
             : TimeSpan.FromMilliseconds(Math.Max(0, timeoutMs - timer.ElapsedMilliseconds));
 
-        var reads = Task.WhenAll(
-            stdout.ReadToEndAsync(cancellation.Token),
-            stderr.ReadToEndAsync(cancellation.Token));
+        using var drain = new OutputDrain(stdout, stderr);
+        var reads = drain.Completion;
+        if (!process.WaitForExit(Remaining()))
+        {
+            try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
+            throw new TimeoutException(
+                $"Process '{fileName}' did not exit within {timeoutMs}ms.");
+        }
 
+        string[] output;
         try
         {
-            if (!process.WaitForExit(Remaining()))
+            output = reads.WaitAsync(Remaining()).GetAwaiter().GetResult();
+        }
+        catch (TimeoutException ex) when (ex != reads.Exception?.InnerException)
+        {
+            // Only annotate WaitAsync's deadline, not a fault from the reads themselves.
+            throw new TimeoutException(
+                $"Process '{fileName}' did not finish draining output within {timeoutMs}ms.", ex);
+        }
+
+        return new ProcessRunResult(process.ExitCode, output[0], output[1]);
+    }
+
+    internal sealed class OutputDrain : IDisposable
+    {
+        private readonly CancellationTokenSource _cancellation = new();
+
+        internal OutputDrain(StreamReader stdout, StreamReader stderr)
+        {
+            // Cancel the underlying reads, not just the wait for their results.
+            Completion = Task.WhenAll(
+                stdout.ReadToEndAsync(_cancellation.Token),
+                stderr.ReadToEndAsync(_cancellation.Token));
+        }
+
+        internal Task<string[]> Completion { get; }
+
+        public void Dispose()
+        {
+            if (!Completion.IsCompleted)
             {
-                try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
-                throw new TimeoutException(
-                    $"Process '{fileName}' did not exit within {timeoutMs}ms.");
+                _cancellation.Cancel();
             }
 
-            string[] output;
+            // This cleanup allowance is separate from the output deadline. Under
+            // thread-pool starvation cancellation can finish after Dispose returns.
             try
             {
-                output = reads.WaitAsync(Remaining()).GetAwaiter().GetResult();
+                if (!Completion.Wait(TimeSpan.FromMilliseconds(250)))
+                {
+                    _ = Completion.ContinueWith(static task => _ = task.Exception,
+                        CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+                }
             }
-            catch (TimeoutException ex) when (ex != reads.Exception?.InnerException)
+            catch (AggregateException)
             {
-                // Only annotate WaitAsync's deadline, not a fault from the reads themselves.
-                throw new TimeoutException(
-                    $"Process '{fileName}' did not finish draining output within {timeoutMs}ms.", ex);
+                // Observe cancellation or a read fault without masking the original exception.
             }
 
-            return new ProcessRunResult(process.ExitCode, output[0], output[1]);
-        }
-        catch (TimeoutException)
-        {
-            // A pending pipe read may fault during disposal. Observe it without
-            // waiting for an inherited writer to close its handle.
-            cancellation.Cancel();
-            _ = reads.ContinueWith(static task => _ = task.Exception,
-                CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
-            throw;
+            _cancellation.Dispose();
         }
     }
 
