@@ -28,7 +28,7 @@ namespace Foundry.Daemon.Lifecycle;
 /// Sequence: build deps → register lifecycle handlers → run
 /// <see cref="DaemonStartup"/> (binds IPC, runs no-op SDK init, reaches
 /// Ready) → hold Ready until <paramref name="cancellationToken"/> fires
-/// or an IPC <c>daemon.shutdown</c> request arrives → run
+/// or the IPC or SDK HTTP endpoint requests shutdown → run
 /// <see cref="DaemonShutdown"/> → return.
 /// </para>
 /// </summary>
@@ -198,22 +198,24 @@ internal static class DefaultDaemonLifecycle
 
         idleMonitor.Start(shutdownTrigger.Token);
 
-        // Hold Ready until cancellation fires — either external (SIGINT) or
-        // internal (a daemon.shutdown IPC request that flips shutdownTrigger).
+        // HTTP shutdown marks the SDK manager as shutting down but leaves teardown to its owner.
+        int exitCode;
         try
         {
-            await Task.Delay(System.Threading.Timeout.InfiniteTimeSpan, shutdownTrigger.Token).ConfigureAwait(false);
+            await sdk.WaitForShutdownRequestAsync(shutdownTrigger.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (shutdownTrigger.IsCancellationRequested)
         {
-            // expected on Ctrl+C or daemon.shutdown
+            // Signal, IPC shutdown, or idle timeout.
+        }
+        finally
+        {
+            // Use a fresh token for cleanup, including when polling the SDK fails.
+            using var shutdownCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            exitCode = await shutdown.RunAsync(shutdownCts.Token).ConfigureAwait(false);
+            hostLogger.LogInformation("Shutdown sequence completed; disposing remaining daemon hosts");
         }
 
-        // Use a fresh CT so cleanup isn't pre-cancelled by the SIGINT trigger.
-        using var shutdownCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var exitCode = await shutdown.RunAsync(shutdownCts.Token).ConfigureAwait(false);
-        hostLogger.LogInformation(
-            "Shutdown sequence completed; disposing remaining daemon hosts");
         return exitCode;
     }
 
