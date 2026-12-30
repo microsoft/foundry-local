@@ -45,7 +45,5 @@ internal sealed class NoOpSdkBootstrap : ISdkBootstrap
 
     public Task StartWebServiceAsync(CancellationToken ct) => Task.CompletedTask;
 
-    public Task StopWebServiceAsync(CancellationToken ct) => Task.CompletedTask;
-
     public string[] GetWebUrls() => Array.Empty<string>();
 }

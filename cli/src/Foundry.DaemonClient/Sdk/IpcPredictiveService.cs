@@ -62,7 +62,7 @@ internal sealed class IpcPredictiveService(
         CancellationToken cancellationToken)
     {
         await using var client = await DaemonReadyConnector.AttachAsync(
-            gateway, startupProgress, spawnOptions: null, cancellationToken).ConfigureAwait(false);
+            gateway, startupProgress, cancellationToken).ConfigureAwait(false);
         TResult? result = default;
         var received = false;
         await foreach (var frame in client.RequestStreamAsync(op, args, argsType, cancellationToken).ConfigureAwait(false))

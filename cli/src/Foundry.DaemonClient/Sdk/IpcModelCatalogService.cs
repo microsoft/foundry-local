@@ -3,7 +3,6 @@
 
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Daemon.Ipc.Contracts;
-using Foundry.Core.Config;
 using Foundry.Core.Sdk;
 using Foundry.Core.Sdk.Dtos;
 using Foundry.DaemonClient.Gateway;
@@ -39,17 +38,14 @@ internal sealed class IpcModelCatalogService : IModelCatalogService
 {
     private readonly IFoundryDaemonGateway _gateway;
     private readonly IDaemonStartupProgressReporter _startupProgress;
-    private readonly IConfigResolver? _config;
 
     public IpcModelCatalogService(
         IFoundryDaemonGateway gateway,
-        IDaemonStartupProgressReporter? startupProgress = null,
-        IConfigResolver? config = null)
+        IDaemonStartupProgressReporter? startupProgress = null)
     {
         ArgumentNullException.ThrowIfNull(gateway);
         _gateway = gateway;
         _startupProgress = startupProgress ?? new NullDaemonStartupProgressReporter();
-        _config = config;
     }
 
     public async Task<IReadOnlyList<ModelListItem>> ListAsync(CancellationToken cancellationToken = default)
@@ -246,6 +242,5 @@ internal sealed class IpcModelCatalogService : IModelCatalogService
     }
 
     private Task<IIpcClient> ConnectReadyAsync(CancellationToken ct)
-        => DaemonReadyConnector.AttachAsync(
-            _gateway, _startupProgress, DaemonReadyConnector.BuildSpawnOptions(_config), ct);
+        => DaemonReadyConnector.AttachAsync(_gateway, _startupProgress, ct);
 }

@@ -22,23 +22,29 @@ using Spectre.Console.Testing;
 namespace Foundry.Cli.Tests.Commands.Server;
 
 /// <summary>
-/// Per-test isolation of <c>FOUNDRY_HOME</c> + a TempDir for status/logs
+/// Per-test isolation of the state and configuration homes for status/logs
 /// commands that touch <c>~/.foundry</c>.
 /// </summary>
 internal sealed class FoundryHomeScope : IDisposable
 {
     public string Home { get; }
+    public string ConfigHome { get; }
     private readonly string? _previous;
-    public FoundryHomeScope()
+    private readonly string? _previousConfigHome;
+    public FoundryHomeScope(bool separateConfigHome = false)
     {
-        Home = Path.Combine(Path.GetTempPath(), "foundry-test-" + Guid.NewGuid().ToString("N"));
+        Home = Path.Combine(AppContext.BaseDirectory, "foundry-test-" + Guid.NewGuid().ToString("N"));
+        ConfigHome = separateConfigHome ? Path.Combine(Home, "config-home") : Home;
         Directory.CreateDirectory(Home);
         _previous = Environment.GetEnvironmentVariable(DaemonPaths.HomeEnvironmentVariable);
+        _previousConfigHome = Environment.GetEnvironmentVariable(EnvironmentVariables.Home);
         Environment.SetEnvironmentVariable(DaemonPaths.HomeEnvironmentVariable, Home);
+        Environment.SetEnvironmentVariable(EnvironmentVariables.Home, ConfigHome);
     }
     public void Dispose()
     {
         Environment.SetEnvironmentVariable(DaemonPaths.HomeEnvironmentVariable, _previous);
+        Environment.SetEnvironmentVariable(EnvironmentVariables.Home, _previousConfigHome);
         try { Directory.Delete(Home, recursive: true); } catch { /* best effort */ }
     }
 }
@@ -53,7 +59,8 @@ internal static class ServerCommandTestHost
         IServerService server,
         string[] args,
         Foundry.Cli.Commands.Server.ILogTailer? tailer = null,
-        IConfigResolver? config = null)
+        IConfigResolver? config = null,
+        CancellationToken cancellationToken = default)
     {
         var console = new TestConsole();
         console.Profile.Capabilities.Ansi = false;
@@ -92,7 +99,8 @@ internal static class ServerCommandTestHost
         var exitCode = await Foundry.Cli.Program.InvokeAsync(
             args,
             errorWriter: jsonWriter,
-            rootCommand: Foundry.Cli.Program.BuildRootCommand(factory));
+            rootCommand: Foundry.Cli.Program.BuildRootCommand(factory),
+            cancellationToken: cancellationToken);
         return (exitCode, console, jsonWriter);
     }
 }

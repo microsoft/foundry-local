@@ -47,24 +47,77 @@ internal sealed partial class DefaultProcessRunner : IProcessRunner
             process.StandardInput.Close();
         }
 
-        // Read both streams concurrently to avoid deadlocking on the OS pipe buffer.
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
-        var stderrTask = process.StandardError.ReadToEndAsync();
+        // A descendant can keep either pipe open after the direct process exits.
+        // Share one deadline across process exit and both concurrent reads.
+        using var stdout = process.StandardOutput;
+        using var stderr = process.StandardError;
+        var timer = Stopwatch.StartNew();
+        TimeSpan Remaining() => timeoutMs < 0
+            ? TimeSpan.FromMilliseconds(timeoutMs)
+            : TimeSpan.FromMilliseconds(Math.Max(0, timeoutMs - timer.ElapsedMilliseconds));
 
-        if (!process.WaitForExit(timeoutMs))
+        using var drain = new OutputDrain(stdout, stderr);
+        var reads = drain.Completion;
+        if (!process.WaitForExit(Remaining()))
         {
             try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
             throw new TimeoutException(
                 $"Process '{fileName}' did not exit within {timeoutMs}ms.");
         }
 
-        // After WaitForExit returns true, ensure async stream reads complete too.
-        process.WaitForExit();
+        string[] output;
+        try
+        {
+            output = reads.WaitAsync(Remaining()).GetAwaiter().GetResult();
+        }
+        catch (TimeoutException ex) when (ex != reads.Exception?.InnerException)
+        {
+            // Only annotate WaitAsync's deadline, not a fault from the reads themselves.
+            throw new TimeoutException(
+                $"Process '{fileName}' did not finish draining output within {timeoutMs}ms.", ex);
+        }
 
-        return new ProcessRunResult(
-            process.ExitCode,
-            stdoutTask.GetAwaiter().GetResult(),
-            stderrTask.GetAwaiter().GetResult());
+        return new ProcessRunResult(process.ExitCode, output[0], output[1]);
+    }
+
+    internal sealed class OutputDrain : IDisposable
+    {
+        private readonly CancellationTokenSource _cancellation = new();
+
+        internal OutputDrain(StreamReader stdout, StreamReader stderr)
+        {
+            // Cancel the underlying reads, not just the wait for their results.
+            Completion = Task.WhenAll(
+                stdout.ReadToEndAsync(_cancellation.Token),
+                stderr.ReadToEndAsync(_cancellation.Token));
+        }
+
+        internal Task<string[]> Completion { get; }
+
+        public void Dispose()
+        {
+            if (!Completion.IsCompleted)
+            {
+                _cancellation.Cancel();
+            }
+
+            // This cleanup allowance is separate from the output deadline. Under
+            // thread-pool starvation cancellation can finish after Dispose returns.
+            try
+            {
+                if (!Completion.Wait(TimeSpan.FromMilliseconds(250)))
+                {
+                    _ = Completion.ContinueWith(static task => _ = task.Exception,
+                        CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+                }
+            }
+            catch (AggregateException)
+            {
+                // Observe cancellation or a read fault without masking the original exception.
+            }
+
+            _cancellation.Dispose();
+        }
     }
 
     public ProcessRunResult? TryRun(

@@ -83,7 +83,7 @@ internal sealed class IpcChatService : IChatService
             {
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
                 await using var client = await DaemonReadyConnector.AttachAsync(
-                    _gateway, _startupProgress, spawnOptions: null, cancellationToken).ConfigureAwait(false);
+                    _gateway, _startupProgress, cancellationToken).ConfigureAwait(false);
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
                 cancellationToken.ThrowIfCancellationRequested();
 

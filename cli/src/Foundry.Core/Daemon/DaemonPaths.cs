@@ -1,12 +1,14 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+using Foundry.Core.Config;
+
 namespace Foundry.Core.Daemon;
 
 /// <summary>
 /// Resolves filesystem locations the daemon and CLI share — the
-/// per-user "Foundry home" directory and the well-known files inside it
-/// (<c>daemon.json</c>, <c>daemon.lock</c>, <c>logs/</c>, etc.).
+/// per-user state directory (<c>daemon.json</c>, <c>daemon.lock</c>) and the
+/// log directory under the configuration home.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -80,8 +82,12 @@ public static class DaemonPaths
     /// <summary>Path to the spawn lock file (<c>~/.foundry/daemon.lock</c>).</summary>
     public static string GetLockFilePath() => Path.Combine(GetHome(), LockFileName);
 
-    /// <summary>Path to the logs directory (<c>~/.foundry/logs/</c>).</summary>
-    public static string GetLogsDirectory() => Path.Combine(GetHome(), LogsDirectoryName);
+    /// <summary>Path to the logs directory under <c>FOUNDRYLOCAL_HOME</c> or <c>~/.foundry</c>.</summary>
+    public static string GetLogsDirectory()
+        => Path.Combine(new DefaultConfigPathProvider(ProcessEnvironmentReader.Instance).ConfigDirectory, LogsDirectoryName);
+
+    /// <summary>Legacy log discovery directory under the daemon state home.</summary>
+    public static string GetLegacyLogsDirectory() => Path.Combine(GetHome(), LogsDirectoryName);
 
     /// <summary>
     /// Ensures <see cref="GetHome"/> exists on disk, creating it (and any

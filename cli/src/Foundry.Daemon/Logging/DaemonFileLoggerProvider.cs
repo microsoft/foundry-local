@@ -18,7 +18,8 @@ namespace Foundry.Daemon.Logging;
 /// <strong>Threading.</strong> All writes serialise on a single gate so the
 /// underlying <see cref="StreamWriter"/> is never touched concurrently. Each
 /// write flushes synchronously — this is a daemon-startup logger, not a
-/// hot-path tracer; correctness over throughput.
+/// hot-path tracer. File I/O failures drop the affected output rather than
+/// interrupt daemon operations; the next message can reopen the file.
 /// </para>
 /// <para>
 /// <strong>AOT.</strong> No reflection, no source generators, no dynamic
@@ -41,9 +42,9 @@ internal sealed class DaemonFileLoggerProvider : ILoggerProvider
     private readonly IFileSystemClock _clock;
     private readonly MEL.LogLevel _minLevel;
     private readonly TimeSpan _retention;
+    private readonly Func<string, Stream> _openStream;
 
     private DateOnly _currentFileDate;
-    private FileStream? _stream;
     private StreamWriter? _writer;
     private bool _disposed;
 
@@ -51,7 +52,8 @@ internal sealed class DaemonFileLoggerProvider : ILoggerProvider
         string logsDirectory,
         IFileSystemClock clock,
         MEL.LogLevel minLevel,
-        TimeSpan? retention = null)
+        TimeSpan? retention = null,
+        Func<string, Stream>? openStream = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(logsDirectory);
         ArgumentNullException.ThrowIfNull(clock);
@@ -60,12 +62,13 @@ internal sealed class DaemonFileLoggerProvider : ILoggerProvider
         _clock = clock;
         _minLevel = minLevel;
         _retention = retention ?? DefaultRetention;
-
-        Directory.CreateDirectory(_logsDirectory);
+        _openStream = openStream ?? OpenLogStream;
     }
 
     /// <summary>Directory all log files are written to. Exposed for diagnostics / <c>daemon.json</c>.</summary>
     public string LogsDirectory => _logsDirectory;
+
+    internal Func<string, string, IEnumerable<string>> EnumerateLogFiles { private get; init; } = Directory.EnumerateFiles;
 
     /// <summary>Resolved path of the file currently being written, or <see langword="null"/> if no write has happened yet.</summary>
     public string? CurrentFilePath
@@ -81,12 +84,13 @@ internal sealed class DaemonFileLoggerProvider : ILoggerProvider
 
     public ILogger CreateLogger(string categoryName) => new DaemonFileLogger(this, categoryName ?? string.Empty);
 
-    /// <summary>Forces any buffered output to disk. Called by <c>DaemonShutdown</c>.</summary>
+    /// <summary>Best-effort flush of buffered output. Called by <c>DaemonShutdown</c>.</summary>
     public void Flush()
     {
         lock (_gate)
         {
-            _writer?.Flush();
+            try { _writer?.Flush(); }
+            catch (Exception ex) when (IsFileFailure(ex)) { CloseWriter(); }
         }
     }
 
@@ -96,11 +100,7 @@ internal sealed class DaemonFileLoggerProvider : ILoggerProvider
         {
             if (_disposed) return;
             _disposed = true;
-            try { _writer?.Flush(); } catch { /* best-effort */ }
-            _writer?.Dispose();
-            _stream?.Dispose();
-            _writer = null;
-            _stream = null;
+            CloseWriter();
         }
     }
 
@@ -114,79 +114,99 @@ internal sealed class DaemonFileLoggerProvider : ILoggerProvider
         lock (_gate)
         {
             if (_disposed) return;
-            EnsureWriterFor(now);
-
-            _writer!.Write(now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture));
-            _writer.Write(' ');
-            _writer.Write('[');
-            _writer.Write(LevelToken(level));
-            _writer.Write("] ");
-            if (!string.IsNullOrEmpty(category))
+            try
             {
-                _writer.Write(category);
-                _writer.Write(": ");
+                var writer = EnsureWriterFor(now);
+                WriteEntry(writer, now, category, level, eventId, message, exception);
+                writer.Flush();
             }
-            if (eventId.Id != 0 || !string.IsNullOrEmpty(eventId.Name))
+            catch (Exception ex) when (IsFileFailure(ex))
             {
-                _writer.Write('(');
-                _writer.Write(eventId.Id.ToString(CultureInfo.InvariantCulture));
-                if (!string.IsNullOrEmpty(eventId.Name))
-                {
-                    _writer.Write('/');
-                    _writer.Write(eventId.Name);
-                }
-                _writer.Write(") ");
+                CloseWriter();
             }
-            _writer.WriteLine(message);
-            if (exception is not null)
-            {
-                _writer.WriteLine(exception.ToString());
-            }
-            _writer.Flush();
         }
     }
 
-    private void EnsureWriterFor(DateTimeOffset now)
+    private static void WriteEntry(
+        StreamWriter writer, DateTimeOffset now, string category, MEL.LogLevel level,
+        EventId eventId, string message, Exception? exception)
+    {
+        writer.Write(now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture));
+        writer.Write(' ');
+        writer.Write('[');
+        writer.Write(LevelToken(level));
+        writer.Write("] ");
+        if (!string.IsNullOrEmpty(category))
+        {
+            writer.Write(category);
+            writer.Write(": ");
+        }
+        if (eventId.Id != 0 || !string.IsNullOrEmpty(eventId.Name))
+        {
+            writer.Write('(');
+            writer.Write(eventId.Id.ToString(CultureInfo.InvariantCulture));
+            if (!string.IsNullOrEmpty(eventId.Name))
+            {
+                writer.Write('/');
+                writer.Write(eventId.Name);
+            }
+            writer.Write(") ");
+        }
+        writer.WriteLine(message);
+        if (exception is not null)
+        {
+            writer.WriteLine(exception.ToString());
+        }
+    }
+
+    private StreamWriter EnsureWriterFor(DateTimeOffset now)
     {
         var date = DateOnly.FromDateTime(now.UtcDateTime);
-        if (_writer is not null && date == _currentFileDate) return;
+        if (_writer is not null && date == _currentFileDate) return _writer;
 
-        _writer?.Flush();
-        _writer?.Dispose();
-        _stream?.Dispose();
-        _writer = null;
-        _stream = null;
-
-        _currentFileDate = date;
+        CloseWriter();
         var path = Path.Combine(_logsDirectory, FileNameFor(date));
-        _stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-        _writer = new StreamWriter(_stream) { AutoFlush = false };
+        var writer = new StreamWriter(_openStream(path));
+        _writer = writer;
+        _currentFileDate = date;
 
         // Rotation point is the natural time to prune older files: cheap and
         // bounded (we only inspect this directory's contents).
         PruneOlderThanRetention(now);
+        return writer;
     }
+
+    private static Stream OpenLogStream(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        return new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+    }
+
+    private void CloseWriter()
+    {
+        var writer = _writer;
+        _writer = null;
+        // The writer owns the stream and closes it even if its final flush fails.
+        try { writer?.Dispose(); }
+        catch (Exception ex) when (IsFileFailure(ex)) { /* best-effort */ }
+    }
+
+    private static bool IsFileFailure(Exception ex) => ex is IOException or UnauthorizedAccessException;
 
     private void PruneOlderThanRetention(DateTimeOffset now)
     {
-        var cutoff = now - _retention;
-        IEnumerable<string> files;
+        var cutoff = DateOnly.FromDateTime((now - _retention).UtcDateTime);
         try
         {
-            files = Directory.EnumerateFiles(_logsDirectory, FileNamePrefix + "*" + FileNameSuffix);
+            foreach (var path in EnumerateLogFiles(_logsDirectory, FileNamePrefix + "*" + FileNameSuffix))
+            {
+                var name = Path.GetFileName(path);
+                if (!TryParseDate(name, out var fileDate)) continue;
+                if (fileDate >= cutoff) continue;
+                try { File.Delete(path); } catch { /* best-effort cleanup */ }
+            }
         }
-        catch (DirectoryNotFoundException)
-        {
-            return;
-        }
-
-        foreach (var path in files)
-        {
-            var name = Path.GetFileName(path);
-            if (!TryParseDate(name, out var fileDate)) continue;
-            if (fileDate >= DateOnly.FromDateTime(cutoff.UtcDateTime)) continue;
-            try { File.Delete(path); } catch { /* best-effort cleanup */ }
-        }
+        catch (Exception ex) when (IsFileFailure(ex)) { /* failed pruning does not invalidate the writer */ }
     }
 
     internal static string FileNameFor(DateOnly date)
