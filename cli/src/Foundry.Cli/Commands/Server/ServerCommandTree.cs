@@ -599,6 +599,7 @@ internal static class ServerCommandTree
     internal sealed record DaemonLogSource(string Label, string Path, Func<string, string?>? FindSuccessor = null);
 
     private const string DaemonLogPattern = DaemonPaths.DaemonLogFilePrefix + "*" + DaemonPaths.DaemonLogFileExtension;
+    private const string SdkNativeLogPrefix = "foundry_local_";
 
     internal static async Task<IReadOnlyList<DaemonLogSource>> ResolveLogSourcesAsync(
         CancellationToken cancellationToken, Func<DaemonDiscoveryInfo, bool>? isDaemonLive = null)
@@ -641,10 +642,14 @@ internal static class ServerCommandTree
             sources.Add(new DaemonLogSource("sdk (managed)", sdkManaged));
         }
 
-        var sdkNative = FindSdkLog("foundry.core*.log");
+        var sdkNative = (daemonDirectory is null ? null : FindNativeSdkLog([daemonDirectory]))
+            ?? FindNativeSdkLog(sdkFallbackDirectories);
         if (sdkNative is not null)
         {
-            sources.Add(new DaemonLogSource("sdk (native)", sdkNative));
+            sources.Add(new DaemonLogSource("sdk (native)", sdkNative,
+                GetLogDate(sdkNative, SdkNativeLogPrefix) is not null
+                    ? path => FindNextDatedLog(path, SdkNativeLogPrefix)
+                    : null));
         }
 
         return sources;
@@ -702,22 +707,30 @@ internal static class ServerCommandTree
     }
 
     private static string? FindLatestDaemonLog(string directory)
-        => GetDatedDaemonLogs(directory).OrderByDescending(log => log.Date).FirstOrDefault().Path;
+        => GetDatedLogs(directory, DaemonPaths.DaemonLogFilePrefix).OrderByDescending(log => log.Date).FirstOrDefault().Path;
+
+    private static string? FindNativeSdkLog(IEnumerable<string> directories)
+        => directories.SelectMany(directory => GetDatedLogs(directory, SdkNativeLogPrefix))
+            .OrderByDescending(log => log.Date)
+            .FirstOrDefault().Path ?? FindNewestLog(directories, "foundry.core*.log");
 
     private static string? FindNextDaemonLog(string path)
+        => FindNextDatedLog(path, DaemonPaths.DaemonLogFilePrefix);
+
+    private static string? FindNextDatedLog(string path, string prefix)
     {
-        var date = GetDaemonLogDate(path);
-        return GetDatedDaemonLogs(Path.GetDirectoryName(path)!)
+        var date = GetLogDate(path, prefix);
+        return GetDatedLogs(Path.GetDirectoryName(path)!, prefix)
             .Where(log => log.Date > date)
             .OrderBy(log => log.Date)
             .FirstOrDefault().Path;
     }
 
-    private static IEnumerable<(string Path, DateOnly Date)> GetDatedDaemonLogs(string directory)
+    private static IEnumerable<(string Path, DateOnly Date)> GetDatedLogs(string directory, string prefix)
     {
-        foreach (var file in GetLogFiles(directory, DaemonLogPattern))
+        foreach (var file in GetLogFiles(directory, prefix + "*" + DaemonPaths.DaemonLogFileExtension))
         {
-            if (GetDaemonLogDate(file.Name) is { } date)
+            if (GetLogDate(file.Name, prefix) is { } date)
             {
                 yield return (file.FullName, date);
             }
@@ -725,9 +738,11 @@ internal static class ServerCommandTree
     }
 
     private static DateOnly? GetDaemonLogDate(string path)
+        => GetLogDate(path, DaemonPaths.DaemonLogFilePrefix);
+
+    private static DateOnly? GetLogDate(string path, string prefix)
     {
         var name = Path.GetFileName(path.AsSpan());
-        var prefix = DaemonPaths.DaemonLogFilePrefix;
         var suffix = DaemonPaths.DaemonLogFileExtension;
         return name.Length > prefix.Length + suffix.Length
             && name.StartsWith(prefix, StringComparison.Ordinal)

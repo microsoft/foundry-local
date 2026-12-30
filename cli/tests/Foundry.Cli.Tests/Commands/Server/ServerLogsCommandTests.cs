@@ -404,24 +404,26 @@ public class ServerLogsCommandTests
         Assert.Contains("sdk-appended", console.Output);
     }
 
-    [Fact]
-    public async Task Logs_FollowMode_DrainsOldLogAndReadsRotationsFromTheBeginning()
+    [Theory]
+    [InlineData("foundrylocald-")]
+    [InlineData("foundry_local_")]
+    public async Task Logs_FollowMode_DrainsOldLogAndReadsRotationsFromTheBeginning(string prefix)
     {
         using var home = new FoundryHomeScope(separateConfigHome: true);
         var logsDir = Path.Combine(home.ConfigHome, "logs");
         var legacyDir = Path.Combine(home.Home, "logs");
         Directory.CreateDirectory(logsDir);
         Directory.CreateDirectory(legacyDir);
-        var initialPath = Path.Combine(logsDir, "foundrylocald-2025-01-01.log");
+        var initialPath = Path.Combine(logsDir, $"{prefix}2025-01-01.log");
         await File.WriteAllTextAsync(initialPath, "old-snapshot\n");
 
         var tailer = new RotatingTailer(async () =>
         {
             await File.AppendAllTextAsync(initialPath, "last-old\n");
-            await File.WriteAllTextAsync(Path.Combine(logsDir, "foundrylocald-2025-01-02-backup.log"), "not-a-rotation\n");
-            await File.WriteAllTextAsync(Path.Combine(legacyDir, "foundrylocald-2025-01-02.log"), "unrelated-rotation\n");
-            await File.WriteAllTextAsync(Path.Combine(logsDir, "foundrylocald-2025-01-03.log"), "first-rotated\n");
-            await File.WriteAllTextAsync(Path.Combine(logsDir, "foundrylocald-2025-01-04.log"), "second-rotated\n");
+            await File.WriteAllTextAsync(Path.Combine(logsDir, $"{prefix}2025-01-02-backup.log"), "not-a-rotation\n");
+            await File.WriteAllTextAsync(Path.Combine(legacyDir, $"{prefix}2025-01-02.log"), "unrelated-rotation\n");
+            await File.WriteAllTextAsync(Path.Combine(logsDir, $"{prefix}2025-01-03.log"), "first-rotated\n");
+            await File.WriteAllTextAsync(Path.Combine(logsDir, $"{prefix}2025-01-04.log"), "second-rotated\n");
         });
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
 
