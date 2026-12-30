@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <string_view>
 #include <unordered_map>
 
 namespace fl {
@@ -43,11 +44,12 @@ PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessag
              tool_ctx.template_kwargs_json.find(prefix) != std::string::npos);
 
     std::unordered_map<std::string, std::string> literals;
+    std::unordered_map<std::string, std::string> tagged_calls;
     // Keep protected dictionary keys equal to their required-name entries during template evaluation.
     std::unordered_map<std::string, std::string> native_literal_markers;
     const bool native_literals =
         !tool_ctx.harmony &&
-        (tool_ctx.native_tool_history || tool_ctx.native_qwen_xml_tool_calls || tool_ctx.native_tagged_json_tool_calls);
+        (tool_ctx.native_tool_history || tool_ctx.UsesNativeQwenToolCalls());
     const std::string serialization_witness = "\\\"\n@";
     const auto json_string_contents = [](const std::string& value) {
       auto encoded = nlohmann::json(value).dump();
@@ -79,9 +81,7 @@ PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessag
       projected = std::move(native.messages_json);
       projected_tools = std::move(native.tools_json);
     } else if (native_literals) {
-      auto projected_json =
-          nlohmann::ordered_json::parse(BuildChatMessagesJson(messages.Messages(),
-                                                              tool_ctx.supports_reasoning_history));
+      auto projected_json = nlohmann::ordered_json::parse(original);
       std::string state =
           "Use a tool only when the user's request requires it. For serial work, emit only calls whose "
           "prerequisites are already available; do not wait or deliberate about later calls. "
@@ -95,6 +95,14 @@ PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessag
       }
       if (!tool_ctx.automatic_retry_instruction.empty()) {
         state += "\n" + tool_ctx.automatic_retry_instruction;
+      }
+      if (tool_ctx.tool_output && !tool_ctx.native_json_only_tools.empty()) {
+        state += "\nUse a JSON tool-call body (not function or parameter tags) for these tools: " +
+                 nlohmann::json(tool_ctx.native_json_only_tools).dump() +
+                 R"(. Between the usual tool-call markers, emit {"name":"tool_name","arguments":{...}} )"
+                 "with the actual name and original argument object. Follow the tool's complete schema. "
+                 "Use JSON null, numbers, booleans and strings as distinct values. "
+                 "Use the ordinary tool-call format for other tools.";
       }
       if (!projected_json.empty() && projected_json.front().value("role", "") == "system") {
         auto content = projected_json.front().value("content", "");
@@ -150,6 +158,19 @@ PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessag
               continue;
             }
             auto& function = call["function"];
+            if (!tool_ctx.native_json_only_tools.empty() &&
+                std::ranges::binary_search(tool_ctx.native_json_only_tools,
+                                           function.at("name").get_ref<const std::string&>())) {
+              auto marker = prefix + "tagged_" + std::to_string(tagged_calls.size()) + "__";
+              tagged_calls.emplace(
+                  marker, nlohmann::ordered_json{{"name", function.at("name")},
+                                                 {"arguments", function.at("arguments")}}.dump());
+              // Let the template place the call but never give it the arguments to serialize as XML.
+              function["name"] = std::move(marker);
+              function["arguments"] = nlohmann::ordered_json::object();
+              continue;
+            }
+
             if (function.contains("name")) {
               protect_json_strings(function["name"], false, false);
             }
@@ -193,7 +214,40 @@ PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessag
       if (end == std::string::npos) {
         FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "chat template truncated a literal prompt fragment");
       }
-      const auto found = literals.find(rendered.substr(next, end + 2 - next));
+      const auto marker = rendered.substr(next, end + 2 - next);
+      if (const auto tagged = tagged_calls.find(marker); tagged != tagged_calls.end()) {
+        const auto start = rendered.rfind(tool_ctx.tool_call_start, next);
+        const auto stop = rendered.find(tool_ctx.tool_call_end, end + 2);
+        if (start == std::string::npos || start < cursor || stop == std::string::npos) {
+          FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "chat template did not wrap a native tool call");
+        }
+
+        const auto body_start = start + tool_ctx.tool_call_start.size();
+        auto body = std::string_view(rendered).substr(body_start, stop - body_start);
+        constexpr std::string_view whitespace = " \t\r\n";
+        const auto consume = [&](std::string_view value) {
+          const auto begin = body.find_first_not_of(whitespace);
+          if (begin == std::string_view::npos || !body.substr(begin).starts_with(value)) return false;
+          body.remove_prefix(begin + value.size());
+          return true;
+        };
+        if (!consume("<function=" + marker + ">") || !consume("</function>") ||
+            body.find_first_not_of(whitespace) != std::string_view::npos) {
+          FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "chat template changed a protected native tool call");
+        }
+
+        append(rendered.substr(cursor, start - cursor), false);
+        prepared.token_ids.push_back(*tool_ctx.tool_call_start_token_id);
+        prepared.prompt += tool_ctx.tool_call_start;
+        append(tagged->second, true);
+        prepared.token_ids.push_back(*tool_ctx.tool_call_end_token_id);
+        prepared.prompt += tool_ctx.tool_call_end;
+        cursor = stop + tool_ctx.tool_call_end.size();
+        tagged_calls.erase(tagged);
+        continue;
+      }
+
+      const auto found = literals.find(marker);
       if (found == literals.end()) {
         FL_THROW(FOUNDRY_LOCAL_ERROR_INTERNAL, "chat template changed a literal prompt fragment");
       }
@@ -214,6 +268,10 @@ PreparedChatPrompt PrepareTextChatPrompt(const chat_internal::PreparedChatMessag
       } else {
         append(found->second, true);
       }
+    }
+
+    if (!tagged_calls.empty()) {
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "chat template omitted a protected native tool call");
     }
 
     prepared.prompt_token_count = static_cast<int64_t>(prepared.token_ids.size());
