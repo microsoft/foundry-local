@@ -51,18 +51,9 @@ DWORD QueryWindowsBuild() {
   return info.dwBuildNumber;
 }
 
-/// Try to load ``Microsoft.Windows.AI.MachineLearning.dll`` from the directory
-/// that hosts ``foundry_local.dll`` (i.e., the module containing this code).
-/// Returns ``NULL`` if the module path cannot be resolved or the sibling file
-/// is absent — callers should fall back to a bare-name ``LoadLibraryW`` so a
-/// system-installed copy on the default search path still wins.
-///
-/// Rationale: bindings that load ``foundry_local.dll`` from a non-default
-/// directory (e.g., the JS prebuilds folder) don't push that directory onto
-/// the process search path, so a bare ``LoadLibraryW("Microsoft.Windows.AI.MachineLearning.dll")``
-/// silently misses the sibling DLL and EP discovery returns zero providers.
-/// Resolving the path explicitly removes that dependency on caller-side
-/// PATH / ``os.add_dll_directory`` setup.
+constexpr wchar_t kWinMLDllName[] = L"Microsoft.Windows.AI.MachineLearning.dll";
+
+// Some bindings load foundry_local.dll from a directory outside the application's DLL search path.
 HMODULE LoadWinMLDllFromOwnDirectory() {
   HMODULE own_module = nullptr;
   if (!::GetModuleHandleExW(
@@ -86,11 +77,10 @@ HMODULE LoadWinMLDllFromOwnDirectory() {
     return nullptr;
   }
 
-  auto dll_path = std::filesystem::path(buf.data(), buf.data() + len)
-                      .parent_path() / L"Microsoft.Windows.AI.MachineLearning.dll";
+  const auto dll_path = std::filesystem::path(buf.data(), buf.data() + len).parent_path() / kWinMLDllName;
 
-  return ::LoadLibraryExW(dll_path.c_str(), nullptr,
-                          LOAD_WITH_ALTERED_SEARCH_PATH);
+  constexpr DWORD search_flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+  return ::LoadLibraryExW(dll_path.c_str(), nullptr, search_flags);
 }
 
 /// Context handed to ``WinMLAsyncBlock`` so the progress thunk can forward
@@ -239,16 +229,14 @@ std::vector<std::unique_ptr<WinMLEpBootstrapper>> WinMLEpBootstrapper::DiscoverP
   // Try the sibling-of-foundry_local.dll location first so bindings that
   // distribute the WinML DLL alongside foundry_local.dll (JS prebuilds,
   // Python wheels, C# packed runtimes) don't need to also push that
-  // directory onto the process PATH. Fall back to the bare-name lookup
-  // so a system-installed copy on the default search path still wins.
+  // directory onto the process PATH. Fall back to Windows' restricted default directories
+  // (application directory, System32, and explicitly registered DLL directories).
   HMODULE winml_dll = LoadWinMLDllFromOwnDirectory();
   if (!winml_dll) {
-    winml_dll = LoadLibraryW(L"Microsoft.Windows.AI.MachineLearning.dll");
+    winml_dll = ::LoadLibraryExW(kWinMLDllName, nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
   }
 
   if (!winml_dll) {
-    // Microsoft.Windows.AI.MachineLearning.dll only ships on Windows 10 19H1
-    // (build 18362) and newer. Log GetLastError() and the OS build for diagnostics.
     DWORD load_err = ::GetLastError();
     DWORD os_build = QueryWindowsBuild();
     logger.Log(LogLevel::Information,
