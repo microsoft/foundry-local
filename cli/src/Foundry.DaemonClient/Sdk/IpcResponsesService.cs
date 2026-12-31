@@ -99,6 +99,10 @@ internal sealed class IpcResponsesService : IResponsesService
         private readonly Dictionary<string, string?> _ownedRootResponses = new(StringComparer.Ordinal);
         private readonly CancellationTokenSource _sessionCts = new();
         private readonly object _disposeSync = new();
+        private IIpcClient? _ownerConnection;
+        private string? _ownerId;
+        private bool _ownerLost;
+        private bool _hasCompletedTurn;
         private Task? _disposeTask;
         private int _disposed;
 
@@ -136,14 +140,12 @@ internal sealed class IpcResponsesService : IResponsesService
             try
             {
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-                var client = await DaemonReadyConnector.AttachAsync(
-                    _gateway, _startupProgress, operationCts.Token).ConfigureAwait(false);
+                var client = await ConnectForTurnAsync(previousResponseId, operationCts.Token).ConfigureAwait(false);
                 await using (client.ConfigureAwait(false))
                 {
                     var stream = client.RequestStreamAsync(
                         IpcOps.ResponsesComplete,
-                        new ResponsesCompleteArgs(_aliasOrId, input, previousResponseId, options),
+                        new ResponsesCompleteArgs(_aliasOrId, input, previousResponseId, options) { OwnerId = _ownerId },
                         IpcDtosJsonContext.Default.ResponsesCompleteArgs,
                         operationCts.Token);
 
@@ -174,13 +176,19 @@ internal sealed class IpcResponsesService : IResponsesService
                                     throw new ServerException(
                                         "The local Responses server terminal frame is missing a response id required for chaining.");
                                 }
-                                if (previousResponseId is null)
+                                if (_ownerConnection is null && previousResponseId is null)
                                 {
                                     _ownedRootResponses.TryAdd(finalChunk.ResponseId, finalChunk.CatalogName);
                                 }
+                                _hasCompletedTurn = true;
                                 yield return finalChunk;
                                 yield break;
                             case IpcError err:
+                                if (err.ErrorKind == IpcErrorKinds.ResponsesOwnerClosed)
+                                {
+                                    _ownerLost = true;
+                                    throw OwnerLostException();
+                                }
                                 throw IpcErrorMapping.ToException(err);
                         }
                     }
@@ -189,6 +197,95 @@ internal sealed class IpcResponsesService : IResponsesService
             finally
             {
                 _operationGate.Release();
+            }
+        }
+
+        private static ServerException OwnerLostException() =>
+            new("The owning Responses connection was lost.", hint: "Use /clear to start a new conversation.");
+
+        private async Task<IIpcClient> ConnectForTurnAsync(string? previousResponseId, CancellationToken cancellationToken)
+        {
+            var canStartFresh = !_hasCompletedTurn && previousResponseId is null;
+            if (_ownerLost)
+            {
+                if (!canStartFresh)
+                {
+                    throw OwnerLostException();
+                }
+
+                await ResetOwnerAsync().ConfigureAwait(false);
+            }
+
+            for (var attempt = 0; ; attempt++)
+            {
+                if (_ownerConnection is null)
+                {
+                    var connection = await DaemonReadyConnector.AttachAsync(
+                        _gateway, _startupProgress, cancellationToken).ConfigureAwait(false);
+                    if (!connection.SupportsResponsesOwnership)
+                    {
+                        return connection;
+                    }
+
+                    await OpenOwnerAsync(connection, cancellationToken).ConfigureAwait(false);
+                }
+
+                var turnConnection = await _gateway.TryConnectAsync(cancellationToken).ConfigureAwait(false);
+                if (turnConnection is { SupportsResponsesOwnership: true })
+                {
+                    return turnConnection;
+                }
+                if (turnConnection is not null)
+                {
+                    _ownerLost = true;
+                    await turnConnection.DisposeAsync().ConfigureAwait(false);
+                }
+
+                if (!canStartFresh || attempt > 0)
+                {
+                    throw OwnerLostException();
+                }
+
+                // No turn has been sent yet, so starting over cannot replay a request.
+                await ResetOwnerAsync().ConfigureAwait(false);
+            }
+        }
+
+        private async Task ResetOwnerAsync()
+        {
+            var connection = _ownerConnection;
+            _ownerConnection = null;
+            _ownerId = null;
+            _ownerLost = false;
+            if (connection is not null)
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
+        private async Task OpenOwnerAsync(IIpcClient connection, CancellationToken cancellationToken)
+        {
+            try
+            {
+                var response = await connection.RequestAsync(
+                    IpcOps.ResponsesOpen,
+                    new EmptyArgs(),
+                    IpcDtosJsonContext.Default.EmptyArgs,
+                    IpcDtosJsonContext.Default.ResponsesOpenResponse,
+                    cancellationToken).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(response.OwnerId))
+                {
+                    throw new ServerException("The daemon did not return a Responses owner id.");
+                }
+
+                // Per-turn cancellation closes the turn transport, not this connection.
+                _ownerId = response.OwnerId;
+                _ownerConnection = connection;
+            }
+            catch
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+                throw;
             }
         }
 
@@ -237,6 +334,11 @@ internal sealed class IpcResponsesService : IResponsesService
             await _operationGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
             try
             {
+                if (_ownerConnection is not null)
+                {
+                    await CloseOwnerConnectionAsync(_ownerConnection).ConfigureAwait(false);
+                }
+
                 var cleanupFailures = new List<Exception>();
                 try
                 {
@@ -284,6 +386,38 @@ internal sealed class IpcResponsesService : IResponsesService
             {
                 _operationGate.Release();
                 _sessionCts.Dispose();
+            }
+        }
+
+        private async Task CloseOwnerConnectionAsync(IIpcClient connection)
+        {
+            await using (connection.ConfigureAwait(false))
+            {
+                if (_ownerLost)
+                {
+                    return;
+                }
+
+                using var cleanupCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                try
+                {
+                    await connection.RequestAsync(
+                        IpcOps.ResponsesClose,
+                        new ResponsesCloseArgs(_ownerId!),
+                        IpcDtosJsonContext.Default.ResponsesCloseArgs,
+                        IpcDtosJsonContext.Default.EmptyArgs,
+                        cleanupCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cleanupCts.IsCancellationRequested)
+                {
+                    // Closing the transport still triggers server-side cleanup.
+                }
+                catch (FoundryException ex) when (ex is DaemonUnreachableException
+                    or DaemonNotReadyException
+                    or DaemonShuttingDownException
+                    or DaemonStartupFailedException)
+                {
+                }
             }
         }
     }

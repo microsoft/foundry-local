@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System.IO.Pipes;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Daemon.Ipc.Contracts;
@@ -10,6 +11,9 @@ using Foundry.Core.Sdk;
 using Foundry.Core.Sdk.Dtos;
 using Foundry.Daemon.Ipc;
 using Foundry.Daemon.Sdk;
+using Foundry.Daemon.Sdk.Responses;
+using Foundry.Daemon.Tests.Sdk;
+using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using Pipe = System.IO.Pipelines.Pipe;
 
@@ -60,6 +64,279 @@ public class IpcConnectionHandlerTests
         var bytes = JsonSerializer.SerializeToUtf8Bytes(msg, IpcJsonContext.Default.IpcMessage);
         await NdjsonFramer.WriteFrameAsync(s, bytes, ct);
         await s.FlushAsync(ct);
+    }
+
+    [Fact]
+    public async Task Responses_owner_disconnect_drains_its_turn_and_deletes_only_its_roots()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var drainedTurns = 0;
+        var roots = 0;
+        var responses = Substitute.For<IResponsesService>();
+        var session = Substitute.For<IResponsesSession>();
+        responses.CreateSessionAsync(Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns(session);
+        session.StreamResponseAsync(Arg.Any<IReadOnlyList<ResponseInputTurn>>(), Arg.Any<string?>(),
+                Arg.Any<ChatCompletionOptions?>(), Arg.Any<CancellationToken>())
+            .Returns(call => StreamTurnAsync(call.ArgAt<string?>(1), call.ArgAt<CancellationToken>(3)));
+        var deletes = new System.Collections.Concurrent.ConcurrentQueue<(string, string?)>();
+        responses.DeleteResponseAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                call.Arg<CancellationToken>().ThrowIfCancellationRequested();
+                deletes.Enqueue((call.ArgAt<string>(0), call.ArgAt<string?>(1)));
+                return Task.CompletedTask;
+            });
+        var dispatcher = new IpcDispatcher(new StubStateProvider());
+        await using var audio = new AudioService(new FakeAudioBackend());
+        await using var chat = SdkHandlerRegistration.RegisterAll(
+            dispatcher, Substitute.For<IModelCatalogService>(), Substitute.For<IChatService>(), audio, responses);
+
+        await using var owner = await OpenPeerAsync(dispatcher, cts.Token);
+        await using var otherOwner = await OpenPeerAsync(dispatcher, cts.Token);
+        var ownerId = await OpenConversationAsync(owner);
+        var otherId = await OpenConversationAsync(otherOwner);
+        var root = await CompleteTurnAsync(ownerId, previousId: null);
+        var otherRoot = await CompleteTurnAsync(otherId, previousId: null);
+
+        await using (var canceledTurn = await OpenPeerAsync(dispatcher, cts.Token))
+        {
+            await StartTurnAsync(canceledTurn, ownerId, "block");
+            Assert.IsType<IpcStreamEvent>(await canceledTurn.ReadAsync());
+        }
+        Assert.Empty(deletes);
+        Assert.Equal("child", await CompleteTurnAsync(ownerId, root));
+
+        await using var activeTurn = await OpenPeerAsync(dispatcher, cts.Token);
+        await StartTurnAsync(activeTurn, ownerId, "block");
+        Assert.IsType<IpcStreamEvent>(await activeTurn.ReadAsync());
+        await owner.DisposeAsync();
+        Assert.Equal(2, Volatile.Read(ref drainedTurns));
+        Assert.Equal(IpcErrorKinds.ResponsesOwnerClosed,
+            Assert.IsType<IpcError>(await activeTurn.ReadAsync()).ErrorKind);
+        Assert.Equal((root, "local"), Assert.Single(deletes));
+
+        var closeArgs = JsonSerializer.SerializeToElement(
+            new ResponsesCloseArgs(otherId), SdkHandlersJsonContext.Default.ResponsesCloseArgs);
+        await activeTurn.SendRequestAsync(IpcOps.ResponsesClose, closeArgs);
+        Assert.Equal(IpcErrorKinds.ResponsesOwnerClosed,
+            Assert.IsType<IpcError>(await activeTurn.ReadAsync()).ErrorKind);
+        Assert.Equal((root, "local"), Assert.Single(deletes));
+
+        await otherOwner.SendRequestAsync(IpcOps.ResponsesClose, closeArgs);
+        Assert.IsType<IpcResponse>(await otherOwner.ReadAsync());
+        Assert.Collection(deletes,
+            item => Assert.Equal((root, "local"), item),
+            item => Assert.Equal((otherRoot, "local"), item));
+        await otherOwner.DisposeAsync();
+        Assert.Equal(2, deletes.Count);
+        await StartTurnAsync(activeTurn, otherId, previousId: null);
+        Assert.Equal(IpcErrorKinds.ResponsesOwnerClosed,
+            Assert.IsType<IpcError>(await activeTurn.ReadAsync()).ErrorKind);
+
+        async Task<string> OpenConversationAsync(TestPeer peer)
+        {
+            await peer.SendRequestAsync(IpcOps.ResponsesOpen, JsonElementHelpers.EmptyObjectElement);
+            return Assert.IsType<IpcResponse>(await peer.ReadAsync()).Result.GetProperty("owner_id").GetString()!;
+        }
+
+        Task StartTurnAsync(TestPeer peer, string id, string? previousId) =>
+            peer.SendRequestAsync(IpcOps.ResponsesComplete, JsonSerializer.SerializeToElement(
+                new ResponsesCompleteArgs("vision", [], previousId) { OwnerId = id },
+                SdkHandlersJsonContext.Default.ResponsesCompleteArgs));
+
+        async Task<string> CompleteTurnAsync(string id, string? previousId)
+        {
+            await using var turn = await OpenPeerAsync(dispatcher, cts.Token);
+            await StartTurnAsync(turn, id, previousId);
+            var terminal = Assert.IsType<IpcResponse>(await turn.ReadAsync());
+            return JsonSerializer.Deserialize(terminal.Result, SdkHandlersJsonContext.Default.ResponseChunk)!.ResponseId!;
+        }
+
+        async IAsyncEnumerable<ResponseChunk> StreamTurnAsync(
+            string? previousId, [EnumeratorCancellation] CancellationToken ct)
+        {
+            if (previousId == "block")
+            {
+                try
+                {
+                    yield return new ResponseChunk { ContentDelta = "working" };
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                }
+                finally
+                {
+                    Interlocked.Increment(ref drainedTurns);
+                }
+                yield break;
+            }
+
+            var id = previousId is null ? $"root-{Interlocked.Increment(ref roots)}" : "child";
+            yield return new ResponseChunk { ResponseId = id, CatalogName = "local" };
+        }
+    }
+
+    [Fact]
+    public async Task Responses_cleanup_deletes_tracked_roots_even_if_an_active_turn_does_not_drain()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var responses = Substitute.For<IResponsesService>();
+        var conversation = new ResponsesConversation(responses, NullLogger.Instance, TimeSpan.Zero);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(conversation.TryTrackRoot("root", "local"));
+        var active = conversation.RunTurnAsync(_ => release.Task, cts.Token);
+        var queued = conversation.RunTurnAsync(
+            _ => throw new InvalidOperationException("The queued turn should not start."), cts.Token);
+        try
+        {
+            await conversation.CleanupAsync().WaitAsync(cts.Token);
+            Assert.False(active.IsCompleted);
+            Assert.False(await queued.WaitAsync(cts.Token));
+            await responses.Received(1).DeleteResponseAsync("root", "local", Arg.Any<CancellationToken>());
+            Assert.False(conversation.TryTrackRoot("late", "local"));
+        }
+        finally
+        {
+            release.TrySetResult();
+            await active.WaitAsync(cts.Token);
+        }
+    }
+
+    [Fact]
+    public async Task Responses_open_delivery_failure_discards_the_owner()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var dispatcher = new IpcDispatcher(new StubStateProvider());
+        await using var audio = new AudioService(new FakeAudioBackend());
+        var responses = Substitute.For<IResponsesService>();
+        await using var chat = SdkHandlerRegistration.RegisterAll(
+            dispatcher, Substitute.For<IModelCatalogService>(), Substitute.For<IChatService>(), audio, responses);
+        await using var stream = new FailFirstFlushStream();
+        using var channel = new IpcResponseChannel(stream);
+        await dispatcher.DispatchAsync(new IpcRequest(IpcOps.ResponsesOpen, JsonElementHelpers.EmptyObjectElement),
+            channel, cts.Token);
+
+        stream.Position = 0;
+        await using var frames = NdjsonFramer.ReadFramesAsync(stream, cts.Token).GetAsyncEnumerator(cts.Token);
+        Assert.True(await frames.MoveNextAsync());
+        var unsent = Assert.IsType<IpcResponse>(
+            JsonSerializer.Deserialize(frames.Current.Span, IpcJsonContext.Default.IpcMessage));
+        var ownerId = unsent.Result.GetProperty("owner_id").GetString();
+        await using var turn = await OpenPeerAsync(dispatcher, cts.Token);
+        await turn.SendRequestAsync(IpcOps.ResponsesComplete, JsonSerializer.SerializeToElement(
+            new ResponsesCompleteArgs("vision", []) { OwnerId = ownerId },
+            SdkHandlersJsonContext.Default.ResponsesCompleteArgs));
+        Assert.Equal(IpcErrorKinds.ResponsesOwnerClosed, Assert.IsType<IpcError>(await turn.ReadAsync()).ErrorKind);
+        await responses.DidNotReceive().CreateSessionAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    private sealed class FailFirstFlushStream : MemoryStream
+    {
+        private bool _failed;
+
+        public override Task FlushAsync(CancellationToken cancellationToken)
+        {
+            if (_failed)
+            {
+                return base.FlushAsync(cancellationToken);
+            }
+            _failed = true;
+            return Task.FromException(new IOException("Could not deliver the open response."));
+        }
+    }
+
+    [Fact]
+    public async Task Audio_control_disconnect_releases_its_session_but_events_disconnect_does_not()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var backend = new FakeAudioBackend();
+        await using var audio = new AudioService(backend);
+        var dispatcher = new IpcDispatcher(new StubStateProvider());
+        var catalog = Substitute.For<IModelCatalogService>();
+        catalog.ResolveModelIdAsync("whisper", Arg.Any<CancellationToken>()).Returns("whisper-cpu:1");
+        await using var chat = SdkHandlerRegistration.RegisterAll(
+            dispatcher, catalog, Substitute.For<IChatService>(), audio);
+
+        await using var control = await OpenPeerAsync(dispatcher, cts.Token);
+        await using var other = await OpenPeerAsync(dispatcher, cts.Token);
+        var sessionId = await OpenLiveAsync(control);
+        var otherId = await OpenLiveAsync(other);
+        var session = backend.OpenedSessions[0];
+        var otherSession = backend.OpenedSessions[1];
+
+        await using (var events = await OpenPeerAsync(dispatcher, cts.Token))
+        {
+            await events.SendRequestAsync(IpcOps.AudioLiveEvents, JsonSerializer.SerializeToElement(
+                new AudioLiveEventsArgs(sessionId), SdkHandlersJsonContext.Default.AudioLiveEventsArgs));
+            await session.PushEventAsync(new TranscriptionEvent { Text = "hello" });
+            Assert.IsType<IpcStreamEvent>(await events.ReadAsync());
+        }
+        Assert.NotNull(audio.GetLiveSession(sessionId));
+        Assert.Equal(0, session.DisposeCalls);
+
+        await control.DisposeAsync();
+        Assert.Null(audio.GetLiveSession(sessionId));
+        Assert.Equal(1, session.DisposeCalls);
+        Assert.Equal(0, session.StopCalls);
+        Assert.NotNull(audio.GetLiveSession(otherId));
+        Assert.Equal(0, otherSession.DisposeCalls);
+
+        await other.SendRequestAsync(IpcOps.AudioLiveStop, JsonSerializer.SerializeToElement(
+            new AudioLiveStopArgs(otherId), SdkHandlersJsonContext.Default.AudioLiveStopArgs));
+        Assert.IsType<IpcResponse>(await other.ReadAsync());
+        await other.DisposeAsync();
+        Assert.Null(audio.GetLiveSession(otherId));
+        Assert.Equal(1, otherSession.StopCalls);
+        Assert.Equal(1, otherSession.DisposeCalls);
+
+        static async Task<string> OpenLiveAsync(TestPeer peer)
+        {
+            await peer.SendRequestAsync(IpcOps.AudioLiveOpen, JsonSerializer.SerializeToElement(
+                new AudioLiveOpenArgs("whisper", null), SdkHandlersJsonContext.Default.AudioLiveOpenArgs));
+            return Assert.IsType<IpcResponse>(await peer.ReadAsync()).Result.GetProperty("session_id").GetString()!;
+        }
+    }
+
+    private static async Task<TestPeer> OpenPeerAsync(IpcDispatcher dispatcher, CancellationToken ct)
+    {
+        var (client, server) = DuplexPipePair.Create();
+        var serverTask = new IpcConnectionHandler(server, ownsStream: true, dispatcher, "daemon-test").RunAsync(ct);
+        var peer = new TestPeer(client, serverTask, ct);
+        try
+        {
+            await SendAsync(client, new DaemonHandshakeMessage(HandshakeRoles.Client, ProtocolVersion.Current, "test"), ct);
+            var handshake = Assert.IsType<DaemonHandshakeMessage>(await peer.ReadAsync());
+            Assert.Equal(dispatcher.HasHandler(IpcOps.ResponsesOpen), handshake.SupportsResponsesOwnership);
+            return peer;
+        }
+        catch
+        {
+            await peer.DisposeAsync();
+            throw;
+        }
+    }
+
+    private sealed class TestPeer(Stream stream, Task server, CancellationToken ct) : IAsyncDisposable
+    {
+        private readonly IAsyncEnumerator<ReadOnlyMemory<byte>> _frames =
+            NdjsonFramer.ReadFramesAsync(stream, ct).GetAsyncEnumerator(ct);
+        private bool _disposed;
+
+        public Task SendRequestAsync(string op, JsonElement payload) =>
+            SendAsync(stream, new IpcRequest(op, payload), ct);
+
+        public async Task<IpcMessage?> ReadAsync()
+        {
+            Assert.True(await _frames.MoveNextAsync());
+            return JsonSerializer.Deserialize(_frames.Current.Span, IpcJsonContext.Default.IpcMessage);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (_disposed) { return; }
+            _disposed = true;
+            await _frames.DisposeAsync();
+            await stream.DisposeAsync();
+            await server.WaitAsync(ct);
+        }
     }
 
     [Theory]

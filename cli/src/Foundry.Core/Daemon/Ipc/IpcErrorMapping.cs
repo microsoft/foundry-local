@@ -64,6 +64,8 @@ public static class IpcErrorMapping
                 error.Message,
                 hint ?? "Run 'foundry model list' to see available models."),
             IpcErrorKinds.ServerError => new ServerException(error.Message, hint),
+            IpcErrorKinds.ResponsesOwnerLimit => new ServerException(
+                error.Message, "Close or clear an existing image-chat conversation, then try again."),
             IpcErrorKinds.NetworkError => new NetworkException(error.Message, hint),
             IpcErrorKinds.SslError => new NetworkException(
                 error.Message,

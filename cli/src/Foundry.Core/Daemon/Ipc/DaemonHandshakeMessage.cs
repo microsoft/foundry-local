@@ -31,7 +31,12 @@ public sealed record DaemonHandshakeMessage(
     [property: JsonPropertyName("role")] string Role,
     [property: JsonPropertyName("protocol_version")] int ProtocolVersion,
     [property: JsonPropertyName("app_version")] string AppVersion)
-    : IpcMessage;
+    : IpcMessage
+{
+    [JsonPropertyName("responses_ownership")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SupportsResponsesOwnership { get; init; }
+}
 
 /// <summary>Stable role tokens for <see cref="DaemonHandshakeMessage.Role"/>.</summary>
 public static class HandshakeRoles

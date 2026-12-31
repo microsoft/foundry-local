@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Daemon.Ipc.Contracts;
@@ -264,9 +265,105 @@ internal static class SdkHandlerRegistration
 
         if (responses is not null)
         {
+            var conversations = new ConcurrentDictionary<string, (IpcResponseChannel Owner,
+                ResponsesConversation Conversation, Action Unregister)>(StringComparer.Ordinal);
+
+            async ValueTask CloseResponsesAsync(string ownerId)
+            {
+                if (conversations.TryRemove(ownerId, out var entry))
+                {
+                    entry.Unregister();
+                    await entry.Conversation.CleanupAsync().ConfigureAwait(false);
+                }
+            }
+
+            dispatcher.RegisterHandler(IpcOps.ResponsesOpen, async (req, channel, ct) =>
+            {
+                if (channel is not IpcResponseChannel connection)
+                {
+                    throw new InvalidOperationException("Responses ownership requires an IPC connection.");
+                }
+
+                if (connection.IsResponsesOwner)
+                {
+                    await SendInvalidArgsAsync(req, channel, "This IPC connection already has a Responses owner slot.", ct)
+                        .ConfigureAwait(false);
+                    return;
+                }
+                if (!connection.TryReserveResponsesOwnerSlot())
+                {
+                    await channel.SendErrorAsync(req.CorrelationId, req.OpId, IpcErrorKinds.ResponsesOwnerLimit,
+                        "The daemon has reached its limit of open image-chat conversations.",
+                        JsonElementHelpers.NullElement, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                var ownerId = Guid.NewGuid().ToString("N");
+                var conversation = new ResponsesConversation(responses, chatLog, TimeSpan.FromSeconds(5));
+                var unregister = connection.RegisterDisconnectCleanup(() => CloseResponsesAsync(ownerId));
+                conversations[ownerId] = (connection, conversation, unregister);
+                try
+                {
+                    var payload = JsonSerializer.SerializeToElement(
+                        new ResponsesOpenResponse(ownerId), SdkHandlersJsonContext.Default.ResponsesOpenResponse);
+                    await channel.SendResponseAsync(req.CorrelationId, req.OpId, payload, ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    try
+                    {
+                        await CloseResponsesAsync(ownerId).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        connection.ReleaseResponsesOwnerSlot();
+                    }
+                    throw;
+                }
+            });
+
+            dispatcher.RegisterHandler(IpcOps.ResponsesClose, async (req, channel, ct) =>
+            {
+                var args = DeserializeArgs(req, SdkHandlersJsonContext.Default.ResponsesCloseArgs);
+                if (args.OwnerId is null || !conversations.TryGetValue(args.OwnerId, out var entry)
+                    || !ReferenceEquals(entry.Owner, channel))
+                {
+                    await SendOwnerClosedAsync(req, channel, ct).ConfigureAwait(false);
+                    return;
+                }
+                await CloseResponsesAsync(args.OwnerId).ConfigureAwait(false);
+                await channel.SendResponseAsync(req.CorrelationId, req.OpId, JsonElementHelpers.EmptyObjectElement, ct)
+                    .ConfigureAwait(false);
+            });
+
+            static Task SendOwnerClosedAsync(IpcRequest req, IIpcResponseChannel channel, CancellationToken ct) =>
+                channel.SendErrorAsync(req.CorrelationId, req.OpId, IpcErrorKinds.ResponsesOwnerClosed,
+                    "The owning Responses connection is no longer available.", JsonElementHelpers.NullElement, ct);
+
             dispatcher.RegisterHandler(IpcOps.ResponsesComplete, async (req, channel, ct) =>
             {
                 var args = DeserializeArgs(req, SdkHandlersJsonContext.Default.ResponsesCompleteArgs);
+                if (args.OwnerId is null)
+                {
+                    await CompleteResponsesAsync(req, channel, args, conversation: null, ct).ConfigureAwait(false);
+                    return;
+                }
+                if (!conversations.TryGetValue(args.OwnerId, out var entry)
+                    || !await entry.Conversation.RunTurnAsync(
+                        turnToken => CompleteResponsesAsync(req, channel, args, entry.Conversation, turnToken), ct)
+                        .ConfigureAwait(false))
+                {
+                    await SendOwnerClosedAsync(req, channel, ct).ConfigureAwait(false);
+                }
+            });
+
+            async Task CompleteResponsesAsync(
+                IpcRequest req,
+                IIpcResponseChannel channel,
+                ResponsesCompleteArgs args,
+                ResponsesConversation? conversation,
+                CancellationToken ct)
+            {
                 chatLog.LogDebug(
                     "Responses completion request received, alias={AliasOrId} corr={CorrelationId} prev={Previous}",
                     args.AliasOrId,
@@ -311,6 +408,7 @@ internal static class SdkHandlerRegistration
 
                 if (terminal is null)
                 {
+                    ct.ThrowIfCancellationRequested();
                     throw new Foundry.Core.Errors.ServerException(
                         "The local Responses server stream ended without a terminal 'response.completed' event.");
                 }
@@ -325,13 +423,21 @@ internal static class SdkHandlerRegistration
                 }
                 catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException)
                 {
-                    await ResponsesCleanup.DeleteUndeliveredResponseAsync(
-                        terminalResponseId!,
-                        (responseId, cleanupToken) => responses.DeleteResponseAsync(responseId, terminalCatalogName, cleanupToken),
-                        chatLog).ConfigureAwait(false);
+                    await DeleteTerminalAsync().ConfigureAwait(false);
                     throw;
                 }
-            });
+                if (args.PreviousResponseId is null && conversation is not null
+                    && !conversation.TryTrackRoot(terminalResponseId!, terminalCatalogName))
+                {
+                    // A turn that outlasts the drain is responsible for a root it creates late.
+                    await DeleteTerminalAsync().ConfigureAwait(false);
+                }
+
+                Task DeleteTerminalAsync() => ResponsesCleanup.DeleteBestEffortAsync(
+                    terminalResponseId!,
+                    (responseId, cleanupToken) => responses.DeleteResponseAsync(responseId, terminalCatalogName, cleanupToken),
+                    chatLog);
+            }
 
             dispatcher.RegisterHandler(IpcOps.ResponsesDelete, async (req, channel, ct) =>
             {
@@ -402,6 +508,10 @@ internal static class SdkHandlerRegistration
                 ct).ConfigureAwait(false);
             try
             {
+                if (channel is IpcResponseChannel connection)
+                {
+                    session.SetDisconnectCleanupRegistration(connection.RegisterDisconnectCleanup(session.DisposeAsync));
+                }
                 var resp = new AudioLiveOpenResponse(session.SessionId);
                 var payload = JsonSerializer.SerializeToElement(resp, SdkHandlersJsonContext.Default.AudioLiveOpenResponse);
                 await channel.SendResponseAsync(req.CorrelationId, req.OpId, payload, ct).ConfigureAwait(false);

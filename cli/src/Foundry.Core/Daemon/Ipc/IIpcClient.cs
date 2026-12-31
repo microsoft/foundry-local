@@ -24,6 +24,8 @@ namespace Foundry.Core.Daemon.Ipc;
 /// </remarks>
 public interface IIpcClient : IAsyncDisposable
 {
+    bool SupportsResponsesOwnership => false;
+
     /// <summary>
     /// Performs a unary request/response op. Sends an <see cref="IpcRequest"/>,
     /// awaits the matching <see cref="IpcResponse"/>. Streaming progress

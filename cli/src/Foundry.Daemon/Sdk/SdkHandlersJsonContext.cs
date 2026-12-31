@@ -24,6 +24,8 @@ namespace Foundry.Daemon.Sdk;
 [JsonSerializable(typeof(DecisionResult))]
 [JsonSerializable(typeof(ResponsesCompleteArgs))]
 [JsonSerializable(typeof(ResponsesDeleteArgs))]
+[JsonSerializable(typeof(ResponsesOpenResponse))]
+[JsonSerializable(typeof(ResponsesCloseArgs))]
 [JsonSerializable(typeof(AudioTranscribeFileArgs))]
 [JsonSerializable(typeof(AudioLiveOpenArgs))]
 [JsonSerializable(typeof(AudioLiveOpenResponse))]

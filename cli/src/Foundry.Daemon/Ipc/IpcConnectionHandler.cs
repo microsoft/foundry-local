@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Foundry.Core.Daemon.Ipc;
 using Foundry.Core.Errors;
@@ -41,6 +42,7 @@ public sealed class IpcConnectionHandler
 
     internal TimeSpan HandshakeTimeout { get; init; } = DefaultHandshakeTimeout;
     internal TimeProvider HandshakeTimeProvider { get; init; } = TimeProvider.System;
+    internal IpcResponsesOwnerBudget? ResponsesOwnerBudget { get; init; }
 
     public IpcConnectionHandler(
         Stream stream,
@@ -70,7 +72,7 @@ public sealed class IpcConnectionHandler
     {
         using var connectionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var connectionToken = connectionCts.Token;
-        using var channel = new IpcResponseChannel(_stream);
+        using var channel = new IpcResponseChannel(_stream, ResponsesOwnerBudget);
         // Single shared frame enumerator — the framer's internal buffer must
         // not be discarded mid-connection, otherwise over-read bytes
         // following the handshake frame would be lost.
@@ -137,9 +139,9 @@ public sealed class IpcConnectionHandler
         }
         finally
         {
-            connectionCts.Cancel();
             try
             {
+                connectionCts.Cancel();
                 if (nextFrame is not null)
                 {
                     try
@@ -154,9 +156,16 @@ public sealed class IpcConnectionHandler
             }
             finally
             {
-                if (_ownsStream)
+                try
                 {
-                    await _stream.DisposeAsync().ConfigureAwait(false);
+                    if (_ownsStream)
+                    {
+                        await _stream.DisposeAsync().ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    await channel.CleanupAsync(_logger).ConfigureAwait(false);
                 }
             }
         }
@@ -234,7 +243,10 @@ public sealed class IpcConnectionHandler
         var serverHandshake = new DaemonHandshakeMessage(
             HandshakeRoles.Server,
             ProtocolVersion.Current,
-            _serverAppVersion);
+            _serverAppVersion)
+        {
+            SupportsResponsesOwnership = ResponsesOwnerBudget?.Enabled != false && _dispatcher.HasHandler(IpcOps.ResponsesOpen),
+        };
 
         var bytes = JsonSerializer.SerializeToUtf8Bytes<IpcMessage>(serverHandshake, IpcJsonContext.Default.IpcMessage);
         await NdjsonFramer.WriteFrameAsync(_stream, bytes, cancellationToken).ConfigureAwait(false);
@@ -286,6 +298,35 @@ public sealed class IpcConnectionHandler
     }
 }
 
+internal sealed class IpcResponsesOwnerBudget(int capacity)
+{
+    private readonly Lock _sync = new();
+    private int _available = capacity;
+
+    public bool Enabled { get; } = capacity > 0;
+
+    public bool TryAcquire()
+    {
+        lock (_sync)
+        {
+            if (_available == 0)
+            {
+                return false;
+            }
+            _available--;
+            return true;
+        }
+    }
+
+    public void Release()
+    {
+        lock (_sync)
+        {
+            _available++;
+        }
+    }
+}
+
 /// <summary>
 /// Default <see cref="IIpcResponseChannel"/> implementation: serializes
 /// messages with the source-gen <see cref="IpcJsonContext"/> and writes
@@ -295,16 +336,69 @@ public sealed class IpcConnectionHandler
 internal sealed class IpcResponseChannel : IIpcResponseChannel, IDisposable
 {
     private readonly Stream _stream;
+    private readonly IpcResponsesOwnerBudget? _responsesOwnerBudget;
     private readonly SemaphoreSlim _mutex = new(1, 1);
     private int _requestInProgress;
+    private readonly ConcurrentDictionary<object, Func<ValueTask>> _disconnectCleanup = new();
 
     internal bool IsRequestInProgress => Volatile.Read(ref _requestInProgress) != 0;
 
     internal void BeginRequest() => Volatile.Write(ref _requestInProgress, 1);
 
-    public IpcResponseChannel(Stream stream)
+    public IpcResponseChannel(Stream stream, IpcResponsesOwnerBudget? responsesOwnerBudget = null)
     {
         _stream = stream;
+        _responsesOwnerBudget = responsesOwnerBudget;
+    }
+
+    internal bool IsResponsesOwner { get; private set; }
+
+    internal bool TryReserveResponsesOwnerSlot()
+    {
+        if (IsResponsesOwner || _responsesOwnerBudget?.TryAcquire() == false)
+        {
+            return false;
+        }
+        IsResponsesOwner = true;
+        return true;
+    }
+
+    internal void ReleaseResponsesOwnerSlot()
+    {
+        if (!IsResponsesOwner)
+        {
+            return;
+        }
+        IsResponsesOwner = false;
+        _responsesOwnerBudget?.Release();
+    }
+
+    internal Action RegisterDisconnectCleanup(Func<ValueTask> cleanup)
+    {
+        var key = new object();
+        _disconnectCleanup[key] = cleanup;
+        return () => _disconnectCleanup.TryRemove(key, out _);
+    }
+
+    internal async Task CleanupAsync(ILogger? logger)
+    {
+        foreach (var key in _disconnectCleanup.Keys)
+        {
+            if (!_disconnectCleanup.TryRemove(key, out var cleanup))
+            {
+                continue;
+            }
+
+            try
+            {
+                await cleanup().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                try { logger?.LogWarning(ex, "IPC disconnect cleanup failed."); }
+                catch (Exception) { /* Continue cleaning up the remaining resources. */ }
+            }
+        }
     }
 
     public Task SendProgressAsync(string correlationId, string opId, string stage, double? percent, string? message, JsonElement payload, CancellationToken cancellationToken)
@@ -341,5 +435,9 @@ internal sealed class IpcResponseChannel : IIpcResponseChannel, IDisposable
         }
     }
 
-    public void Dispose() => _mutex.Dispose();
+    public void Dispose()
+    {
+        ReleaseResponsesOwnerSlot();
+        _mutex.Dispose();
+    }
 }

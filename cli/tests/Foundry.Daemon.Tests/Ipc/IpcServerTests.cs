@@ -8,9 +8,15 @@ using System.Security.Principal;
 using System.Text.Json;
 using Foundry.Core.Daemon;
 using Foundry.Core.Daemon.Ipc;
+using Foundry.Core.Daemon.Ipc.Contracts;
 using Foundry.Core.Errors;
+using Foundry.Core.Sdk;
+using Foundry.Core.Sdk.Dtos;
 using Foundry.Daemon.Ipc;
+using Foundry.Daemon.Sdk;
+using Foundry.Daemon.Tests.Sdk;
 using Microsoft.Win32.SafeHandles;
+using NSubstitute;
 
 namespace Foundry.Daemon.Tests.Ipc;
 
@@ -84,6 +90,90 @@ public class IpcServerTests
         finally
         {
             await server.StopAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task Responses_owner_limit_leaves_capacity_for_turns_and_status()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var address = CreateIsolatedAddress();
+        var dispatcher = new IpcDispatcher(new StubStateProvider());
+        var responses = Substitute.For<IResponsesService>();
+        var session = Substitute.For<IResponsesSession>();
+        responses.CreateSessionAsync("vision", Arg.Any<CancellationToken>()).Returns(session);
+        session.StreamResponseAsync(Arg.Any<IReadOnlyList<ResponseInputTurn>>(), null, null, Arg.Any<CancellationToken>())
+            .Returns(_ => CompleteTurnAsync());
+        await using var audio = new AudioService(new FakeAudioBackend());
+        await using var chat = SdkHandlerRegistration.RegisterAll(
+            dispatcher, Substitute.For<IModelCatalogService>(), Substitute.For<IChatService>(), audio, responses);
+        dispatcher.RegisterHandler(IpcOps.DaemonStatus, (req, channel, ct) =>
+            channel.SendResponseAsync(req.CorrelationId, req.OpId, JsonElementHelpers.EmptyObjectElement, ct));
+        await using var server = new IpcServer(address, dispatcher, "daemon-test", maxConcurrency: 2);
+        await server.StartAsync(cts.Token);
+
+        await using var owner = await OpenConnectionAsync();
+        var opened = Assert.IsType<IpcResponse>(await SendRequestAsync(owner, IpcOps.ResponsesOpen));
+        var ownerId = opened.Result.GetProperty("owner_id").GetString()!;
+        await using var work = await OpenConnectionAsync();
+        var rejected = Assert.IsType<IpcError>(await SendRequestAsync(work, IpcOps.ResponsesOpen));
+        Assert.Equal(IpcErrorKinds.ResponsesOwnerLimit, rejected.ErrorKind);
+
+        var turn = Assert.IsType<IpcResponse>(await SendRequestAsync(work, IpcOps.ResponsesComplete,
+            JsonSerializer.SerializeToElement(new ResponsesCompleteArgs("vision", []) { OwnerId = ownerId },
+                SdkHandlersJsonContext.Default.ResponsesCompleteArgs)));
+        Assert.Equal("root", JsonSerializer.Deserialize(turn.Result, SdkHandlersJsonContext.Default.ResponseChunk)!.ResponseId);
+        Assert.IsType<IpcResponse>(await SendRequestAsync(work, IpcOps.DaemonStatus));
+
+        Assert.IsType<IpcResponse>(await SendRequestAsync(owner, IpcOps.ResponsesClose,
+            JsonSerializer.SerializeToElement(new ResponsesCloseArgs(ownerId), SdkHandlersJsonContext.Default.ResponsesCloseArgs)));
+        rejected = Assert.IsType<IpcError>(await SendRequestAsync(work, IpcOps.ResponsesOpen));
+        Assert.Equal(IpcErrorKinds.ResponsesOwnerLimit, rejected.ErrorKind);
+        await owner.DisposeAsync();
+
+        // The socket close is observed asynchronously by the server.
+        IpcMessage? nextOwner;
+        while ((nextOwner = await SendRequestAsync(work, IpcOps.ResponsesOpen)) is IpcError error)
+        {
+            Assert.Equal(IpcErrorKinds.ResponsesOwnerLimit, error.ErrorKind);
+            await Task.Delay(TimeSpan.FromMilliseconds(10), cts.Token);
+        }
+        Assert.IsType<IpcResponse>(nextOwner);
+
+        async Task<Stream> OpenConnectionAsync()
+        {
+            var stream = await ConnectClientAsync(address, cts.Token);
+            try
+            {
+                await SendAsync(stream, new DaemonHandshakeMessage(HandshakeRoles.Client, ProtocolVersion.Current, "test"),
+                    cts.Token);
+                Assert.True(Assert.IsType<DaemonHandshakeMessage>(await ReadFrameAsync(stream)).SupportsResponsesOwnership);
+                return stream;
+            }
+            catch
+            {
+                await stream.DisposeAsync();
+                throw;
+            }
+        }
+
+        async Task<IpcMessage?> SendRequestAsync(Stream stream, string op, JsonElement? args = null)
+        {
+            await SendAsync(stream, new IpcRequest(op, args ?? JsonElementHelpers.EmptyObjectElement), cts.Token);
+            return await ReadFrameAsync(stream);
+        }
+
+        async Task<IpcMessage?> ReadFrameAsync(Stream stream)
+        {
+            await using var frames = NdjsonFramer.ReadFramesAsync(stream, cts.Token).GetAsyncEnumerator(cts.Token);
+            Assert.True(await frames.MoveNextAsync());
+            return JsonSerializer.Deserialize(frames.Current.Span, IpcJsonContext.Default.IpcMessage);
+        }
+
+        static async IAsyncEnumerable<ResponseChunk> CompleteTurnAsync()
+        {
+            yield return new ResponseChunk { ResponseId = "root" };
+            await Task.CompletedTask;
         }
     }
 

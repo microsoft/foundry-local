@@ -135,6 +135,12 @@ public static class IpcErrorKinds
     /// <summary>Generation stopped at the configured output-token limit.</summary>
     public const string GenerationLimit = "generation_limit";
 
+    /// <summary>The owning Responses connection is no longer available.</summary>
+    public const string ResponsesOwnerClosed = "responses_owner_closed";
+
+    /// <summary>The daemon has no available Responses owner slot.</summary>
+    public const string ResponsesOwnerLimit = "responses_owner_limit";
+
     /// <summary>Operation was cancelled without a caller-cancelled connection.</summary>
     public const string OperationCancelled = "operation_cancelled";
 

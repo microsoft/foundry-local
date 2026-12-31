@@ -9,7 +9,7 @@ internal static class ResponsesCleanup
 {
     private static readonly TimeSpan DeleteTimeout = TimeSpan.FromSeconds(5);
 
-    public static async Task DeleteUndeliveredResponseAsync(
+    public static async Task DeleteBestEffortAsync(
         string responseId,
         Func<string, CancellationToken, Task> deleteAsync,
         ILogger logger)
@@ -25,7 +25,7 @@ internal static class ResponsesCleanup
             {
                 logger.LogWarning(
                     ex,
-                    "Timed out deleting undelivered Responses result {ResponseId}.",
+                    "Timed out deleting Responses result {ResponseId}.",
                     responseId);
             }
             catch (Exception)
@@ -39,7 +39,7 @@ internal static class ResponsesCleanup
             {
                 logger.LogWarning(
                     ex,
-                    "Failed to delete undelivered Responses result {ResponseId}.",
+                    "Failed to delete Responses result {ResponseId}.",
                     responseId);
             }
             catch (Exception)
@@ -69,7 +69,7 @@ internal sealed class StoredResponseOwnership(
 
     public ValueTask DisposeAsync() =>
         !_transferred && _responseId is not null
-            ? new ValueTask(ResponsesCleanup.DeleteUndeliveredResponseAsync(
+            ? new ValueTask(ResponsesCleanup.DeleteBestEffortAsync(
                 _responseId,
                 deleteAsync,
                 logger))

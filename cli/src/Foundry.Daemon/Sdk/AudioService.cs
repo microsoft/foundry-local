@@ -269,6 +269,7 @@ internal sealed class AudioService : IAudioService, IAsyncDisposable
         private Task? _stopTask;
         private Task? _disposeTask;
         private TaskCompletionSource? _appendsDrained;
+        private Action? _unregisterDisconnectCleanup;
         private int _activeAppends;
         private bool _closing;
 
@@ -285,6 +286,21 @@ internal sealed class AudioService : IAudioService, IAsyncDisposable
         }
 
         public string SessionId { get; }
+
+        internal void SetDisconnectCleanupRegistration(Action unregister)
+        {
+            lock (_stopSync)
+            {
+                if (_disposeTask is not null)
+                {
+                    unregister();
+                }
+                else
+                {
+                    _unregisterDisconnectCleanup = unregister;
+                }
+            }
+        }
 
         public async ValueTask AppendAsync(ReadOnlyMemory<byte> pcm, CancellationToken cancellationToken = default)
         {
@@ -390,7 +406,10 @@ internal sealed class AudioService : IAudioService, IAsyncDisposable
                 lock (_lifecycleSync)
                 {
                     _closing = true;
-                    return new ValueTask(_disposeTask ??= DisposeCoreAsync(_stopTask));
+                    var disposeTask = _disposeTask ??= DisposeCoreAsync(_stopTask);
+                    _unregisterDisconnectCleanup?.Invoke();
+                    _unregisterDisconnectCleanup = null;
+                    return new ValueTask(disposeTask);
                 }
             }
         }

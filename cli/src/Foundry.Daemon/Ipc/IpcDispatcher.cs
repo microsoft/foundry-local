@@ -86,6 +86,8 @@ public sealed class IpcDispatcher
     /// </summary>
     public IReadOnlyCollection<string> RegisteredOps => _handlers.Keys;
 
+    internal bool HasHandler(string opId) => _handlers.ContainsKey(opId);
+
     /// <summary>
     /// Verifies every <see cref="OpFamily.Lifecycle"/> op in
     /// <see cref="IpcOpRegistry.KnownOps"/> has a registered handler. Called
