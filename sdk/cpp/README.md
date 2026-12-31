@@ -103,6 +103,14 @@ clears an inherited default for that request.
 For OpenAI JSON requests, the payload takes precedence over request options, followed
 by session defaults. Omitting kwargs inherits the session default, if any.
 
+### WinML execution providers on Windows
+
+For custom native deployments, place `Microsoft.Windows.AI.MachineLearning.dll` beside
+`foundry_local.dll`, or register its directory with `AddDllDirectory` in the process that
+loads the SDK before creating a manager. The fallback also searches the application directory
+and System32, but does not implicitly search `PATH` or the current working directory.
+If WinML is unavailable, the manager starts without WinML providers.
+
 ### CUDA acceleration
 
 On Windows and Linux (x64 and ARM64), Foundry Local downloads and verifies only the
