@@ -79,6 +79,20 @@ std::string BuildHarmonyGrammar(const ToolCallContext& context) {
   return grammar.str();
 }
 
+std::string BuildNativeJsonToolRetryGrammar(const ToolCallContext& ctx) {
+  std::ostringstream grammar;
+  grammar << R"(start: tool_json_ws name tool_json_comma "\"arguments\"" tool_json_colon )"
+          << "arguments tool_json_ws \"}\" tool_json_ws "
+          << RenderLarkMarker(ctx.tool_call_end, ctx.tool_call_end_token_id) << "\nname: ";
+  const auto names = ctx.tool_plan->AllowedNames();
+  for (size_t i = 0; i < names.size(); ++i) {
+    grammar << (i == 0 ? "" : " | ") << EscapeLarkLiteral(nlohmann::json(names[i]).dump());
+  }
+
+  grammar << "\n" << ctx.tool_plan->ObjectGrammar("arguments");
+  return grammar.str();
+}
+
 }  // namespace
 
 std::string EscapeLarkLiteral(const std::string& text) {
@@ -104,6 +118,7 @@ std::string BuildLarkGrammar(const ToolCallContext& ctx, bool prompt_opens_reaso
   if (!ctx.tool_plan || !ctx.HasToolCallTokens()) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "structured tool guidance requires a plan and tool boundary markers");
   }
+  if (ctx.native_json_retry) return BuildNativeJsonToolRetryGrammar(ctx);
 
   const auto valid_id = [](std::optional<int32_t> id) { return id && *id >= 0; };
   if (ctx.supports_reasoning &&

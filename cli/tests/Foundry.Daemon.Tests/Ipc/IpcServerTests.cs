@@ -401,6 +401,60 @@ public class IpcServerTests
     }
 
     [Fact]
+    public async Task WindowsServer_HoldsUserOnlyGlobalSingletonForPipe()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var address = CreateIsolatedAddress();
+        var dispatcher = new IpcDispatcher(new StubStateProvider());
+        await using var server = new IpcServer(address, dispatcher, "daemon-test");
+        await server.StartAsync();
+
+        var mutexName = IpcServer.BuildWindowsSingletonMutexName(address.Value);
+        using var mutex = Mutex.OpenExisting($@"Global\{mutexName}",
+            new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false });
+
+        var samePipe = DaemonAddress.FromEndpoint(address.Kind, address.Value.ToUpperInvariant());
+        await using var duplicate = new IpcServer(samePipe, dispatcher, "daemon-test");
+        await Assert.ThrowsAsync<Foundry.Daemon.Lifecycle.Contracts.DaemonBindContentionException>(
+            () => duplicate.StartAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Server_reclaims_slot_after_incomplete_handshake(bool sendPartialFrame)
+    {
+        var address = CreateIsolatedAddress();
+        var dispatcher = new IpcDispatcher(new StubStateProvider());
+        await using var server = new IpcServer(address, dispatcher, "daemon-test", maxConcurrency: 1)
+        {
+            HandshakeTimeout = TimeSpan.FromMilliseconds(500),
+        };
+        await server.StartAsync();
+
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var incomplete = await ConnectClientAsync(address, watchdog.Token);
+        if (sendPartialFrame)
+        {
+            await incomplete.WriteAsync("{"u8.ToArray(), watchdog.Token);
+        }
+
+        Assert.Equal(0, await incomplete.ReadAsync(new byte[1], watchdog.Token));
+        await using var healthy = await ConnectClientAsync(address, watchdog.Token);
+        await SendAsync(healthy, new DaemonHandshakeMessage(HandshakeRoles.Client, ProtocolVersion.Current, "client-test"),
+            watchdog.Token);
+        await using var frames = NdjsonFramer.ReadFramesAsync(healthy, watchdog.Token).GetAsyncEnumerator();
+        Assert.True(await frames.MoveNextAsync());
+        var reply = Assert.IsType<DaemonHandshakeMessage>(
+            JsonSerializer.Deserialize(frames.Current.Span, IpcJsonContext.Default.IpcMessage));
+        Assert.Equal(HandshakeRoles.Server, reply.Role);
+    }
+
+    [Fact]
     public async Task Server_StartAsync_throws_when_called_twice()
     {
         var address = CreateIsolatedAddress();

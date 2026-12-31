@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+using System.Globalization;
 using Foundry.Core.Config;
 using Foundry.Core.Daemon;
 using Microsoft.AI.Foundry.Local;
@@ -22,6 +23,7 @@ internal sealed class FoundryManagerFactory : IFoundryManagerFactory
     private readonly string? _logsDir;
     private readonly ILogger _logger;
     private WindowsCudaRuntimeSearchPath? _cudaRuntimeSearchPath;
+    private DirectoryInfo? _temporaryLogsDirectory;
     private int _disposed;
 
     public FoundryManagerFactory()
@@ -61,7 +63,7 @@ internal sealed class FoundryManagerFactory : IFoundryManagerFactory
         try
         {
             _cudaRuntimeSearchPath = WindowsCudaRuntimeSearchPath.Create(_logger);
-            var configuration = CreateConfiguration(_port, _modelCacheDir, _sdkLogLevel, _logsDir);
+            var configuration = CreateConfiguration(_port, _modelCacheDir, _sdkLogLevel, ResolveLogsDirectory());
             await FoundryLocalManager.CreateAsync(configuration, _logger).ConfigureAwait(false);
             manager = FoundryLocalManager.Instance;
             return manager;
@@ -71,6 +73,42 @@ internal sealed class FoundryManagerFactory : IFoundryManagerFactory
             manager?.Dispose();
             _cudaRuntimeSearchPath?.Dispose();
             throw;
+        }
+    }
+
+    internal string ResolveLogsDirectory()
+    {
+        var directory = _logsDir ?? DaemonPaths.GetLogsDirectory();
+        try
+        {
+            Directory.CreateDirectory(directory);
+            using var probe = new FileStream(Path.Combine(directory, $".write-test-{Guid.NewGuid():N}"),
+                FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+            ProbeDailyLogFile(directory);
+            return directory;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The pinned SDK uses its default log path if LogsDir is omitted.
+            _temporaryLogsDirectory ??= Directory.CreateTempSubdirectory("foundry-sdk-logs-");
+            _logger.LogWarning(ex, "SDK log directory {LogDirectory} is unavailable; using {TemporaryDirectory}.",
+                directory, _temporaryLogsDirectory.FullName);
+            return _temporaryLogsDirectory.FullName;
+        }
+    }
+
+    private static void ProbeDailyLogFile(string directory)
+    {
+        // The SDK's spdlog daily sink names its files using the local date.
+        var date = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var path = Path.Combine(directory, $"foundry_local_{date}.log");
+        try
+        {
+            using var logFile = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+        }
+        catch (FileNotFoundException) when (new FileInfo(path).LinkTarget is null)
+        {
+            // Only a genuinely absent log can be assumed creatable in the writable directory.
         }
     }
 
@@ -138,6 +176,14 @@ internal sealed class FoundryManagerFactory : IFoundryManagerFactory
         finally
         {
             _cudaRuntimeSearchPath?.Dispose();
+            try
+            {
+                _temporaryLogsDirectory?.Delete(recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "Could not remove temporary SDK logs.");
+            }
         }
     }
 }
