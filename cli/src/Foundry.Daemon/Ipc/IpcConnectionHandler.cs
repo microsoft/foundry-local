@@ -16,6 +16,10 @@ namespace Foundry.Daemon.Ipc;
 /// </summary>
 /// <remarks>
 /// <para>
+/// The handshake has a deadline covering the first frame and reply.
+/// Established connections run until disconnect or daemon shutdown.
+/// </para>
+/// <para>
 /// Concurrency: at most one in-flight request per connection. The reader
 /// looks ahead during dispatch to detect client disconnects. Pipelining
 /// before a terminal response begins closes the connection;
@@ -26,12 +30,17 @@ namespace Foundry.Daemon.Ipc;
 /// </remarks>
 public sealed class IpcConnectionHandler
 {
+    internal static readonly TimeSpan DefaultHandshakeTimeout = TimeSpan.FromSeconds(5);
+
     private readonly Stream _stream;
     private readonly bool _ownsStream;
     private readonly IpcDispatcher _dispatcher;
     private readonly string _serverAppVersion;
     private readonly ILogger<IpcConnectionHandler>? _logger;
     private readonly Func<bool>? _authenticatePeer;
+
+    internal TimeSpan HandshakeTimeout { get; init; } = DefaultHandshakeTimeout;
+    internal TimeProvider HandshakeTimeProvider { get; init; } = TimeProvider.System;
 
     public IpcConnectionHandler(
         Stream stream,
@@ -71,11 +80,23 @@ public sealed class IpcConnectionHandler
 
         try
         {
-            if (!await PerformHandshakeAsync(frames, connectionToken).ConfigureAwait(false))
+            await using (var deadline = new HandshakeDeadline(connectionCts, HandshakeTimeProvider, HandshakeTimeout))
             {
-                return;
+                try
+                {
+                    if (!await PerformHandshakeAsync(frames, deadline, connectionToken).ConfigureAwait(false))
+                    {
+                        return;
+                    }
+                }
+                catch (OperationCanceledException) when (deadline.TimedOut && !cancellationToken.IsCancellationRequested)
+                {
+                    _logger?.LogDebug("IPC handshake timed out.");
+                    return;
+                }
             }
 
+            connectionToken.ThrowIfCancellationRequested();
             nextFrame = ReadNextFrameAsync(frames, channel, connectionCts);
             while (await nextFrame.ConfigureAwait(false))
             {
@@ -173,6 +194,7 @@ public sealed class IpcConnectionHandler
 
     private async Task<bool> PerformHandshakeAsync(
         IAsyncEnumerator<ReadOnlyMemory<byte>> frames,
+        HandshakeDeadline deadline,
         CancellationToken cancellationToken)
     {
         // Server protocol: read the client's handshake first, then send our
@@ -226,7 +248,41 @@ public sealed class IpcConnectionHandler
             return false;
         }
 
-        return true;
+        // Commit inside the handshake, before returning to the request loop.
+        return deadline.TryComplete();
+    }
+
+    private sealed class HandshakeDeadline : IAsyncDisposable
+    {
+        private const int Pending = 0;
+        private const int Complete = 1;
+        private const int Expired = 2;
+
+        private readonly CancellationTokenSource _connectionCts;
+        private readonly ITimer _timer;
+        private int _state;
+
+        public HandshakeDeadline(CancellationTokenSource connectionCts, TimeProvider timeProvider, TimeSpan timeout)
+        {
+            _connectionCts = connectionCts;
+            _timer = timeProvider.CreateTimer(static state => ((HandshakeDeadline)state!).Expire(),
+                this, timeout, Timeout.InfiniteTimeSpan);
+        }
+
+        public bool TimedOut => Volatile.Read(ref _state) == Expired;
+
+        public bool TryComplete() => Interlocked.CompareExchange(ref _state, Complete, Pending) == Pending;
+
+        private void Expire()
+        {
+            if (Interlocked.CompareExchange(ref _state, Expired, Pending) == Pending)
+            {
+                _connectionCts.Cancel();
+            }
+        }
+
+        // Drain any queued callback before the connection cancellation source can be disposed.
+        public ValueTask DisposeAsync() => _timer.DisposeAsync();
     }
 }
 

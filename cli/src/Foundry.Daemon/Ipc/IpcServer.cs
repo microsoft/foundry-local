@@ -31,7 +31,8 @@ namespace Foundry.Daemon.Ipc;
 /// An endpoint lifetime lock is the daemon-singleton guard — a second
 /// daemon process attempting to bind the same address fails fast at
 /// <see cref="StartAsync"/>, and that's how callers know "another daemon
-/// is already running."
+/// is already running." On Windows this applies across logon sessions,
+/// matching the per-user pipe.
 /// </para>
 /// </remarks>
 public sealed partial class IpcServer : IIpcServer
@@ -49,9 +50,10 @@ public sealed partial class IpcServer : IIpcServer
     private Socket? _unixListener;
     private FileStream? _unixSingleton;
     private Mutex? _windowsSingletonMutex;
-    private bool _ownsWindowsSingleton;
     private bool _started;
     private bool _disposed;
+
+    internal TimeSpan HandshakeTimeout { get; init; } = IpcConnectionHandler.DefaultHandshakeTimeout;
 
     public IpcServer(
         DaemonAddress address,
@@ -98,15 +100,13 @@ public sealed partial class IpcServer : IIpcServer
         // Bind synchronously (in StartAsync rather than the accept loop) so
         // the "address busy" failure surfaces deterministically as a
         // StartAsync exception, not as a silent background failure.
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        if (OperatingSystem.IsWindows())
         {
             AcquireWindowsSingleton();
 
-            // Pre-create the first pipe instance NOW so any local pipe setup
-            // failure surfaces synchronously here. The named mutex above is the
-            // daemon-singleton guard; the pipe itself can allow multiple server
-            // instances so the daemon keeps accepting new CLI connections while
-            // an existing command is still connected.
+            // Require a new pipe at startup: an older daemon may already have bound
+            // it without the cross-session mutex. Later instances omit this check
+            // so the daemon can accept new connections while commands are active.
             NamedPipeServerStream firstInstance;
             SecurityIdentifier user;
             try
@@ -125,7 +125,7 @@ public sealed partial class IpcServer : IIpcServer
             {
                 ReleaseWindowsSingleton();
                 throw new DaemonBindContentionException(
-                    $"Could not bind named pipe '{Address.Value}' (access denied — another user's daemon may own it).", ex);
+                    $"Could not bind named pipe '{Address.Value}' (already in use or access denied).", ex);
             }
             catch
             {
@@ -285,7 +285,21 @@ public sealed partial class IpcServer : IIpcServer
     private void AcquireWindowsSingleton()
     {
         var mutexName = BuildWindowsSingletonMutexName(Address.Value);
-        var mutex = new Mutex(initiallyOwned: true, mutexName, out var createdNew);
+        // The pipe name is already user-specific; use the same user SID for access
+        // and a session-independent namespace. The handle, not thread ownership, is the lock.
+        var scope = new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false };
+        Mutex mutex;
+        bool createdNew;
+        try
+        {
+            mutex = new Mutex(initiallyOwned: false, mutexName, scope, out createdNew);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
+        {
+            throw new DaemonBindContentionException(
+                $"Could not acquire the lifetime lock for named pipe '{Address.Value}'.", ex);
+        }
+
         if (!createdNew)
         {
             mutex.Dispose();
@@ -294,7 +308,6 @@ public sealed partial class IpcServer : IIpcServer
         }
 
         _windowsSingletonMutex = mutex;
-        _ownsWindowsSingleton = true;
     }
 
     private void ReleaseWindowsSingleton()
@@ -306,20 +319,15 @@ public sealed partial class IpcServer : IIpcServer
         }
 
         _windowsSingletonMutex = null;
-        if (_ownsWindowsSingleton)
-        {
-            _ownsWindowsSingleton = false;
-            try { mutex.ReleaseMutex(); }
-            catch (ApplicationException) { /* already released */ }
-        }
         mutex.Dispose();
     }
 
-    private static string BuildWindowsSingletonMutexName(string pipeName)
+    internal static string BuildWindowsSingletonMutexName(string pipeName)
     {
-        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(pipeName));
+        // Pipe names are case-insensitive; names in the mutex namespace are not.
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(pipeName.ToUpperInvariant()));
         var hash = Convert.ToHexString(bytes);
-        return $@"Local\FoundryLocalCliDaemon-{hash}";
+        return $"FoundryLocalCliDaemon-{hash}";
     }
 
     [SupportedOSPlatform("windows")]
@@ -565,7 +573,10 @@ public sealed partial class IpcServer : IIpcServer
                 await using var ownedStream = stream;
                 var handlerLogger = _loggerFactory?.CreateLogger<IpcConnectionHandler>();
                 var handler = new IpcConnectionHandler(
-                    stream, ownsStream: false, _dispatcher, _serverAppVersion, handlerLogger, authenticatePeer);
+                    stream, ownsStream: false, _dispatcher, _serverAppVersion, handlerLogger, authenticatePeer)
+                {
+                    HandshakeTimeout = HandshakeTimeout,
+                };
                 await handler.RunAsync(cancellationToken).ConfigureAwait(false);
             }
             finally

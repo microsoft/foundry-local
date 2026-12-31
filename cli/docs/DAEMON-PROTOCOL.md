@@ -37,6 +37,8 @@ Every message uses the shared `IpcMessage` envelope fields plus a message-specif
 
 ## Handshake
 
+The daemon closes the connection if the handshake does not complete within five seconds.
+
 Both sides exchange:
 
 ```json
