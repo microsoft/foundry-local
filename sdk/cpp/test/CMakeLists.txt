@@ -199,6 +199,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     target_compile_definitions(foundry_local_tests PRIVATE FOUNDRY_LOCAL_TEST_HOST_VERSION_RESOURCE=1)
 endif()
 
+if(WinMLEpCatalog_FOUND)
+    target_sources(foundry_local_tests PRIVATE internal_api/winml_dll_loader_test.cc)
+endif()
+
 if(FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS)
     target_sources(foundry_local_tests PRIVATE
         internal_api/cuda_ep_bootstrapper_test.cc

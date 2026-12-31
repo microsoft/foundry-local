@@ -23,6 +23,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include "ep_detection/winml_dll_loader.h"
+
 namespace fl {
 
 namespace {
@@ -51,18 +53,16 @@ DWORD QueryWindowsBuild() {
   return info.dwBuildNumber;
 }
 
-constexpr wchar_t kWinMLDllName[] = L"Microsoft.Windows.AI.MachineLearning.dll";
-
 // Some bindings load foundry_local.dll from a directory outside the application's DLL search path.
-HMODULE LoadWinMLDllFromOwnDirectory() {
+std::filesystem::path GetSdkModulePath() {
   HMODULE own_module = nullptr;
   if (!::GetModuleHandleExW(
           GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-          reinterpret_cast<LPCWSTR>(&LoadWinMLDllFromOwnDirectory),
+          reinterpret_cast<LPCWSTR>(&GetSdkModulePath),
           &own_module) ||
       own_module == nullptr) {
-    return nullptr;
+    return {};
   }
 
   // Resolve own directory to find the sibling WinML DLL.
@@ -73,14 +73,7 @@ HMODULE LoadWinMLDllFromOwnDirectory() {
                                      static_cast<DWORD>(buf.size()))) == buf.size()) {
     buf.resize(buf.size() * 2);
   }
-  if (len == 0) {
-    return nullptr;
-  }
-
-  const auto dll_path = std::filesystem::path(buf.data(), buf.data() + len).parent_path() / kWinMLDllName;
-
-  constexpr DWORD search_flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
-  return ::LoadLibraryExW(dll_path.c_str(), nullptr, search_flags);
+  return std::filesystem::path(buf.data(), buf.data() + len);
 }
 
 /// Context handed to ``WinMLAsyncBlock`` so the progress thunk can forward
@@ -231,11 +224,8 @@ std::vector<std::unique_ptr<WinMLEpBootstrapper>> WinMLEpBootstrapper::DiscoverP
   // Python wheels, C# packed runtimes) don't need to also push that
   // directory onto the process PATH. Fall back to Windows' restricted default directories
   // (application directory, System32, and explicitly registered DLL directories).
-  HMODULE winml_dll = LoadWinMLDllFromOwnDirectory();
-  if (!winml_dll) {
-    winml_dll = ::LoadLibraryExW(kWinMLDllName, nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-  }
-
+  const auto sdk_path = GetSdkModulePath();
+  const auto winml_dll = detail::LoadWinMLDll(sdk_path, &::LoadLibraryExW);
   if (!winml_dll) {
     DWORD load_err = ::GetLastError();
     DWORD os_build = QueryWindowsBuild();
