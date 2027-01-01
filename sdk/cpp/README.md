@@ -111,6 +111,10 @@ loads the SDK before creating a manager. The fallback also searches the applicat
 and System32, but does not implicitly search `PATH` or the current working directory.
 If WinML is unavailable, the manager starts without WinML providers.
 
+For shared-host deployments (`SetUseSharedHost(true)`), place the WinML DLL beside
+`foundry_local.dll`. `AddDllDirectory` registrations in the client process are not inherited
+by the shared host.
+
 ### CUDA acceleration
 
 On Windows and Linux (x64 and ARM64), Foundry Local downloads and verifies only the
