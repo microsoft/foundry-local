@@ -116,6 +116,19 @@ int ValidateGeneratorRequestBudget(int64_t prompt_tokens, int max_output_tokens,
   return static_cast<int>(budget.required_tokens);
 }
 
+int64_t StoredPromptTokens(const GenAIConfig& config, int64_t prompt_tokens) {
+  if (!config.model || !config.model->decoder || !config.model->decoder->sliding_window) {
+    return prompt_tokens;
+  }
+
+  const auto& window = *config.model->decoder->sliding_window;
+  if (!window.slide_inputs || window.window_size <= 0 || prompt_tokens <= 0) {
+    return prompt_tokens;
+  }
+
+  return (prompt_tokens + window.window_size - 1) / window.window_size * window.window_size;
+}
+
 int64_t ResolveOutputReserve(const SearchOptions& options,
                              ChatBackendKind backend_kind,
                              bool has_media,
@@ -294,7 +307,8 @@ int ApplySearchOptions(const SearchOptions& options,
   // user-supplied max_output_tokens is honored as-is and only rejected if input+output exceeds max_length below.
   const int max_output = ResolveMaxOutputTokens(options, default_max_output_tokens);
 
-  const int total_required = ValidateGeneratorRequestBudget(input_token_count, max_output, model_max_length);
+  const int total_required =
+      ValidateGeneratorRequestBudget(StoredPromptTokens(config, input_token_count), max_output, model_max_length);
 
   // max_length in ORT GenAI is the total (input + output) budget.
   // For continuous decoding (cached generators), use the model's full context window

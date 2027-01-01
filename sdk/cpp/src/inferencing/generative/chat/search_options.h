@@ -123,6 +123,10 @@ RequestBudget ComputeRequestBudget(int64_t prompt_tokens,
 /// Validate a classic Generator's prompt and output limit before creating or appending its token sequence.
 int ValidateGeneratorRequestBudget(int64_t prompt_tokens, int max_output_tokens, int context_limit_tokens);
 
+/// Return the prompt length as ORT GenAI stores it. A decoder that slides its inputs pads the prompt to whole
+/// windows and counts the padding against max_length.
+int64_t StoredPromptTokens(const GenAIConfig& config, int64_t prompt_tokens);
+
 /// Resolve the output reserve using the same explicit limits and backend defaults as generation.
 int64_t ResolveOutputReserve(const SearchOptions& options,
                              ChatBackendKind backend_kind,

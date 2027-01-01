@@ -96,7 +96,8 @@ OnnxChatGenerator::OnnxChatGenerator(std::unique_ptr<OgaGeneratorParams> gen_par
       named_tensors_(std::move(named_tensors)),
       model_(model),
       prompt_token_count_(prompt_token_count),
-      turn_start_token_count_(prompt_token_count),
+      // The stored sequence can be longer than the prompt (sliding-window padding), and that is not output.
+      turn_start_token_count_(static_cast<int>(generator_->GetSequenceCount(0))),
       max_length_(max_length),
       max_output_tokens_(max_output_tokens),
       reasoning_markers_(std::move(reasoning_markers)),

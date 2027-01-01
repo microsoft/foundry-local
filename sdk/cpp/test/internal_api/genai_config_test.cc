@@ -223,6 +223,31 @@ TEST_F(GenAIConfigTest, LoadFullConfig) {
   ASSERT_TRUE(config.search.has_value());
   EXPECT_EQ(config.search->max_length, 2048);
   EXPECT_FALSE(config.search->do_sample.has_value());
+  EXPECT_FALSE(config.model->decoder->sliding_window.has_value());
+}
+
+TEST_F(GenAIConfigTest, LoadDecoderSlidingWindow) {
+  auto config = GenAIConfig::LoadFromFile(WriteFile("genai_config.json", R"({
+    "model": {"decoder": {"sliding_window": {"window_size": 64, "pad_value": 0, "alignment": "left"}}}
+  })"));
+  ASSERT_TRUE(config.model->decoder->sliding_window.has_value());
+  EXPECT_EQ(config.model->decoder->sliding_window->window_size, 64);
+  EXPECT_TRUE(config.model->decoder->sliding_window->slide_inputs);
+
+  config = GenAIConfig::LoadFromFile(WriteFile("genai_config.json", R"({
+    "model": {"decoder": {"sliding_window": {"window_size": 64, "slide_inputs": false}}}
+  })"));
+  ASSERT_TRUE(config.model->decoder->sliding_window.has_value());
+  EXPECT_FALSE(config.model->decoder->sliding_window->slide_inputs);
+
+  // ORT GenAI reads the size as a number, so integral spellings count and other values are ignored.
+  for (const auto& [size, expected] : std::vector<std::pair<std::string, int>>{
+           {"64.0", 64}, {"6.4e1", 64}, {"64.5", 0}, {"-64", 0}, {"0", 0}, {"1e12", 0}}) {
+    config = GenAIConfig::LoadFromFile(WriteFile(
+        "genai_config.json", R"({"model": {"decoder": {"sliding_window": {"window_size": )" + size + "}}}}"));
+    ASSERT_TRUE(config.model->decoder->sliding_window.has_value()) << size;
+    EXPECT_EQ(config.model->decoder->sliding_window->window_size, expected) << size;
+  }
 }
 
 TEST_F(GenAIConfigTest, LoadExplicitSamplingDefaults) {
