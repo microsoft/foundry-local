@@ -13,18 +13,17 @@ namespace Foundry.Cli.Commands.Chat;
 internal static class ChatModelRedirect
 {
     /// <summary>
-    /// Throws if <paramref name="model"/> is a speech-recognition model.
-    /// Called BEFORE any download path so the user doesn't pay for a 1.5 GB
-    /// pull only to hit the wrong-tool error at load time.
+    /// Throws if <paramref name="model"/> is known to be incompatible with chat or text completion.
     /// </summary>
     public static void GuardChatTarget(ModelDetail model)
     {
         ArgumentNullException.ThrowIfNull(model);
         var (kind, command) = model.Type switch
         {
-            ModelType.Speech => ("speech", $"foundry transcribe --model {model.Alias} <file>"),
-            ModelType.Ranking => ("ranking", $"foundry rank {model.Alias} --help"),
-            ModelType.Decision => ("decision", $"foundry decide {model.Alias} --help"),
+            ModelType.Speech => ("a speech model", $"foundry transcribe --model {model.Alias} <file>"),
+            ModelType.Embedding => ("an embedding model", $"foundry embed {model.Alias} --help"),
+            ModelType.Ranking => ("a ranking model", $"foundry rank {model.Alias} --help"),
+            ModelType.Decision => ("a decision model", $"foundry decide {model.Alias} --help"),
             _ => (null, null),
         };
         if (kind is null)
@@ -34,7 +33,7 @@ internal static class ChatModelRedirect
 
         throw new FoundryException(
             ErrorCode.InvalidArgument,
-            $"'{model.Alias}' is a {kind} model and can't be used for chat or text completion.",
+            $"'{model.Alias}' is {kind} and can't be used for chat or text completion.",
             hint: $"Try '{command}' instead.");
     }
 }
