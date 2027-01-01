@@ -12,7 +12,7 @@ public class ChatModelRedirectTests
 {
     [Theory]
     [InlineData(ModelType.Chat)]
-    [InlineData(ModelType.Embedding)]
+    [InlineData(ModelType.Multimodal)]
     [InlineData(ModelType.Unknown)]
     public void GuardChatTarget_ChatCompatibleOrUnknown_DoesNothing(ModelType type)
     {
@@ -32,9 +32,10 @@ public class ChatModelRedirectTests
     }
 
     [Theory]
+    [InlineData(ModelType.Embedding, "foundry embed")]
     [InlineData(ModelType.Ranking, "rank")]
     [InlineData(ModelType.Decision, "decide")]
-    public void GuardChatTarget_PredictiveModel_UsesMatchingCommand(ModelType type, string command)
+    public void GuardChatTarget_NonChatModel_UsesMatchingCommand(ModelType type, string command)
     {
         var detail = MakeDetail(type);
 

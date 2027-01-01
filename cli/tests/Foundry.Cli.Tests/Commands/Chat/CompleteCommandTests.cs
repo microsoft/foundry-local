@@ -85,6 +85,7 @@ public class CompleteCommandTests
 
     [Theory]
     [InlineData(ModelType.Speech, "speech model", "transcribe")]
+    [InlineData(ModelType.Embedding, "an embedding model", "foundry embed model")]
     [InlineData(ModelType.Ranking, "ranking model", "rank")]
     [InlineData(ModelType.Decision, "decision model", "decide")]
     public async Task Complete_NonChatModel_RedirectsBeforeAnyDownload(
@@ -113,6 +114,27 @@ public class CompleteCommandTests
             Arg.Any<string>(), Arg.Any<IProgress<double>>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
         await catalog.DidNotReceive().LoadAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
         await chat.DidNotReceive().CreateSessionAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Chat_EmbeddingModel_RedirectsBeforeDownloadOrLoad(bool cached)
+    {
+        var detail = Detail("mini-lm", cached, ModelType.Embedding);
+        var catalog = Substitute.For<IModelCatalogService>();
+        catalog.GetAsync(detail.Id, Arg.Any<CancellationToken>()).Returns(detail);
+        var chat = Substitute.For<IChatService>();
+
+        var (exitCode, _, output) = await InvokeAsync(catalog, chat, ["chat", detail.Id]);
+
+        await catalog.DidNotReceive().DownloadAsync(
+            Arg.Any<string>(), Arg.Any<IProgress<double>>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        await catalog.DidNotReceive().LoadAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
+        await chat.DidNotReceive().CreateSessionAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
+        Assert.Equal(2, exitCode);
+        Assert.Contains("an embedding model", output.ToString());
+        Assert.Contains("foundry embed mini-lm --help", output.ToString());
     }
 
     [Fact]
