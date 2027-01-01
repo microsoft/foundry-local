@@ -195,7 +195,7 @@ dev = ["pytest", "pytest-cov", "mypy", "ruff"]
 Use the flat layout (package directory at repo root, not inside `src/`):
 
 ```
-sdk_v2/python/
+sdk/python/
 ├── pyproject.toml
 ├── foundry_local/           # Package root
 │   ├── __init__.py
@@ -249,7 +249,7 @@ Tests are part of the deliverable — when you write or modify code, write or up
 
 ```bash
 # Run unit tests
-cd sdk_v2/python
+cd sdk/python
 python -m pytest test/ -v
 
 # Run integration tests (requires native library)
@@ -268,11 +268,11 @@ python -m pytest integration_test/ -v
 
 ## Reference Materials
 
-- **Design document:** `sdk_v2/python/DESIGN.md` — overall architecture, milestones, and API surface.
-- **C API header:** `sdk_v2/cpp/include/foundry_local/foundry_local_c.h` — the definitive C ABI reference.
-- **C++ wrapper:** `sdk_v2/cpp/include/foundry_local/foundry_local_cpp.h` — shows idiomatic usage patterns.
-- **C# bindings:** `sdk_v2/cs/src/Detail/NativeMethods.cs` and `sdk_v2/cs/src/Detail/FoundryLocalApi.cs` — another language's binding to the same C API.
-- **C# public API:** `sdk_v2/cs/src/` — demonstrates the two-tier pattern (low-level Session + high-level OpenAI clients).
+- **Design document:** `sdk/python/DESIGN.md` — overall architecture, milestones, and API surface.
+- **C API header:** `sdk/cpp/include/foundry_local/foundry_local_c.h` — the definitive C ABI reference.
+- **C++ wrapper:** `sdk/cpp/include/foundry_local/foundry_local_cpp.h` — shows idiomatic usage patterns.
+- **C# bindings:** `sdk/cs/src/Detail/NativeMethods.cs` and `sdk/cs/src/Detail/FoundryLocalApi.cs` — another language's binding to the same C API.
+- **C# public API:** `sdk/cs/src/` — demonstrates the two-tier pattern (low-level Session + high-level OpenAI clients).
 
 ## Communication
 

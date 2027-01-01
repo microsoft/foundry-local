@@ -1,6 +1,6 @@
 ---
 description: "Use when writing or modifying C++ source/header files. Covers vertical whitespace conventions for readability."
-applyTo: "sdk_v2/cpp/**/*.{h,hpp,cc,cpp}"
+applyTo: "sdk/cpp/**/*.{h,hpp,cc,cpp}"
 ---
 # C++ Formatting
 

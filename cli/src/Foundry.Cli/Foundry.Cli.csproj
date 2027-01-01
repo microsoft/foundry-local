@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>foundry</AssemblyName>
+    <RootNamespace>Foundry.Cli</RootNamespace>
+    <PublishAot Condition="'$(FoundryLocalNativeBinDir)' == ''">true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Spectre.Console emits an assembly-level trim warning under Native AOT. Keep the
+         repo's detailed trim/AOT warnings as errors, but allow this known package-level
+         summary warning so native publish can complete. -->
+    <WarningsAsErrors>$([System.String]::Copy('$(WarningsAsErrors)').Replace(';IL2104', ''))</WarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Foundry.Core\Foundry.Core.csproj" />
+    <ProjectReference Include="..\Foundry.DaemonClient\Foundry.DaemonClient.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Foundry.Cli.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.CommandLine" />
+    <PackageReference Include="Spectre.Console" />
+    <PackageReference Include="Markdig" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+  </ItemGroup>
+
+  <!--
+    macOS Info.plist embedding.
+
+    The `foundry` CLI is a single-binary Mach-O with no .app bundle, so the
+    standard NSMicrophoneUsageDescription discovery path (a sibling Info.plist
+    inside an .app) does not apply. Instead we embed the plist into a dedicated
+    `__TEXT,__info_plist` section in the Mach-O so macOS TCC can read the
+    microphone-usage description and trigger the permission prompt on first
+    AudioQueueNewInput.
+
+    Requirements:
+      * Must be embedded BEFORE codesigning — modifying the binary after signing
+        invalidates the signature. The release packaging script
+        (packaging/macos/package.py) signs only the published output.
+      * Conditional on macOS RIDs so Windows/Linux publishes are unaffected.
+      * Verify post-publish with: otool -l foundry | grep -A2 __info_plist
+  -->
+  <ItemGroup Condition="$(RuntimeIdentifier.StartsWith('osx'))">
+    <LinkerArg Include="-Wl,-sectcreate,__TEXT,__info_plist,$(MSBuildProjectDirectory)/Info.plist" />
+    <None Include="Info.plist" />
+  </ItemGroup>
+
+</Project>

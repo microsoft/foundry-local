@@ -51,6 +51,35 @@ public class Configuration
     public IDictionary<string, string>? AdditionalSettings { get; init; }
 
     /// <summary>
+    /// Optional. Azure region for the model registry download endpoint
+    /// (https://{region}.api.azureml.ms/modelregistry/...).
+    /// Defaults to "centralus" when not set.
+    /// </summary>
+    public string? CatalogRegion { get; init; }
+
+    /// <summary>
+    /// Optional. Disable non-essential telemetry. Foundry Local may still send a minimal ProcessInfo event.
+    /// Defaults to false (telemetry enabled).
+    /// </summary>
+    public bool DisableNonessentialTelemetry { get; init; }
+
+    /// <summary>
+    /// Route execution through the packaged native shared host instead of this process. Defaults to false.
+    /// The first execution starts or joins a compatible host; disposing this manager releases only this client.
+    /// Cannot be combined with <see cref="WebService.ExternalUrl"/>.
+    /// </summary>
+    public bool UseSharedHost { get; init; }
+
+    /// <summary>
+    /// Catalog URLs with optional per-catalog filter overrides.
+    /// Each entry is a (url, filter) pair where filter may be null to use the default.
+    /// Prefix catalog-v2 deployment-option values with <c>deploymentOptions=</c>.
+    /// Unqualified values retain the legacy <c>foundryLocal</c> tag semantics.
+    /// Defaults to the Azure Foundry Local Catalog if empty.
+    /// </summary>
+    public IList<(string Url, string? Filter)>? CatalogUrls { get; init; }
+
+    /// <summary>
     /// Configuration settings if the optional web service is used.
     /// </summary>
     public class WebService
@@ -65,12 +94,17 @@ public class Configuration
         public string? Urls { get; init; }
 
         /// <summary>
-        /// If the web service is running in a separate process, it will be accessed using this URI.
+        /// Optional. URL of an external Foundry Local service (typically the long-running
+        /// service process). When set, the catalog operates in cache-only mode — it reads
+        /// only the local disk cache populated by that external service and skips network
+        /// and local-model scans. Reserved for future delegation of model load/unload
+        /// to the external service.
         /// </summary>
         /// <remarks>
-        /// Both processes should be using the same version of the SDK. If a random port is assigned when creating
-        /// the web service in the external process the actual port must be provided here.
-        /// </remarks> 
+        /// Both processes should be using the same version of the SDK. If a random port is
+        /// assigned when creating the web service in the external process, the actual port
+        /// must be provided here.
+        /// </remarks>
         public Uri? ExternalUrl { get; init; }
     }
 
@@ -86,63 +120,14 @@ public class Configuration
             throw new ArgumentException("Configuration AppName value contains invalid characters.");
         }
 
+        if (UseSharedHost && Web?.ExternalUrl != null)
+        {
+            throw new ArgumentException("Shared hosting cannot use an external service.");
+        }
 
         if (Web?.ExternalUrl?.Port == 0)
         {
             throw new ArgumentException("Configuration Web.ExternalUrl has invalid port of 0.");
         }
-    }
-
-    internal Dictionary<string, string> AsDictionary()
-    {
-        if (string.IsNullOrEmpty(AppName))
-        {
-            throw new FoundryLocalException(
-                "Configuration AppName must be set to a valid application name.");
-        }
-
-        var configValues = new Dictionary<string, string>
-        {
-            { "AppName", AppName },
-            { "LogLevel", LogLevel.ToString() }
-        };
-
-        if (!string.IsNullOrEmpty(AppDataDir))
-        {
-            configValues.Add("AppDataDir", AppDataDir!);
-        }
-
-        if (!string.IsNullOrEmpty(ModelCacheDir))
-        {
-            configValues.Add("ModelCacheDir", ModelCacheDir!);
-        }
-
-        if (!string.IsNullOrEmpty(LogsDir))
-        {
-            configValues.Add("LogsDir", LogsDir!);
-        }
-
-        if (Web != null)
-        {
-            if (Web.Urls != null)
-            {
-                configValues["WebServiceUrls"] = Web.Urls;
-            }
-        }
-
-        // Emit any additional settings.
-        if (AdditionalSettings != null)
-        {
-            foreach (var kvp in AdditionalSettings)
-            {
-                if (string.IsNullOrEmpty(kvp.Key))
-                {
-                    continue; // skip empty keys
-                }
-                configValues[kvp.Key] = kvp.Value ?? string.Empty;
-            }
-        }
-
-        return configValues;
     }
 }

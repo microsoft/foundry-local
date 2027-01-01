@@ -6,18 +6,18 @@ description: "Use when running code coverage, analyzing coverage reports, using 
 ## Tooling
 
 - **OpenCppCoverage** at `C:\Program Files\OpenCppCoverage\OpenCppCoverage.exe`
-- Scripts in `sdk_v2/cpp/`:
+- Scripts in `sdk/cpp/`:
   - `run_coverage.ps1` — Runs unit + integration tests under coverage, produces Cobertura XML
   - `parse_coverage.ps1` — Merges coverage files, reports per-file and total line coverage
 
 ## Running Coverage
 
 ```powershell
-cd sdk_v2/cpp
+cd sdk/cpp
 & .\run_coverage.ps1 -Config Debug
 ```
 
-Coverage **must** use Debug builds. Output goes to `sdk_v2/cpp/build/Windows/Debug/coverage/`.
+Coverage **must** use Debug builds. Output goes to `sdk/cpp/build/Windows/Debug/coverage/`.
 
 ## Performance
 

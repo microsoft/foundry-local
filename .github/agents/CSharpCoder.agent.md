@@ -83,7 +83,7 @@ For streaming responses (chat completions, audio transcription):
 
 ## Project Structure
 
-The C# SDK lives in `D:\src\github\fl.sdk\sdk\cs\src\`:
+The C# SDK lives in `sdk/cs/src/`:
 - **Root**: Public API types (`FoundryLocalManager.cs`, `ICatalog.cs`, `IModel.cs`, `Configuration.cs`)
 - **Detail/**: Internal implementation (interop, model management)
 - **OpenAI/**: OpenAI-compatible client wrappers (`ChatClient.cs`, `AudioClient.cs`)

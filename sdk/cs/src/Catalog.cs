@@ -5,351 +5,180 @@
 // --------------------------------------------------------------------------------------------------------------------
 
 namespace Microsoft.AI.Foundry.Local;
-using System;
+
 using System.Collections.Generic;
-using System.Linq;
-using System.Text.Json;
 using System.Threading.Tasks;
 
 using Microsoft.AI.Foundry.Local.Detail;
 using Microsoft.Extensions.Logging;
 
-internal sealed class Catalog : ICatalog, IDisposable
+using NativeCatalog = Microsoft.AI.Foundry.Local.Detail.Native.Catalog;
+using NativeModel = Microsoft.AI.Foundry.Local.Detail.Native.Model;
+using NativeModelInfo = Microsoft.AI.Foundry.Local.Detail.Native.MutableModelInfo;
+
+internal sealed class Catalog : ICatalog
 {
-    private readonly Dictionary<string, Model> _modelAliasToModel = new();
-    private readonly Dictionary<string, ModelVariant> _modelIdToModelVariant = new();
-    private DateTime _lastFetch;
-
-    private readonly IModelLoadManager _modelLoadManager;
-    private readonly ICoreInterop _coreInterop;
+    private readonly NativeCatalog _nativeCatalog;
     private readonly ILogger _logger;
-    private readonly AsyncLock _lock = new();
+    private readonly ManagerLifetime _nativeLifetime;
 
-    public string Name { get; init; }
+    public string Name { get; }
 
-    private Catalog(IModelLoadManager modelLoadManager, ICoreInterop coreInterop, ILogger logger)
+    internal Catalog(NativeCatalog nativeCatalog, ILogger logger, ManagerLifetime nativeLifetime)
     {
-        _modelLoadManager = modelLoadManager;
-        _coreInterop = coreInterop;
+        _nativeCatalog = nativeCatalog;
         _logger = logger;
-
-        _lastFetch = DateTime.MinValue;
-
-        CoreInteropRequest? input = null;
-        var response = coreInterop.ExecuteCommand("get_catalog_name", input);
-        if (response.Error != null)
-        {
-            throw new FoundryLocalException($"Error getting catalog name: {response.Error}", _logger);
-        }
-
-        Name = response.Data!;
-    }
-
-    internal static async Task<Catalog> CreateAsync(IModelLoadManager modelManager, ICoreInterop coreInterop,
-                                                    ILogger logger, CancellationToken? ct = null)
-    {
-        var catalog = new Catalog(modelManager, coreInterop, logger);
-        await catalog.UpdateModels(ct).ConfigureAwait(false);
-        return catalog;
+        _nativeLifetime = nativeLifetime;
+        Name = _nativeCatalog.GetName();
     }
 
     public async Task<List<IModel>> ListModelsAsync(CancellationToken? ct = null)
     {
-        return await Utils.CallWithExceptionHandling(() => ListModelsImplAsync(ct),
-                                                     "Error listing models.", _logger).ConfigureAwait(false);
+        return await Utils.CallWithExceptionHandlingAsync(
+            () => WithNativeCatalog(() =>
+            {
+                using var list = _nativeCatalog.GetModels();
+                return list.Models.Select(CreateModel).ToList();
+            }),
+            "Error listing models.", _logger, ct).ConfigureAwait(false);
     }
 
     public async Task<List<IModel>> GetCachedModelsAsync(CancellationToken? ct = null)
     {
-        return await Utils.CallWithExceptionHandling(() => GetCachedModelsImplAsync(ct),
-                                                     "Error getting cached models.", _logger).ConfigureAwait(false);
+        return await Utils.CallWithExceptionHandlingAsync(
+            () => WithNativeCatalog(() =>
+            {
+                using var list = _nativeCatalog.GetCachedModels();
+                return list.Models.Select(CreateModel).ToList();
+            }),
+            "Error getting cached models.", _logger, ct).ConfigureAwait(false);
     }
 
     public async Task<List<IModel>> GetLoadedModelsAsync(CancellationToken? ct = null)
     {
-        return await Utils.CallWithExceptionHandling(() => GetLoadedModelsImplAsync(ct),
-                                                     "Error getting loaded models.", _logger).ConfigureAwait(false);
+        return await Utils.CallWithExceptionHandlingAsync(
+            () => WithNativeCatalog(() =>
+            {
+                using var list = _nativeCatalog.GetLoadedModels();
+                return list.Models.Select(CreateModel).ToList();
+            }),
+            "Error getting loaded models.", _logger, ct).ConfigureAwait(false);
+    }
+
+    public async Task<List<IModel>> GetModelVersionsAsync(string modelAlias, string? modelName = null, int maxVersions = 50, CancellationToken? ct = null)
+    {
+        Detail.Throw.IfContainsEmbeddedNul(modelAlias);
+        if (modelName != null)
+        {
+            Detail.Throw.IfContainsEmbeddedNul(modelName);
+        }
+        return await Utils.CallWithExceptionHandlingAsync(
+            () => WithNativeCatalog(() =>
+            {
+                using var list = _nativeCatalog.GetModelVersions(modelAlias, modelName, maxVersions);
+                return list.Models.Select(CreateModel).ToList();
+            }),
+            $"Error getting model versions for alias '{modelAlias}'.", _logger, ct).ConfigureAwait(false);
     }
 
     public async Task<IModel?> GetModelAsync(string modelAlias, CancellationToken? ct = null)
     {
-        return await Utils.CallWithExceptionHandling(() => GetModelImplAsync(modelAlias, ct),
-                                                     $"Error getting model with alias '{modelAlias}'.", _logger)
-                                                    .ConfigureAwait(false);
+        Detail.Throw.IfContainsEmbeddedNul(modelAlias);
+        return await Utils.CallWithExceptionHandlingAsync(
+            () => WithNativeCatalog(() =>
+            {
+                var model = _nativeCatalog.GetModel(modelAlias);
+                return model != null ? CreateModel(model) : null;
+            }),
+            $"Error getting model with alias '{modelAlias}'.", _logger, ct).ConfigureAwait(false);
     }
 
     public async Task<IModel?> GetModelVariantAsync(string modelId, CancellationToken? ct = null)
     {
-        return await Utils.CallWithExceptionHandling(() => GetModelVariantImplAsync(modelId, ct),
-                                                     $"Error getting model variant with ID '{modelId}'.", _logger)
-                                                    .ConfigureAwait(false);
-    }
-
-    public async Task<IModel> GetLatestVersionAsync(IModel modelOrModelVariant, CancellationToken? ct = null)
-    {
-        return await Utils.CallWithExceptionHandling(
-            () => GetLatestVersionImplAsync(modelOrModelVariant, ct),
-            $"Error getting latest version for model with name '{modelOrModelVariant.Info.Name}'.",
-            _logger).ConfigureAwait(false);
-    }
-
-    private async Task<List<IModel>> ListModelsImplAsync(CancellationToken? ct = null)
-    {
-        await UpdateModels(ct).ConfigureAwait(false);
-
-        using var disposable = await _lock.LockAsync().ConfigureAwait(false);
-        return _modelAliasToModel.Values.OrderBy(m => m.Alias).Cast<IModel>().ToList();
-    }
-
-    private async Task<List<IModel>> GetCachedModelsImplAsync(CancellationToken? ct = null)
-    {
-        await UpdateModels(ct).ConfigureAwait(false);
-
-        var cachedModelIds = await Utils.GetCachedModelIdsAsync(_coreInterop, ct).ConfigureAwait(false);
-        return await ResolveModelIdsAsync(cachedModelIds, ct).ConfigureAwait(false);
-    }
-
-    private async Task<List<IModel>> GetLoadedModelsImplAsync(CancellationToken? ct = null)
-    {
-        await UpdateModels(ct).ConfigureAwait(false);
-
-        var loadedModelIds = await _modelLoadManager.ListLoadedModelsAsync(ct).ConfigureAwait(false);
-        return await ResolveModelIdsAsync(loadedModelIds, ct).ConfigureAwait(false);
-    }
-
-    // Resolve a list of model ids against the in-memory catalog, self-healing once
-    // if any id is unknown (e.g. a manually-added BYOM model the SDK has not yet seen).
-    // Preserves the input order of modelIds (minus unknowns).
-    private async Task<List<IModel>> ResolveModelIdsAsync(string[] modelIds, CancellationToken? ct)
-    {
-        bool needsRefresh = false;
-        using (var disposable = await _lock.LockAsync().ConfigureAwait(false))
-        {
-            foreach (var modelId in modelIds)
+        Detail.Throw.IfContainsEmbeddedNul(modelId);
+        return await Utils.CallWithExceptionHandlingAsync(
+            () => WithNativeCatalog(() =>
             {
-                if (!_modelIdToModelVariant.ContainsKey(modelId))
+                var model = _nativeCatalog.GetModelVariant(modelId);
+                return model != null ? CreateModel(model) : null;
+            }),
+            $"Error getting model variant with ID '{modelId}'.", _logger, ct).ConfigureAwait(false);
+    }
+
+    public async Task<IModel> GetLatestVersionAsync(IModel model, CancellationToken? ct = null)
+    {
+        return await Utils.CallWithExceptionHandlingAsync(
+            () => WithNativeCatalog(() =>
+            {
+                var inputModel = (Model)model;
+                if (!ReferenceEquals(_nativeLifetime, inputModel.NativeLifetime))
                 {
-                    needsRefresh = true;
-                    break;
+                    throw new ArgumentException("Model must belong to this catalog's manager.", nameof(model));
                 }
-            }
-        }
-
-        if (needsRefresh)
-        {
-            await UpdateModels(ct, force: true).ConfigureAwait(false);
-        }
-
-        List<IModel> resolved = new(modelIds.Length);
-        using (var disposable = await _lock.LockAsync().ConfigureAwait(false))
-        {
-            foreach (var modelId in modelIds)
-            {
-                if (_modelIdToModelVariant.TryGetValue(modelId, out ModelVariant? variant))
-                {
-                    resolved.Add(variant);
-                }
-            }
-        }
-
-        return resolved;
+                var latest = _nativeCatalog.GetLatestVersion(inputModel.NativeModel);
+                return CreateModel(latest);
+            }),
+            $"Error getting latest version for model with name '{model.Info.Name}'.",
+            _logger, ct).ConfigureAwait(false);
     }
 
-    private async Task<Model?> GetModelImplAsync(string modelAlias, CancellationToken? ct = null)
+    public async Task<IModel> RegisterModelAsync(string modelPath, string modelId, ModelInfoBuilder metadata,
+                                                 CancellationToken? ct = null)
     {
-        if (string.IsNullOrWhiteSpace(modelAlias))
-        {
-            return null;
-        }
+        Detail.Throw.IfNull(metadata);
+        Detail.Throw.IfContainsEmbeddedNul(modelPath);
+        Detail.Throw.IfContainsEmbeddedNul(modelId);
 
-        await UpdateModels(ct).ConfigureAwait(false);
+        using var nativeMetadata = new NativeModelInfo();
+        PopulateNativeMetadata(nativeMetadata, metadata);
 
-        Model? model;
-        using (var disposable = await _lock.LockAsync().ConfigureAwait(false))
-        {
-            _modelAliasToModel.TryGetValue(modelAlias, out model);
-        }
-        if (model is not null)
-        {
-            return model;
-        }
-
-        // Self-heal: the alias may belong to a BYOM model added to the cache
-        // directory after our last catalog refresh.
-        await UpdateModels(ct, force: true).ConfigureAwait(false);
-        using (var disposable = await _lock.LockAsync().ConfigureAwait(false))
-        {
-            _modelAliasToModel.TryGetValue(modelAlias, out model);
-        }
-        return model;
+        return await Utils.CallWithExceptionHandlingAsync(
+            () => WithNativeCatalog(
+                () => CreateModel(_nativeCatalog.RegisterModel(modelPath, modelId, nativeMetadata))),
+            $"Error registering model '{modelId}'.", _logger, ct).ConfigureAwait(false);
     }
 
-    private async Task<ModelVariant?> GetModelVariantImplAsync(string modelId, CancellationToken? ct = null)
+    public async Task UnregisterModelAsync(string aliasOrModelId, CancellationToken? ct = null)
     {
-        if (string.IsNullOrWhiteSpace(modelId))
-        {
-            return null;
-        }
-
-        await UpdateModels(ct).ConfigureAwait(false);
-
-        ModelVariant? modelVariant;
-        using (var disposable = await _lock.LockAsync().ConfigureAwait(false))
-        {
-            _modelIdToModelVariant.TryGetValue(modelId, out modelVariant);
-        }
-        if (modelVariant is not null)
-        {
-            return modelVariant;
-        }
-
-        // Self-heal: the id may belong to a BYOM model added to the cache
-        // directory after our last catalog refresh.
-        await UpdateModels(ct, force: true).ConfigureAwait(false);
-        using (var disposable = await _lock.LockAsync().ConfigureAwait(false))
-        {
-            _modelIdToModelVariant.TryGetValue(modelId, out modelVariant);
-        }
-        return modelVariant;
+        Detail.Throw.IfContainsEmbeddedNul(aliasOrModelId);
+        await Utils.CallWithExceptionHandlingAsync(
+            () => WithNativeCatalog(() => _nativeCatalog.UnregisterModel(aliasOrModelId)),
+            $"Error unregistering model '{aliasOrModelId}'.", _logger, ct).ConfigureAwait(false);
     }
 
-    private async Task<IModel> GetLatestVersionImplAsync(IModel modelOrModelVariant, CancellationToken? ct)
+    private ManagerLifetime.Lease AcquireManagerLease() =>
+        _nativeLifetime.Acquire(this, trackReentrancy: true);
+
+    private TResult WithNativeCatalog<TResult>(Func<TResult> operation)
     {
-        Model? model;
-
-        if (modelOrModelVariant is ModelVariant)
+        using (AcquireManagerLease())
         {
-            // For ModelVariant, resolve the owning Model via alias.
-            model = await GetModelImplAsync(modelOrModelVariant.Alias, ct);
+            return operation();
         }
-        else
-        {
-            // Try to use the concrete Model instance if this is our SDK type.
-            model = modelOrModelVariant as Model;
-
-            // If this is a different IModel implementation (e.g., a test stub),
-            // fall back to resolving the Model via alias.
-            if (model == null)
-            {
-                model = await GetModelImplAsync(modelOrModelVariant.Alias, ct);
-            }
-        }
-
-        if (model == null)
-        {
-            throw new FoundryLocalException($"Model with alias '{modelOrModelVariant.Alias}' not found in catalog.",
-                                            _logger);
-        }
-
-        // variants are sorted by version, so the first one matching the name is the latest version for that variant.
-        var latest = model!.Variants.FirstOrDefault(v => v.Info.Name == modelOrModelVariant.Info.Name) ??
-            // should not be possible given we internally manage all the state involved
-            throw new FoundryLocalException($"Internal error. Mismatch between model (alias:{model.Alias}) and " +
-                                            $"model variant (alias:{modelOrModelVariant.Alias}).", _logger);
-
-        // if input was the latest return the input (could be model or model variant)
-        // otherwise return the latest model variant
-        return latest.Id == modelOrModelVariant.Id ? modelOrModelVariant : latest;
     }
 
-    private async Task UpdateModels(CancellationToken? ct, bool force = false)
+    private void WithNativeCatalog(Action operation)
     {
-        // TODO: make this configurable
-        // Skip if the cache is still fresh, unless the caller forced a refresh
-        // (e.g. self-heal after a cache miss caused by a manually-added BYOM
-        // model dropped into the cache directory).
-        if (!force && DateTime.Now - _lastFetch < TimeSpan.FromHours(6))
+        using (AcquireManagerLease())
         {
-            return;
+            operation();
         }
-
-        CoreInteropRequest? input = null;
-        var result = await _coreInterop.ExecuteCommandAsync("get_model_list", input, ct).ConfigureAwait(false);
-
-        if (result.Error != null)
-        {
-            throw new FoundryLocalException($"Error getting models: {result.Error}", _logger);
-        }
-
-        var models = JsonSerializer.Deserialize(result.Data!, JsonSerializationContext.Default.ListModelInfo);
-        if (models == null)
-        {
-            _logger.LogDebug($"ListModelInfo deserialization error in UpdateModels. Data: {result.Data}");
-            throw new FoundryLocalException($"Failed to deserialize models from response.", _logger);
-        }
-
-        using var disposable = await _lock.LockAsync().ConfigureAwait(false);
-
-        // Incremental refresh: preserve wrapper identity for ids/aliases that
-        // survive the refresh so externally-held IModel references keep
-        // working with up-to-date metadata and (for Model) keep any explicit
-        // SelectVariant() choice. New ids get fresh wrappers; removed ids get
-        // evicted.
-
-        var freshIds = new HashSet<string>(StringComparer.Ordinal);
-        var freshAliasGroups = new Dictionary<string, List<ModelInfo>>(StringComparer.Ordinal);
-        foreach (var info in models)
-        {
-            freshIds.Add(info.Id);
-            if (!freshAliasGroups.TryGetValue(info.Alias, out var group))
-            {
-                group = [];
-                freshAliasGroups[info.Alias] = group;
-            }
-            group.Add(info);
-        }
-
-        foreach (var staleId in _modelIdToModelVariant.Keys.Where(id => !freshIds.Contains(id)).ToList())
-        {
-            _modelIdToModelVariant.Remove(staleId);
-        }
-        foreach (var staleAlias in _modelAliasToModel.Keys.Where(a => !freshAliasGroups.ContainsKey(a)).ToList())
-        {
-            _modelAliasToModel.Remove(staleAlias);
-        }
-
-        foreach (var info in models)
-        {
-            if (_modelIdToModelVariant.TryGetValue(info.Id, out var existing))
-            {
-                existing.RefreshInfo(info);
-            }
-            else
-            {
-                _modelIdToModelVariant[info.Id] = new ModelVariant(info, _modelLoadManager, _coreInterop, _logger);
-            }
-        }
-
-        foreach (var kvp in freshAliasGroups)
-        {
-            var alias = kvp.Key;
-            var aliasInfos = kvp.Value;
-            var aliasVariants = aliasInfos.ConvertAll(i => _modelIdToModelVariant[i.Id]);
-            if (_modelAliasToModel.TryGetValue(alias, out var existingModel))
-            {
-                existingModel.RefreshVariants(aliasVariants);
-            }
-            else
-            {
-                var m = new Model(aliasVariants[0], _logger);
-                for (var i = 1; i < aliasVariants.Count; i++)
-                {
-                    m.AddVariant(aliasVariants[i]);
-                }
-                _modelAliasToModel[alias] = m;
-            }
-        }
-
-        _lastFetch = DateTime.Now;
     }
 
-    internal void InvalidateCache()
+    private IModel CreateModel(NativeModel model) =>
+        new Model(model, _logger, _nativeLifetime);
+
+    private static void PopulateNativeMetadata(NativeModelInfo nativeMetadata, ModelInfoBuilder metadata)
     {
-        _lastFetch = DateTime.MinValue;
+        foreach (var property in metadata.StringProperties)
+        {
+            nativeMetadata.SetStringProperty(property.Key, property.Value);
+        }
+
+        foreach (var property in metadata.IntProperties)
+        {
+            nativeMetadata.SetIntProperty(property.Key, property.Value);
+        }
     }
 
-    public void Dispose()
-    {
-        _lock.Dispose();
-    }
 }

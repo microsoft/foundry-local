@@ -1,27 +1,16 @@
-# C# samples local-packages discipline
+# Testing C# samples with a local SDK package
 
-## Layout
-- C# samples consume the SDK from `local-packages/` via `samples/cs/nuget.config`.
-- `<packageSourceMapping>` confines `Microsoft.AI.Foundry.Local*` to the `local-sdk` source — never falls through to nuget.org.
-- `samples/cs/Directory.Packages.props` pins those packages with the floating `*-*` range.
+The [C# samples](../../samples/cs/) pin the published SDK in
+[`Directory.Packages.props`](../../samples/cs/Directory.Packages.props) and restore from NuGet.org.
 
-## Sentinel-version trap (banned)
-- A pre-release version like `2.0.0-dev.999999999999` sorts above every real timestamped `0.5.0-dev.local.<UTC>` build and silently shadows newer code under `*-*`.
-- Symptom: samples build green but reference an API surface that no longer exists in source (e.g. `StreamingResponse.FinalResponse` missing because the resolved package is months stale).
-- Never publish or `dotnet pack` with an all-9s sentinel version into `local-packages/`. If one appears, delete from `local-packages/` AND from the NuGet cache (`D:\.nuget\microsoft.ai.foundry.local*\<sentinel>/`) — restore will re-extract from disk otherwise.
+To try a local build, pack from `sdk/cs/`:
 
-## Rebuild recipe (sdk_v2)
-From `sdk_v2/cs/`:
+```powershell
+dotnet pack src/Microsoft.AI.Foundry.Local.csproj -c Release -o ../../local-packages -p:IsPacking=true
 ```
-dotnet pack src/Microsoft.AI.Foundry.Local.csproj -o ../../local-packages /p:IsPacking=true /p:TreatWarningsAsErrors=false -c Release
-```
-- `IsPacking=true` auto-sets `Version=0.5.0-dev.local.<yyyyMMddHHmmss>` (see `Microsoft.AI.Foundry.Local.csproj`).
-- The single `Microsoft.AI.Foundry.Local` package targets `net8.0;net9.0;netstandard2.0` and bundles the WinML 2.x runtime on Windows automatically — there is no separate WinML SKU to pack.
 
-## Full clean-rebuild
-```
-Remove-Item local-packages\*.nupkg, local-packages\*.snupkg -Force
-Remove-Item D:\.nuget\microsoft.ai.foundry.local* -Recurse -Force -ErrorAction SilentlyContinue
-Get-ChildItem samples\cs -Recurse -Directory -Include bin,obj | Remove-Item -Recurse -Force
-# then re-pack (recipe above) and rebuild samples
-```
+In a disposable copy of the samples, add the local package directory as a NuGet source, map
+`Microsoft.AI.Foundry.Local` to it, and pin the version printed by `dotnet pack`. Leave other
+dependencies mapped to NuGet.org. Packing alone does not change which package the samples restore.
+The local managed package also needs a native runtime built from the same source, or a matching
+runtime package configured with `FoundryLocalRuntimeVersion`.

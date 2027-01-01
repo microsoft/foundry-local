@@ -30,8 +30,6 @@
 
 [OpenAIChatClient](./microsoft.ai.foundry.local.openaichatclient.md)
 
-[OpenAIEmbeddingClient](./microsoft.ai.foundry.local.openaiembeddingclient.md)
-
 [Parameter](./microsoft.ai.foundry.local.parameter.md)
 
 [PromptTemplate](./microsoft.ai.foundry.local.prompttemplate.md)
@@ -42,12 +40,10 @@
 
 [AsyncLock](./microsoft.ai.foundry.local.detail.asynclock.md)
 
-[CoreInteropRequest](./microsoft.ai.foundry.local.detail.coreinteroprequest.md)
-
 ## Microsoft.AI.Foundry.Local.OpenAI
 
-[LiveAudioTranscriptionResponse](./microsoft.ai.foundry.local.openai.liveaudiotranscriptionresponse.md)
+[LiveAudioTranscriptionResponse](../../src/OpenAI/LiveAudioTranscriptionTypes.cs)
 
-[LiveAudioTranscriptionSession](./microsoft.ai.foundry.local.openai.liveaudiotranscriptionsession.md)
+[LiveAudioTranscriptionSession](../../src/OpenAI/LiveAudioTranscriptionClient.cs)
 
-[ResponseFormatExtended](./microsoft.ai.foundry.local.openai.responseformatextended.md)
+[ResponseFormatExtended](../../src/OpenAI/ToolCallingExtensions.cs)

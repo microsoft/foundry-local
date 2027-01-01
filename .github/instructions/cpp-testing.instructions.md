@@ -1,6 +1,6 @@
 ---
 description: "Use when writing or modifying C++ integration tests, test helpers, SharedTestEnv, model fixtures, or debugging test failures involving model selection or variant filtering."
-applyTo: "sdk_v2/cpp/test/**"
+applyTo: "sdk/cpp/test/**"
 ---
 # C++ Testing
 
@@ -48,7 +48,7 @@ When verifying a fix or a new test, never re-run the whole suite via `ctest`. Th
    ```
 2. **Run the specific test binary directly with `--gtest_filter`**:
    ```
-   cd sdk_v2\cpp\build\Windows\RelWithDebInfo\bin\RelWithDebInfo
+   cd sdk\cpp\build\Windows\RelWithDebInfo\bin\RelWithDebInfo
    .\foundry_local_tests.exe   --gtest_filter="MySuite.MyTest"
    .\sdk_integration_tests.exe --gtest_filter="ModelFixture.TestName"
    ```

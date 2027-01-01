@@ -24,7 +24,7 @@ public ChatSettings Settings { get; }
 
 #### Property Value
 
-[ChatSettings](./microsoft.ai.foundry.local.openaichatclient.chatsettings.md)<br>
+[OpenAIChatClient.ChatSettings](../../src/OpenAI/ChatClient.cs)<br>
 
 ## Methods
 

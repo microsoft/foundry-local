@@ -25,38 +25,51 @@ async fn live_streaming_e2e_with_synthetic_pcm_returns_valid_response() {
     let manager = common::get_test_manager();
     let catalog = manager.catalog();
 
-    // Try to get a nemotron or whisper model for audio streaming
-    let model = match catalog.get_model("nemotron").await {
-        Ok(m) => m,
-        Err(_) => match catalog.get_model(common::WHISPER_MODEL_ALIAS).await {
-            Ok(m) => m,
-            Err(_) => {
-                eprintln!("Skipping E2E test: no audio model available");
-                return;
-            }
-        },
-    };
-
-    if !model.is_cached().await.unwrap_or(false) {
-        eprintln!("Skipping E2E test: model not cached");
-        return;
+    let cached_models = catalog
+        .get_cached_models()
+        .await
+        .expect("get_cached_models failed");
+    let mut matching_model = None;
+    for model in cached_models {
+        let info = model.info().expect("model.info() failed");
+        if info.task.as_deref() == Some("automatic-speech-recognition")
+            && (info.id.to_lowercase().contains("nemotron")
+                || info.name.to_lowercase().contains("nemotron")
+                || info.alias.to_lowercase().contains("nemotron"))
+        {
+            matching_model = Some(model);
+            break;
+        }
     }
+    let model = match matching_model {
+        Some(model) => model,
+        None => {
+            assert_ne!(
+                std::env::var("FOUNDRY_REQUIRE_CATALOG_FIXTURES").as_deref(),
+                Ok("true"),
+                "required cached Nemotron fixture was not discovered"
+            );
+            eprintln!("Skipping E2E test: no cached Nemotron streaming-audio model available");
+            return;
+        }
+    };
 
     model.load().await.expect("model.load() failed");
 
     let audio_client = model.create_audio_client();
-    let session = audio_client.create_live_transcription_session();
+    let mut session = audio_client.create_live_transcription_session();
+    session.settings.language = Some("en".into());
 
     // Verify default settings
     assert_eq!(session.settings.sample_rate, 16000);
     assert_eq!(session.settings.channels, 1);
-    assert_eq!(session.settings.bits_per_sample, 16);
 
-    if let Err(e) = session.start(None).await {
-        eprintln!("Skipping E2E test: could not start session: {e}");
-        model.unload().await.ok();
-        return;
-    }
+    // The model is confirmed available, cached, and loaded above, so a failure
+    // to start live transcription is a real regression — fail rather than skip.
+    session
+        .start(None)
+        .await
+        .expect("live transcription session should start");
 
     // Start collecting results in background (must start before pushing audio)
     let mut stream = session.get_stream().await.expect("get_stream failed");

@@ -6,42 +6,81 @@
 namespace Microsoft.AI.Foundry.Local;
 
 using System;
-using System.Globalization;
-using System.Text.Json;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Threading.Tasks;
 
 using Microsoft.AI.Foundry.Local.Detail;
+using Microsoft.AI.Foundry.Local.Detail.Interop;
 using Microsoft.Extensions.Logging;
+
+using NativeConfig = Microsoft.AI.Foundry.Local.Detail.Native.Configuration;
+using NativeManager = Microsoft.AI.Foundry.Local.Detail.Native.Manager;
 
 public class FoundryLocalManager : IDisposable
 {
-    private static FoundryLocalManager? instance;
+    private static volatile FoundryLocalManager? instance;
     private static readonly AsyncLock asyncLock = new();
 
-    internal static readonly string AssemblyVersion =
-        typeof(FoundryLocalManager).Assembly.GetName().Version?.ToString() ?? "unknown";
+    internal static readonly string SdkVersion =
+        typeof(FoundryLocalManager).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+            .InformationalVersion
+        ?? typeof(FoundryLocalManager).Assembly.GetName().Version?.ToString()
+        ?? "unknown";
 
     private readonly Configuration _config;
-    private CoreInterop _coreInterop = default!;
-    private Catalog _catalog = default!;
-    private ModelLoadManager _modelManager = default!;
+    private NativeConfig _nativeConfig = default!;
+    private NativeManager _nativeManager = default!;
+    private readonly ManagerLifetime _nativeLifetime = new();
+    private readonly Dictionary<IntPtr, Catalog> _catalogs = new();
     private readonly AsyncLock _lock = new();
-    private bool _disposed;
     private readonly ILogger _logger;
+
+    private static readonly char[] s_urlSeparator = { ';' };
 
     internal Configuration Configuration => _config;
     internal ILogger Logger => _logger;
-    internal ICoreInterop CoreInterop => _coreInterop!; // always valid once the instance is created
+    internal NativeManager NativeManager => _nativeManager;
+    internal Action? BeforeNativeDisposeForTest { get; set; }
 
     public static bool IsInitialized => instance != null;
     public static FoundryLocalManager Instance => instance ??
         throw new FoundryLocalException("FoundryLocalManager has not been created. Call CreateAsync first.");
 
+    private static void OnProcessExit(object? sender, EventArgs eventArgs)
+    {
+        var manager = instance;
+        if (manager == null)
+        {
+            return;
+        }
+
+        try
+        {
+#pragma warning disable IDISP007 // The SDK owns the singleton and must release it before native libraries unload.
+            manager.Dispose();
+#pragma warning restore IDISP007
+        }
+        catch (Exception)
+        {
+            // Process teardown is already in progress; do not depend on logging infrastructure or let cleanup escape.
+        }
+    }
+
     /// <summary>
-    /// Bound Urls if the web service has been started. Null otherwise.
-    /// See <see cref="StartWebServiceAsync"/>.
+    /// Observe native listening Urls without starting the service or acquiring shared-host ownership.
+    /// Null when no listener is running.
     /// </summary>
-    public string[]? Urls { get; private set; }
+    public string[]? Urls
+    {
+        get
+        {
+            var urls = WithNativeManager(manager => manager.GetServiceUrls());
+            return urls.Length == 0 ? null : urls;
+        }
+    }
 
     /// <summary>
     /// Create the <see cref="FoundryLocalManager"/> singleton instance.
@@ -60,23 +99,21 @@ public class FoundryLocalManager : IDisposable
 
         if (instance != null)
         {
-            // throw as we're not going to use the provided configuration in case it differs from the original.
             throw new FoundryLocalException("FoundryLocalManager has already been created.", logger);
         }
 
         FoundryLocalManager? manager = null;
         try
         {
-            // use a local variable to ensure fully initialized before assigning to static instance.
             manager = new FoundryLocalManager(configuration, logger);
             await manager.InitializeAsync(ct).ConfigureAwait(false);
 
-            // there is no previous as we only get here if instance is null.
-            // ownership is transferred to the static instance.
 #pragma warning disable IDISP003 // Dispose previous before re-assigning
             instance = manager;
             manager = null;
 #pragma warning restore IDISP003
+
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
         }
         catch (Exception ex)
         {
@@ -87,7 +124,6 @@ public class FoundryLocalManager : IDisposable
                 throw;
             }
 
-            // log and throw as FoundryLocalException
             throw new FoundryLocalException("Error during initialization.", ex, logger);
         }
     }
@@ -97,31 +133,49 @@ public class FoundryLocalManager : IDisposable
     /// </summary>
     /// <param name="ct">Optional cancellation token.</param>
     /// <returns>The model catalog.</returns>
-    /// <remarks>
-    /// The catalog is populated on first use and returns models based on currently available execution providers.
-    /// To ensure all hardware-accelerated models are listed, call <see cref="DownloadAndRegisterEpsAsync(IEnumerable{string}, Action{string, double}, CancellationToken?)"/> first to
-    /// register execution providers, then access the catalog.
-    /// </remarks>
     public async Task<ICatalog> GetCatalogAsync(CancellationToken? ct = null)
     {
-        return await Utils.CallWithExceptionHandling(() => GetCatalogImplAsync(ct),
-                                                     "Error getting Catalog.", _logger).ConfigureAwait(false);
+        return await GetCatalogAsync(CatalogType.Public, ct).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Start the optional web service. This will provide an OpenAI-compatible REST endpoint that supports
-    ///   /v1/chat_completions
-    ///   /v1/models to list downloaded models
-    ///   /v1/models/{model_id} to get model details
-    ///
+    /// Get a catalog by type. Use <see cref="CatalogType.Local"/> to register caller-owned model assets.
+    /// </summary>
+    /// <param name="catalogType">Catalog type to retrieve.</param>
+    /// <param name="ct">Optional cancellation token.</param>
+    /// <returns>The requested model catalog.</returns>
+    public async Task<ICatalog> GetCatalogAsync(CatalogType catalogType, CancellationToken? ct = null)
+    {
+        return await Utils.CallWithExceptionHandlingAsync(() => GetCatalogImplAsync(catalogType, null, ct),
+                                                          "Error getting Catalog.", _logger).ConfigureAwait(false);
+    }
+
+    /// <summary>Get a catalog with source-specific string settings.</summary>
+    /// <param name="catalogType">Catalog type to retrieve.</param>
+    /// <param name="options">AzureRegistry requires "name" and accepts "credential"
+    /// ("azure_cli" or "workload_identity"). Public and local catalogs do not accept settings.</param>
+    /// <param name="ct">Optional cancellation token.</param>
+    /// <returns>A stable catalog wrapper owned by this manager.</returns>
+    public async Task<ICatalog> GetCatalogAsync(CatalogType catalogType,
+                                               IReadOnlyDictionary<string, string> options,
+                                               CancellationToken? ct = null)
+    {
+        Throw.IfNull(options);
+        var snapshot = options.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+        return await Utils.CallWithExceptionHandlingAsync(() => GetCatalogImplAsync(catalogType, snapshot, ct),
+                                                          "Error getting Catalog.", _logger).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Start the optional web service.
     /// <see cref="Urls"/> is populated with the actual bound Urls after startup.
     /// </summary>
     /// <param name="ct">Optional cancellation token.</param>
     /// <returns>Task starting the web service.</returns>
     public async Task StartWebServiceAsync(CancellationToken? ct = null)
     {
-        await Utils.CallWithExceptionHandling(() => StartWebServiceImplAsync(ct),
-                                              "Error starting web service.", _logger).ConfigureAwait(false);
+        await Utils.CallWithExceptionHandlingAsync(() => StartWebServiceImplAsync(ct),
+                                                   "Error starting web service.", _logger).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -131,99 +185,76 @@ public class FoundryLocalManager : IDisposable
     /// <returns>Task stopping the web service.</returns>
     public async Task StopWebServiceAsync(CancellationToken? ct = null)
     {
-        await Utils.CallWithExceptionHandling(() => StopWebServiceImplAsync(ct),
-                                              "Error stopping web service.", _logger).ConfigureAwait(false);
+        await Utils.CallWithExceptionHandlingAsync(() => StopWebServiceImplAsync(ct),
+                                                   "Error stopping web service.", _logger).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Discovers all available execution providers.
+    /// Discovers all available execution provider bootstrappers.
     /// Returns metadata about each EP including whether it is already registered.
     /// </summary>
-    /// <returns>Array of EP info describing available EPs.</returns>
+    /// <returns>Array of EP bootstrapper info describing available EPs.</returns>
     public EpInfo[] DiscoverEps()
     {
-        return Utils.CallWithExceptionHandling(DiscoverEpsImpl,
-                                               "Error discovering execution providers.", _logger);
+        return WithNativeManager(manager => manager.GetDiscoverableEps());
     }
+
+    /// <summary>
+    /// Initiate graceful shutdown of the native manager. Safe to call from any thread. Idempotent.
+    /// Sessions in flight will be allowed to complete; new requests will be rejected.
+    /// </summary>
+    public void Shutdown()
+    {
+        WithNativeManager(manager => manager.Shutdown());
+    }
+
+    /// <summary>
+    /// Whether <see cref="Shutdown"/> has been called on the native manager.
+    /// </summary>
+    public bool IsShutdownRequested => WithNativeManager(manager => manager.IsShutdownRequested());
 
     /// <summary>
     /// Downloads and registers all available execution providers.
     /// </summary>
-    /// <param name="ct">Optional cancellation token.</param>
-    /// <returns>Result describing which EPs succeeded and which failed.</returns>
-    /// <remarks>
-    /// Catalog and model requests use whatever EPs are currently registered and do not block on EP downloads.
-    /// After downloading new EPs, re-fetch the model catalog to include models requiring the newly registered EPs.
-    /// </remarks>
     public async Task<EpDownloadResult> DownloadAndRegisterEpsAsync(CancellationToken? ct = null)
     {
-        return await Utils.CallWithExceptionHandling(() => DownloadAndRegisterEpsImplAsync(null, null, ct),
-                                                     "Error downloading execution providers.", _logger)
-                                                    .ConfigureAwait(false);
+        return await Utils.CallWithExceptionHandlingAsync(
+            () => DownloadAndRegisterEpsAsyncImpl(names: null, progressCallback: null, ct: ct),
+            "Error downloading and registering execution providers.", _logger).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Downloads and registers the specified execution providers.
     /// </summary>
-    /// <param name="names">
-    /// Subset of EP names to download (as returned by <see cref="DiscoverEps"/>).
-    /// </param>
-    /// <param name="ct">Optional cancellation token.</param>
-    /// <returns>Result describing which EPs succeeded and which failed.</returns>
-    /// <remarks>
-    /// Catalog and model requests use whatever EPs are currently registered and do not block on EP downloads.
-    /// After downloading new EPs, re-fetch the model catalog to include models requiring the newly registered EPs.
-    /// </remarks>
-    public async Task<EpDownloadResult> DownloadAndRegisterEpsAsync(IEnumerable<string> names,
-                                                          CancellationToken? ct = null)
+    public Task<EpDownloadResult> DownloadAndRegisterEpsAsync(IEnumerable<string> names,
+                                                              CancellationToken? ct = null)
     {
-        return await Utils.CallWithExceptionHandling(() => DownloadAndRegisterEpsImplAsync(names, null, ct),
-                                                     "Error downloading execution providers.", _logger)
-                                                    .ConfigureAwait(false);
+        return Utils.CallWithExceptionHandlingAsync(
+            () => DownloadAndRegisterEpsAsyncImpl(names, progressCallback: null, ct: ct),
+            "Error downloading and registering execution providers.", _logger);
     }
 
     /// <summary>
     /// Downloads and registers all available execution providers, reporting progress.
     /// </summary>
-    /// <param name="progressCallback">
-    /// Callback invoked as each EP downloads. Parameters are (epName, percentComplete) where percentComplete is 0-100.
-    /// </param>
-    /// <param name="ct">Optional cancellation token.</param>
-    /// <returns>Result describing which EPs succeeded and which failed.</returns>
-    /// <remarks>
-    /// Catalog and model requests use whatever EPs are currently registered and do not block on EP downloads.
-    /// After downloading new EPs, re-fetch the model catalog to include models requiring the newly registered EPs.
-    /// </remarks>
     public async Task<EpDownloadResult> DownloadAndRegisterEpsAsync(Action<string, double> progressCallback,
-                                                          CancellationToken? ct = null)
+                                                              CancellationToken? ct = null)
     {
-        return await Utils.CallWithExceptionHandling(() => DownloadAndRegisterEpsImplAsync(null, progressCallback, ct),
-                                                     "Error downloading execution providers.", _logger)
-                                                    .ConfigureAwait(false);
+        return await Utils.CallWithExceptionHandlingAsync(
+            () => DownloadAndRegisterEpsAsyncImpl(names: null, progressCallback: progressCallback, ct: ct),
+            "Error downloading and registering execution providers.", _logger).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Downloads and registers the specified execution providers, reporting progress.
     /// </summary>
-    /// <param name="names">
-    /// Subset of EP names to download (as returned by <see cref="DiscoverEps"/>).
-    /// </param>
-    /// <param name="progressCallback">
-    /// Callback invoked as each EP downloads. Parameters are (epName, percentComplete) where percentComplete is 0-100.
-    /// </param>
-    /// <param name="ct">Optional cancellation token.</param>
-    /// <returns>Result describing which EPs succeeded and which failed.</returns>
-    /// <remarks>
-    /// Catalog and model requests use whatever EPs are currently registered and do not block on EP downloads.
-    /// After downloading new EPs, re-fetch the model catalog to include models requiring the newly registered EPs.
-    /// </remarks>
     public async Task<EpDownloadResult> DownloadAndRegisterEpsAsync(IEnumerable<string> names,
-                                                          Action<string, double> progressCallback,
-                                                          CancellationToken? ct = null)
+                                                                    Action<string, double> progressCallback,
+                                                                    CancellationToken? ct = null)
     {
-        return await Utils.CallWithExceptionHandling(() => DownloadAndRegisterEpsImplAsync(names, progressCallback, ct),
-                                                     "Error downloading execution providers.", _logger)
-                                                    .ConfigureAwait(false);
+        return await Utils.CallWithExceptionHandlingAsync(
+            () => DownloadAndRegisterEpsAsyncImpl(names, progressCallback, ct),
+            "Error downloading and registering execution providers.", _logger).ConfigureAwait(false);
     }
 
     private FoundryLocalManager(Configuration configuration, ILogger logger)
@@ -235,237 +266,316 @@ public class FoundryLocalManager : IDisposable
     private async Task InitializeAsync(CancellationToken? ct = null)
     {
         _config.Validate();
-        _coreInterop = new CoreInterop(_config, _logger);
 
-#pragma warning disable IDISP003 // Dispose previous before re-assigning. Always null when this is called.
-        _modelManager = new ModelLoadManager(_config.Web?.ExternalUrl, _coreInterop, _logger);
-#pragma warning restore IDISP003
+        // Ensure the native DLL resolver is registered before any P/Invoke calls.
+        DllLoader.Initialize(_logger);
 
-        if (_config.ModelCacheDir != null)
+        await Task.Run(() =>
         {
-            CoreInteropRequest? input = null;
-            var result = await _coreInterop!.ExecuteCommandAsync("get_cache_directory", input, ct)
-                                            .ConfigureAwait(false);
-            if (result.Error != null)
+            // Build native configuration
+#pragma warning disable IDISP003 // Dispose previous before re-assigning — always null on first call
+            _nativeConfig = new NativeConfig(_config.AppName);
+
+            if (!string.IsNullOrEmpty(_config.AppDataDir))
             {
-                throw new FoundryLocalException($"Error getting current model cache directory: {result.Error}",
-                                                _logger);
+                _nativeConfig.SetAppDataDir(_config.AppDataDir!);
             }
 
-            var curCacheDir = result.Data!;
-            if (curCacheDir != _config.ModelCacheDir)
+            if (!string.IsNullOrEmpty(_config.ModelCacheDir))
             {
-                var request = new CoreInteropRequest
-                {
-                    Params = new Dictionary<string, string> { { "Directory", _config.ModelCacheDir } }
-                };
+                _nativeConfig.SetModelCacheDir(_config.ModelCacheDir!);
+            }
 
-                result = await _coreInterop!.ExecuteCommandAsync("set_cache_directory", request, ct)
-                                            .ConfigureAwait(false);
-                if (result.Error != null)
+            if (!string.IsNullOrEmpty(_config.LogsDir))
+            {
+                _nativeConfig.SetLogsDir(_config.LogsDir!);
+            }
+
+            _nativeConfig.SetDefaultLogLevel(MapLogLevel(_config.LogLevel));
+
+            if (_config.Web?.Urls != null)
+            {
+                // Web.Urls can be semicolon-separated
+                foreach (var url in _config.Web.Urls.Split(s_urlSeparator, StringSplitOptions.RemoveEmptyEntries))
                 {
-                    throw new FoundryLocalException(
-                        $"Error setting model cache directory to '{_config.ModelCacheDir}': {result.Error}", _logger);
+                    _nativeConfig.AddWebServiceEndpoint(url.Trim());
                 }
             }
-        }
 
-        return;
-    }
-
-    private EpInfo[] DiscoverEpsImpl()
-    {
-        var result = _coreInterop!.ExecuteCommand("discover_eps");
-        if (result.Error != null)
-        {
-            throw new FoundryLocalException($"Error discovering execution providers: {result.Error}", _logger);
-        }
-
-        var data = result.Data;
-        if (string.IsNullOrWhiteSpace(data))
-        {
-            return Array.Empty<EpInfo>();
-        }
-
-        return JsonSerializer.Deserialize(data!, JsonSerializationContext.Default.EpInfoArray)
-            ?? Array.Empty<EpInfo>();
-    }
-
-    private async Task<ICatalog> GetCatalogImplAsync(CancellationToken? ct = null)
-    {
-        // create on first use
-        if (_catalog == null)
-        {
-            using var disposable = await _lock.LockAsync().ConfigureAwait(false);
-            if (_catalog == null)
+            // Merge AdditionalSettings with user-supplied entries.
+            // Done as a local dict so we don't mutate the user-supplied AdditionalSettings.
+            var additionalSettings = new Dictionary<string, string>(StringComparer.Ordinal);
+            additionalSettings["UserAgent"] = $"foundry-local-csharp/{SdkVersion}";
+            if (_config.AdditionalSettings != null)
             {
-                _catalog = await Catalog.CreateAsync(_modelManager!, _coreInterop!, _logger, ct).ConfigureAwait(false);
+                foreach (var kvp in _config.AdditionalSettings)
+                {
+                    if (string.IsNullOrEmpty(kvp.Key))
+                    {
+                        continue;
+                    }
+                    additionalSettings[kvp.Key] = kvp.Value ?? string.Empty;
+                }
             }
+            if (_config.DisableNonessentialTelemetry)
+            {
+                additionalSettings["DisableNonessentialTelemetry"] = "true";
+            }
+
+            if (additionalSettings.Count > 0)
+            {
+                // Create a KeyValuePairs from additional settings
+                Detail.Native.Api.Root.CreateKeyValuePairs(out var kvpPtr);
+                foreach (var kvp in additionalSettings)
+                {
+                    Detail.Native.Api.Root.AddKeyValuePair(kvpPtr, kvp.Key, kvp.Value);
+                }
+
+                _nativeConfig.SetAdditionalOptions(kvpPtr);
+                Detail.Native.Api.Root.KeyValuePairsRelease(kvpPtr);
+            }
+
+            if (_config.Web?.ExternalUrl != null)
+            {
+                _nativeConfig.SetExternalServiceUrl(_config.Web.ExternalUrl.ToString());
+            }
+
+            if (!string.IsNullOrEmpty(_config.CatalogRegion))
+            {
+                _nativeConfig.SetCatalogRegion(_config.CatalogRegion!);
+            }
+
+            if (_config.CatalogUrls != null)
+            {
+                foreach (var (url, filter) in _config.CatalogUrls)
+                {
+                    _nativeConfig.AddCatalogUrl(url, filter);
+                }
+            }
+
+            _nativeConfig.SetUseSharedHost(_config.UseSharedHost);
+
+            // Create the native manager
+            _nativeManager = new NativeManager(_nativeConfig);
+#pragma warning restore IDISP003
+        }, ct ?? CancellationToken.None).ConfigureAwait(false);
+
+        _logger.LogInformation("FoundryLocalManager initialized successfully.");
+    }
+
+    private static FlLogLevel MapLogLevel(LogLevel level) => level switch
+    {
+        LogLevel.Verbose => FlLogLevel.Verbose,
+        LogLevel.Debug => FlLogLevel.Debug,
+        LogLevel.Information => FlLogLevel.Info,
+        LogLevel.Warning => FlLogLevel.Warning,
+        LogLevel.Error => FlLogLevel.Error,
+        LogLevel.Fatal => FlLogLevel.Fatal,
+        _ => FlLogLevel.Warning,
+    };
+
+    private async Task<ICatalog> GetCatalogImplAsync(CatalogType catalogType,
+                                                    IReadOnlyDictionary<string, string>? options,
+                                                    CancellationToken? ct = null)
+    {
+        if (catalogType is not CatalogType.Public and not CatalogType.Local and not CatalogType.AzureRegistry)
+        {
+            throw new ArgumentOutOfRangeException(nameof(catalogType), catalogType, "Unknown catalog type.");
         }
 
-        return _catalog;
+        using (_nativeLifetime.Acquire(this, trackReentrancy: true))
+        {
+        }
+
+        using var disposable = await _lock.LockAsync().ConfigureAwait(false);
+        return await Task.Run(() =>
+        {
+            return WithNativeManager(manager =>
+            {
+                var nativeCatalog = manager.GetCatalog((FlCatalogType)catalogType, options);
+                if (!_catalogs.TryGetValue(nativeCatalog.Ptr, out var catalog))
+                {
+                    catalog = new Catalog(nativeCatalog, _logger, _nativeLifetime);
+                    _catalogs.Add(nativeCatalog.Ptr, catalog);
+                }
+                return catalog;
+            });
+        }, ct ?? CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private async Task<EpDownloadResult> DownloadAndRegisterEpsAsyncImpl(
+        IEnumerable<string>? names = null,
+        Action<string, double>? progressCallback = null,
+        CancellationToken? ct = null)
+    {
+        var beforeEps = DiscoverEps();
+
+        FlEpProgressCallback? nativeCallback = null;
+        Exception? callbackException = null;
+        if (progressCallback != null)
+        {
+            nativeCallback = (epName, value, _) =>
+            {
+                try
+                {
+                    if (ct?.IsCancellationRequested ?? false)
+                    {
+                        return 1;
+                    }
+
+                    progressCallback(epName, value);
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    callbackException = ex;
+                    return 1;
+                }
+            };
+        }
+
+        var nameArray = names?.ToArray();
+        if (nameArray is { Length: 0 })
+        {
+            nameArray = null;
+        }
+
+        await Task.Run(() =>
+        {
+            try
+            {
+                WithNativeManager(manager => manager.DownloadAndRegisterEps(nameArray, nativeCallback));
+            }
+            catch when (callbackException != null)
+            {
+                ExceptionDispatchInfo.Capture(callbackException).Throw();
+            }
+            if (callbackException != null)
+            {
+                ExceptionDispatchInfo.Capture(callbackException).Throw();
+            }
+        }, ct ?? CancellationToken.None).ConfigureAwait(false);
+
+        var afterEps = DiscoverEps();
+
+        return BuildEpDownloadResult(beforeEps, afterEps, nameArray);
+    }
+
+    internal static EpDownloadResult BuildEpDownloadResult(
+        IReadOnlyCollection<EpInfo> beforeEps,
+        IReadOnlyCollection<EpInfo> afterEps,
+        IReadOnlyCollection<string>? requestedNames)
+    {
+        var beforeByName = beforeEps.ToDictionary(ep => ep.Name, StringComparer.Ordinal);
+        var afterByName = afterEps.ToDictionary(ep => ep.Name, StringComparer.Ordinal);
+        var requested = (requestedNames == null || requestedNames.Count == 0
+                             ? beforeEps.Select(ep => ep.Name)
+                             : requestedNames)
+                        .Distinct(StringComparer.Ordinal)
+                        .ToArray();
+
+        var registered = afterEps
+            .Where(ep => ep.IsRegistered &&
+                         (!beforeByName.TryGetValue(ep.Name, out var before) || !before.IsRegistered))
+            .Select(ep => ep.Name)
+            .ToArray();
+        var failed = requested
+            .Where(name => !afterByName.TryGetValue(name, out var ep) || !ep.IsRegistered)
+            .ToArray();
+
+        return new EpDownloadResult
+        {
+            Success = failed.Length == 0,
+            Status = failed.Length == 0 ? "All EPs registered" : "Some EPs failed",
+            RegisteredEps = registered,
+            FailedEps = failed,
+        };
     }
 
     private async Task StartWebServiceImplAsync(CancellationToken? ct = null)
     {
-        if (_config?.Web?.Urls == null)
-        {
-            throw new FoundryLocalException("Web service configuration was not provided.", _logger);
-        }
-
         using var disposable = await asyncLock.LockAsync().ConfigureAwait(false);
 
-        CoreInteropRequest? input = null;
-        var result = await _coreInterop!.ExecuteCommandAsync("start_service", input, ct).ConfigureAwait(false);
-        if (result.Error != null)
-        {
-            throw new FoundryLocalException($"Error starting web service: {result.Error}", _logger);
-        }
+        await Task.Run(() => WithNativeManager(manager => manager.StartService()),
+                   ct ?? CancellationToken.None).ConfigureAwait(false);
 
-        var typeInfo = JsonSerializationContext.Default.StringArray;
-        var boundUrls = JsonSerializer.Deserialize(result.Data!, typeInfo);
-        if (boundUrls == null || boundUrls.Length == 0)
-        {
-            throw new FoundryLocalException("Failed to get bound URLs from web service start response.", _logger);
-        }
-
-        Urls = boundUrls;
     }
 
     private async Task StopWebServiceImplAsync(CancellationToken? ct = null)
     {
-        if (_config?.Web?.Urls == null)
-        {
-            throw new FoundryLocalException("Web service configuration was not provided.", _logger);
-        }
-
         using var disposable = await asyncLock.LockAsync().ConfigureAwait(false);
+        using var lease = _nativeLifetime.Acquire(this);
 
-        CoreInteropRequest? input = null;
-        var result = await _coreInterop!.ExecuteCommandAsync("stop_service", input, ct).ConfigureAwait(false);
-        if (result.Error != null)
+        if (Urls == null)
         {
-            throw new FoundryLocalException($"Error stopping web service: {result.Error}", _logger);
+            throw new FoundryLocalException("Web service is not running.", _logger);
         }
 
-        // Should we clear these even if there's an error response?
-        // Service is probably in a bad state or was not running.
-        Urls = null;
-    }
+        await Task.Run(() => _nativeManager.StopService(), ct ?? CancellationToken.None).ConfigureAwait(false);
 
-    private async Task<EpDownloadResult> DownloadAndRegisterEpsImplAsync(IEnumerable<string>? names = null,
-                                                                Action<string, double>? progressCallback = null,
-                                                                CancellationToken? ct = null)
-    {
-        using var disposable = await asyncLock.LockAsync().ConfigureAwait(false);
-
-        CoreInteropRequest? input = null;
-        if (names != null)
-        {
-            var namesList = string.Join(",", names);
-            if (!string.IsNullOrEmpty(namesList))
-            {
-                input = new CoreInteropRequest
-                {
-                    Params = new Dictionary<string, string> { { "Names", namesList } }
-                };
-            }
-        }
-
-        ICoreInterop.Response result;
-
-        var useCallbackPath = progressCallback != null || (ct?.CanBeCanceled ?? false);
-
-        if (useCallbackPath)
-        {
-            var callback = new ICoreInterop.CallbackFn(progressString =>
-            {
-                if (ct is CancellationToken cancellationToken)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                }
-
-                var sepIndex = progressString.IndexOf('|');
-                if (sepIndex >= 0)
-                {
-                    var name = progressString[..sepIndex];
-                    if (double.TryParse(progressString[(sepIndex + 1)..],
-                                        NumberStyles.Float,
-                                        CultureInfo.InvariantCulture,
-                                        out var percent))
-                    {
-                        progressCallback?.Invoke(string.IsNullOrEmpty(name) ? "" : name, percent);
-                    }
-                }
-            });
-
-            result = await _coreInterop!.ExecuteCommandWithCallbackAsync("download_and_register_eps", input,
-                                                                         callback, ct).ConfigureAwait(false);
-        }
-        else
-        {
-            result = await _coreInterop!.ExecuteCommandAsync("download_and_register_eps", input, ct).ConfigureAwait(false);
-        }
-
-        if (result.Error != null)
-        {
-            throw new FoundryLocalException($"Error downloading execution providers: {result.Error}", _logger);
-        }
-
-        EpDownloadResult epResult;
-
-        if (!string.IsNullOrEmpty(result.Data))
-        {
-            epResult = JsonSerializer.Deserialize(result.Data!, JsonSerializationContext.Default.EpDownloadResult)
-                ?? throw new FoundryLocalException("Failed to deserialize EP download result.", _logger);
-        }
-        else
-        {
-            epResult = new EpDownloadResult { Success = true, Status = "Completed", RegisteredEps = [], FailedEps = [] };
-        }
-
-        // Invalidate the catalog cache if any EP was newly registered so the next access
-        // re-fetches models with the updated set of available EPs.
-        if ((epResult.Success || epResult.RegisteredEps.Length > 0) && _catalog != null)
-        {
-            _catalog.InvalidateCache();
-        }
-
-        return epResult;
     }
 
     protected virtual void Dispose(bool disposing)
     {
-        if (!_disposed)
+#pragma warning disable IDISP023 // No manager finalizer exists; Dispose(bool) synchronously drains owned leases.
+        if (!_nativeLifetime.TryBeginDispose())
         {
-            if (disposing)
-            {
-                if (Urls != null)
-                {
-                    // best effort stop
-                    try
-                    {
-                        StopWebServiceImplAsync().GetAwaiter().GetResult();
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Error stopping web service during Dispose.");
-                    }
-                }
+            return;
+        }
 
-                _catalog?.Dispose();
-                _modelManager?.Dispose();
-                _lock.Dispose();
+        if (disposing)
+        {
+            BeforeNativeDisposeForTest?.Invoke();
+
+            if (_nativeManager != null)
+            {
+                try
+                {
+                    _nativeManager.Shutdown();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Error initiating native manager shutdown during Dispose.");
+                }
             }
 
-            _disposed = true;
+            _nativeLifetime.DisposeSessions();
+            _nativeLifetime.WaitForLeases();
+            _nativeManager?.Dispose();
+            _nativeConfig?.Dispose();
+            _nativeLifetime.Dispose();
+            _lock.Dispose();
+#pragma warning restore IDISP023
+
+            // Allow CreateAsync to construct a fresh instance after dispose. The native singleton
+            // (Manager::Shutdown + Manager::Instance) already supports re-creation; the C# static
+            // field was the only thing keeping the SDK permanently dead after Dispose.
+            if (ReferenceEquals(instance, this))
+            {
+                AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+
+#pragma warning disable IDISP003 // Dispose previous before re-assigning — `this` was just disposed above
+                instance = null;
+#pragma warning restore IDISP003
+            }
         }
     }
 
     public void Dispose()
     {
-        // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
         Dispose(disposing: true);
         GC.SuppressFinalize(this);
+    }
+
+    private T WithNativeManager<T>(Func<NativeManager, T> operation)
+    {
+        using var lease = _nativeLifetime.Acquire(this, trackReentrancy: true);
+        return operation(_nativeManager);
+    }
+
+    private void WithNativeManager(Action<NativeManager> operation)
+    {
+        using var lease = _nativeLifetime.Acquire(this, trackReentrancy: true);
+        operation(_nativeManager);
     }
 }

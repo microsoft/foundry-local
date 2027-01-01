@@ -208,23 +208,13 @@ Optional cancellation token.
 [Task&lt;OpenAIAudioClient&gt;](https://docs.microsoft.com/en-us/dotnet/api/system.threading.tasks.task-1)<br>
 OpenAI.AudioClient
 
-### **GetEmbeddingClientAsync(Nullable&lt;CancellationToken&gt;)**
+### **GetEmbeddingClientAsync(CancellationToken?)**
 
-Get an OpenAI API based EmbeddingClient
+Gets an OpenAI-compatible embedding client. This method is obsolete; use `new EmbeddingsSession(model)` instead.
 
 ```csharp
-Task<OpenAIEmbeddingClient> GetEmbeddingClientAsync(Nullable<CancellationToken> ct)
+Task<OpenAIEmbeddingClient> GetEmbeddingClientAsync(CancellationToken? ct = null)
 ```
-
-#### Parameters
-
-`ct` [Nullable&lt;CancellationToken&gt;](https://docs.microsoft.com/en-us/dotnet/api/system.nullable-1)<br>
-Optional cancellation token.
-
-#### Returns
-
-[Task&lt;OpenAIEmbeddingClient&gt;](https://docs.microsoft.com/en-us/dotnet/api/system.threading.tasks.task-1)<br>
-OpenAI.EmbeddingClient
 
 ### **SelectVariant(IModel)**
 

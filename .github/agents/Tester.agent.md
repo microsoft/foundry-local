@@ -65,7 +65,7 @@ Follow the Testing Trophy (Kent C. Dodds), not the Test Pyramid:
 ## Build and Test Commands
 
 - **Always use the build script**, not cmake directly
-- **Build + test:** `cd sdk_v2/cpp && build.bat` (Windows) or `build.sh` (Linux/macOS)
+- **Build + test:** `cd sdk/cpp && build.bat` (Windows) or `build.sh` (Linux/macOS)
 - **Test only:** `build.bat --test`
 - **Build only:** `build.bat --build --parallel`
 - **Skip tests:** `build.bat --skip_tests`
@@ -76,7 +76,7 @@ Follow the Testing Trophy (Kent C. Dodds), not the Test Pyramid:
   - Unit: `build/<platform>/<config>/bin/<config>/foundry_local_tests.exe`
   - Integration: `build/<platform>/<config>/bin/<config>/sdk_integration_tests.exe`
 - A model is always downloaded/cached locally — always run integration tests
-- Test files go in `sdk_v2/cpp/test/` and must be added to `test/CMakeLists.txt`
+- Test files go in `sdk/cpp/test/` and must be added to `test/CMakeLists.txt`
 - **Filtered output** (required — raw test output is too large for context): pipe through a filter to capture just the summary:
   ```
   python build.py --test --parallel 2>&1 | Out-String | Select-String -Pattern '(100%|tests passed|failed|Passed|Failed|Total Test|error|FAILED)' -AllMatches

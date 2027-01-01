@@ -41,7 +41,7 @@ Tests are part of the deliverable — when you write or modify code, write or up
 - Write tests that assert specific expected values, not just non-empty results.
 - Use descriptive test names that state the scenario and expected outcome.
 - Test edge cases: empty inputs, nulls, boundary values, error paths.
-- Test files go in `sdk_v2/cpp/test/` and must be added to `test/CMakeLists.txt`.
+- Test files go in `sdk/cpp/test/` and must be added to `test/CMakeLists.txt`.
 
 ## Refactoring Approach
 
@@ -62,7 +62,7 @@ When modifying any code:
 
 ## Build and Test Commands
 
-- **Build + test:** `cd sdk_v2/cpp && python build.py --build --test`
+- **Build + test:** `cd sdk/cpp && python build.py --build --test`
 - **Build only:** `python build.py --build`
 - **Test only:** `python build.py --test`
 - Build and test **once**. Do not re-run tests if they already passed.
@@ -78,7 +78,7 @@ Tests take a long time. **Run only what's needed to validate your change**, not 
 
 - **Use `--gtest_filter`** to run only relevant test suites/cases. The filter is passed to the test executable:
   ```
-  cd sdk_v2/cpp/build/Windows/Debug/bin/Debug
+  cd sdk/cpp/build/Windows/Debug/bin/Debug
   .\foundry_local_tests.exe --gtest_filter="ChatSession*:ToolCall*" 2>&1 | Out-String | Select-String -Pattern '(passed|failed|FAILED)' -AllMatches
   ```
 - **Think about which tests are affected** by your change. If you modified `chat_session.cc`, run `ChatSession*` tests. If you modified `response_converter.cc`, run `ResponseConverter*`. If you modified a handler, run `WebService*`.

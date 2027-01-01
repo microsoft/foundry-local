@@ -1,50 +1,56 @@
 {
   "name": "foundry-local-sdk",
-  "version": "1.2.0",
-  "description": "Foundry Local JavaScript SDK",
+  "version": "2.0.0-dev.0",
+  "description": "Foundry Local SDK for Node.js. Native bindings on top of the foundry_local C++ SDK.",
+  "license": "MIT",
+  "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
-  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "files": [
-    "dist",
-    "prebuilds",
-    "script/install-standard.cjs",
-    "script/install-winml.cjs",
-    "script/install-utils.cjs",
-    "script/pack.cjs",
-    "script/preinstall.cjs"
+    "dist/",
+    "prebuilds/",
+    "script/install-native.cjs",
+    "deps_versions.json",
+    "README.md",
+    "LICENSE"
   ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "build:native": "cd native && node-gyp rebuild && node ../script/copy-addon.cjs",
-    "docs": "typedoc",
-    "example": "tsx examples/chat-completion.ts",
-    "install": "node script/install-standard.cjs",
-    "pack": "node script/pack.cjs",
-    "pack:winml": "node script/pack.cjs winml",
-    "preinstall": "node script/preinstall.cjs",
-    "test": "mocha --import=tsx test/**/*.test.ts"
+    "build:native": "node-gyp rebuild",
+    "configure:native": "node-gyp configure",
+    "copy-native:dev": "node script/copy-native.mjs",
+    "pack:prebuild": "node script/pack-prebuilds.mjs",
+    "stage:deps": "node script/stage-deps-versions.mjs",
+    "prepack": "npm run stage:deps",
+    "install-native": "node script/install-native.cjs",
+    "install": "node script/install-native.cjs",
+    "build:ts": "tsc -p tsconfig.build.json",
+    "build": "npm run copy-native:dev && npm run build:native && npm run build:ts",
+    "test:types": "tsc -p tsconfig.types.json",
+    "test": "npm run test:types && vitest run --fileParallelism=false --pool=forks --reporter=dot && npm run test:gc",
+    "test:gc": "node --expose-gc ./node_modules/vitest/vitest.mjs run test/manager-dispose.test.ts --fileParallelism=false --pool=threads --reporter=dot --testNamePattern=\"garbage collected\"",
+    "test:watch": "vitest",
+    "lint": "biome check src test script",
+    "format": "biome format --write src test script"
   },
   "dependencies": {
-    "adm-zip": "^0.6.0"
+    "adm-zip": "^0.6.0",
+    "node-addon-api": "^8.2.2"
   },
   "devDependencies": {
-    "@types/chai": "^5.2.3",
-    "@types/mocha": "^10.0.10",
-    "@types/node": "^24.10.1",
-    "chai": "^6.2.1",
-    "mocha": "^11.7.5",
-    "node-api-headers": "^1.8.0",
-    "tsx": "^4.7.0",
-    "typedoc": "^0.28.15",
-    "typedoc-plugin-markdown": "^4.2.0",
-    "typescript": "^5.9.3"
-  },
-  "directories": {
-    "doc": "docs",
-    "example": "examples",
-    "test": "test"
-  },
-  "author": "",
-  "license": "MIT"
+    "@biomejs/biome": "^1.9.4",
+    "@types/node": "^20.0.0",
+    "@vitest/coverage-v8": "^4.1.8",
+    "node-gyp": "^12.1.0",
+    "typescript": "^5.6.3",
+    "vitest": "^4.1.9"
+  }
 }

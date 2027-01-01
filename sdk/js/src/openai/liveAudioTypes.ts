@@ -1,95 +1,29 @@
-/**
- * Types for real-time audio streaming transcription results and structured errors.
- * Mirrors the C# LiveAudioTranscriptionResponse (extends ConversationItem) and CoreErrorResponse.
- */
+// Public response shape for `LiveAudioTranscriptionSession.getStream()`.
+// The native audio session currently only produces raw text, so `is_final` is always `true` and
+// `content` always has a single part with both `text` and `transcript` set to that token. A future native change
+// is expected to populate timing fields and partial/interim results.
 
-/**
- * A content part within a transcription result.
- * Follows the OpenAI Realtime API's ContentPart pattern.
- */
+/** A single content part within a transcription result. Mirrors the OpenAI Realtime API's `ContentPart` shape. */
 export interface TranscriptionContentPart {
-    /** The transcribed text. */
-    text?: string | null;
-    /** Alias for text, matching the OpenAI Realtime API's ContentPart.transcript field. */
-    transcript?: string | null;
+  /** The transcribed text. */
+  text?: string | null;
+  /** Alias of `text`, matching the OpenAI Realtime API's `ContentPart.transcript` field. */
+  transcript?: string | null;
 }
 
 /**
- * A transcription result from a real-time audio streaming session.
- * Shaped like the OpenAI Realtime API's ConversationItem so that
- * customers access text via result.content[0].text or result.content[0].transcript.
+ * A transcription result from a live-audio session. Shaped like the OpenAI Realtime API's `ConversationItem` so
+ * callers access text via `result.content[0].text` or `result.content[0].transcript`.
  */
 export interface LiveAudioTranscriptionResponse {
-    /** Unique identifier for this result (if available). */
-    id?: string | null;
-    /** Whether this is a partial (interim) or final result for this segment. */
-    is_final: boolean;
-    /** The transcription content parts. Access text via content[0].text or content[0].transcript. */
-    content: TranscriptionContentPart[];
-    /** Start time offset of this segment in the audio stream (seconds). */
-    start_time?: number | null;
-    /** End time offset of this segment in the audio stream (seconds). */
-    end_time?: number | null;
-}
-
-/**
- * Parse raw Core JSON response into a LiveAudioTranscriptionResponse.
- * Maps the flat Core format (text, is_final, start_time, end_time) into
- * the ConversationItem-shaped result with content[0].text and content[0].transcript.
- * @internal
- */
-export function parseTranscriptionResult(json: string): LiveAudioTranscriptionResponse {
-    const raw = JSON.parse(json);
-    return {
-        id: raw.id ?? null,
-        is_final: raw.is_final ?? false,
-        start_time: raw.start_time ?? null,
-        end_time: raw.end_time ?? null,
-        content: [
-            {
-                text: raw.text ?? '',
-                transcript: raw.text ?? ''
-            }
-        ]
-    };
-}
-
-/**
- * Structured error response from native core audio streaming commands.
- */
-export interface CoreErrorResponse {
-    /** Machine-readable error code. */
-    code: string;
-    /** Human-readable error message. */
-    message: string;
-    /** Whether this error is transient and may succeed on retry. */
-    isTransient: boolean;
-}
-
-/**
- * Attempt to parse a native error string as a structured CoreErrorResponse.
- * Handles both raw JSON and CoreInterop-prefixed messages
- * (e.g., "Command 'X' failed: {...}").
- * Returns null if no valid CoreErrorResponse JSON is found.
- * @internal
- */
-export function tryParseCoreError(errorString: string): CoreErrorResponse | null {
-    // Try raw JSON first, then extract JSON after "failed: " prefix
-    const candidates = [errorString];
-    const prefixIdx = errorString.indexOf('failed: ');
-    if (prefixIdx !== -1) {
-        candidates.push(errorString.substring(prefixIdx + 8));
-    }
-
-    for (const candidate of candidates) {
-        try {
-            const parsed = JSON.parse(candidate);
-            if (typeof parsed.code === 'string' && typeof parsed.message === 'string' && typeof parsed.isTransient === 'boolean') {
-                return parsed as CoreErrorResponse;
-            }
-        } catch {
-            // not valid JSON, try next candidate
-        }
-    }
-    return null;
+  /** Unique identifier for this result, if available. */
+  id?: string | null;
+  /** Whether this is a partial (interim) or final result for this segment. */
+  is_final: boolean;
+  /** The transcription content parts. */
+  content: TranscriptionContentPart[];
+  /** Start time offset of this segment in the audio stream (seconds), if available. */
+  start_time?: number | null;
+  /** End time offset of this segment in the audio stream (seconds), if available. */
+  end_time?: number | null;
 }

@@ -4,12 +4,12 @@ Documentation for Foundry Local can be found in the following resources:
 
 - [Microsoft Learn](https://learn.microsoft.com/azure/foundry-local/): This is the official documentation for Foundry Local, providing comprehensive guides, tutorials, and reference materials to help you get started and make the most of Foundry Local.
 - SDK Reference:
-    - [C API Reference](../sdk_v2/cpp/README.md#c-api): Use the stable C ABI directly through versioned function tables and opaque handles. Includes integration and resource-management guidance and links to the public C header.
-    - [C++ SDK Reference](../sdk_v2/cpp/README.md): Install from NuGet and integrate the header-only C++17 RAII wrapper, with examples for chat, tool calling, embeddings, and audio transcription. No source build is required.
-    - [C# SDK Reference](../sdk_v2/cs/README.md): This documentation provides detailed information about the C# SDK for Foundry Local, including API references, usage examples, and best practices for integrating Foundry Local into your applications.
-    - [JavaScript SDK Reference](../sdk_v2/js/README.md): This documentation offers detailed information about the JavaScript SDK for Foundry Local, including API references, usage examples, and best practices for integrating Foundry Local into your web applications.
-    - [Python SDK Reference](../sdk_v2/python/README.md): This documentation provides detailed information about the Python SDK for Foundry Local, including API references, usage examples, and best practices for integrating Foundry Local into your Python applications.
-    - [Rust SDK Reference](../sdk_v2/rust/README.md): This documentation provides detailed information about the Rust SDK for Foundry Local, including API references, usage examples, and best practices for integrating Foundry Local into your Rust applications.
+    - [C API Reference](../sdk/cpp/README.md#c-api): Use the stable C ABI directly through versioned function tables and opaque handles. Includes integration and resource-management guidance and links to the public C header.
+    - [C++ SDK Reference](../sdk/cpp/README.md): Install from NuGet and integrate the header-only C++17 RAII wrapper, with examples for chat, tool calling, embeddings, and audio transcription. No source build is required.
+    - [C# SDK Reference](../sdk/cs/README.md): This documentation provides detailed information about the C# SDK for Foundry Local, including API references, usage examples, and best practices for integrating Foundry Local into your applications.
+    - [JavaScript SDK Reference](../sdk/js/README.md): This documentation offers detailed information about the JavaScript SDK for Foundry Local, including API references, usage examples, and best practices for integrating Foundry Local into your web applications.
+    - [Python SDK Reference](../sdk/python/README.md): This documentation provides detailed information about the Python SDK for Foundry Local, including API references, usage examples, and best practices for integrating Foundry Local into your Python applications.
+    - [Rust SDK Reference](../sdk/rust/README.md): This documentation provides detailed information about the Rust SDK for Foundry Local, including API references, usage examples, and best practices for integrating Foundry Local into your Rust applications.
 - [Foundry Local Lab](https://github.com/Microsoft-foundry/foundry-local-lab): This GitHub repository contains a lab designed to help you learn how to use Foundry Local effectively. It includes hands-on exercises, sample code, and step-by-step instructions to guide you through the process of setting up and using Foundry Local in various scenarios.
 
 ## Supported Capabilities
@@ -25,7 +25,7 @@ Foundry Local is a unified local AI runtime that supports both **text generation
 
 ## Samples
 
-Each v2 SDK language provides the same five focused samples:
+The following languages provide the same set of focused samples:
 
 - [C++ samples](../samples/cpp/)
 - [C# samples](../samples/cs/)

@@ -1,6 +1,6 @@
 ---
 description: Use when working on the Python SDK's native bindings (cffi), especially when defining new Item subclasses, working with flItemQueue, or extending Request/Session methods that pass native handles.
-applyTo: sdk_v2/python/src/foundry_local_sdk/**
+applyTo: sdk/python/src/foundry_local_sdk/**
 ---
 
 # cffi Pointer Typing Across the Item Hierarchy
@@ -27,7 +27,7 @@ flStatus SetAudio(flItem* item, const flAudioData* data);
 accessors (`ItemQueue_Create`, `ItemQueue_Push`, `ItemQueue_TryPop`,
 `ItemQueue_Size`, `ItemQueue_MarkFinished`, `ItemQueue_IsFinished`,
 `ItemQueue_Release`). At the C++ level `ItemQueue : Item`
-(see [items/item_queue.h](../../sdk_v2/cpp/src/items/item_queue.h)),
+(see [items/item_queue.h](../../sdk/cpp/src/items/item_queue.h)),
 so the upcast is real and well-defined (queue carries item type tag
 `FOUNDRY_LOCAL_ITEM_QUEUE = 200`).
 

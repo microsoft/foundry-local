@@ -6,8 +6,11 @@
 
 namespace Microsoft.AI.Foundry.Local.Tests;
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 
+[SkipUnlessIntegration]
 internal sealed class EndToEnd
 {
     // end-to-end using real catalog. run manually as a standalone test as it alters the model cache.
@@ -22,7 +25,8 @@ internal sealed class EndToEnd
         await Assert.That(models).IsNotNull();
         await Assert.That(models.Count).IsGreaterThan(0);
 
-        // Load the specific cached model variant directly
+        // Use a dedicated model alias so selecting this variant does not affect the
+        // catalog tests when TUnit runs them in parallel.
         var modelVariant = await catalog.GetModelVariantAsync("qwen2.5-0.5b-instruct-generic-cpu:4")
                                         .ConfigureAwait(false);
 
@@ -51,7 +55,7 @@ internal sealed class EndToEnd
         }
         else
         {
-            await Assert.That(progressValues).IsEmpty(); // no callback if already cached
+            await Assert.That(progressValues[0]).IsEqualTo(100.0f);
         }
 
         await Assert.That(await modelVariant.IsCachedAsync()).IsTrue();  // check variant status matches
@@ -67,12 +71,19 @@ internal sealed class EndToEnd
 
         // check we get the same info from the web service
         await manager.StartWebServiceAsync();
-        await Assert.That(manager.Urls).IsNotNull();
-        var serviceUri = new Uri(manager.Urls![0]);
+        try
+        {
+            await Assert.That(manager.Urls).IsNotNull();
+            var serviceUri = new Uri(manager.Urls![0]);
 
-        // create model load manager that queries the web service
-        var loadedModels = await catalog.GetLoadedModelsAsync().ConfigureAwait(false);
-        await Assert.That(loadedModels).Contains(modelVariant);
+            // create model load manager that queries the web service
+            var loadedModels = await catalog.GetLoadedModelsAsync().ConfigureAwait(false);
+            await Assert.That(loadedModels.Any(m => m.Id == modelVariant!.Id)).IsTrue();
+        }
+        finally
+        {
+            await manager.StopWebServiceAsync().ConfigureAwait(false);
+        }
 
         // Unload happens in TestAssemblySetupCleanup so tests don't affect each other.
         //await modelVariant.UnloadAsync().ConfigureAwait(false);

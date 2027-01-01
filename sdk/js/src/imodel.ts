@@ -1,56 +1,47 @@
-import { ChatClient } from './openai/chatClient.js';
-import { AudioClient } from './openai/audioClient.js';
-import { EmbeddingClient } from './openai/embeddingClient.js';
-import { ResponsesClient } from './openai/responsesClient.js';
-import { ModelInfo } from './types.js';
+// Model interface. Use the OpenAI `ChatClient` / `AudioClient` / `EmbeddingClient` for inference; they talk to
+// the native session via the OPENAI_JSON text-item pass-through pattern.
+
+import type { AudioClient } from "./openai/audioClient.js";
+import type { ChatClient } from "./openai/chatClient.js";
+import type { EmbeddingClient } from "./openai/embeddingClient.js";
+import type { ModelInfo } from "./types.js";
 
 export interface IModel {
-    get id(): string;
-    get alias(): string;
-    get info(): ModelInfo;
-    get isCached(): boolean;
-    isLoaded(): Promise<boolean>;
+  get id(): string;
+  get alias(): string;
+  get info(): ModelInfo;
+  getStringProperty(key: string): string | undefined;
+  getIntProperty(key: string, defaultValue?: number): number;
+  get isCached(): boolean;
+  isLoaded(): Promise<boolean>;
 
-    get contextLength(): number | null;
-    get inputModalities(): string | null;
-    get outputModalities(): string | null;
-    get capabilities(): string | null;
-    get supportsToolCalling(): boolean | null;
+  get contextLength(): number | null;
+  get inputModalities(): string | null;
+  get outputModalities(): string | null;
+  get capabilities(): string | null;
+  get supportsToolCalling(): boolean | null;
 
-    /**
-     * Download the model to local cache if not already present.
-     * @param progressCallbackOrSignal - Optional callback for download progress (0-100), or AbortSignal.
-     * @param signal - Optional AbortSignal when a progress callback is provided.
-     */
-    download(progressCallbackOrSignal?: ((progress: number) => void) | AbortSignal,
-             signal?: AbortSignal): Promise<void>;
-    get path(): string;
-    load(): Promise<void>;
-    removeFromCache(): void;
-    unload(): Promise<void>;
+  /**
+   * Downloads the model. Cancellation is cooperative and is observed at native download progress checkpoints.
+   * Registry resolution, blob listing, or blob property lookup already in progress must finish before cancellation is observed.
+   */
+  download(signal?: AbortSignal): Promise<void>;
+  download(progressCallback?: (progress: number) => void, signal?: AbortSignal): Promise<void>;
+  get path(): string;
+  load(): Promise<void>;
+  removeFromCache(): void;
+  unload(): Promise<void>;
 
-    createChatClient(): ChatClient;
-    createAudioClient(): AudioClient;
-    createEmbeddingClient(): EmbeddingClient;
+  createChatClient(): ChatClient;
+  createAudioClient(): AudioClient;
+  createEmbeddingClient(): EmbeddingClient;
 
-    /**
-     * Creates a ResponsesClient for interacting with the model via the Responses API.
-     * Unlike createChatClient/createAudioClient (which use FFI), the Responses API
-     * is HTTP-based, so the web service base URL must be provided.
-     * @param baseUrl - The base URL of the Foundry Local web service.
-     */
-    createResponsesClient(baseUrl: string): ResponsesClient;
+  /** Variants of the model, optimized for different device + EP combos. */
+  get variants(): IModel[];
 
-    /**
-     * Variants of the model that are available. Variants of the model are optimized for different devices.
-     */
-    get variants(): IModel[];
-
-    /**
-     * Select a model variant from variants to use for IModel operations.
-     * An IModel from `variants` can also be used directly.
-     * @param variant - Model variant to select. Must be one of the variants in `variants`.
-     * @throws Error if variant is not valid for this model.
-     */
-    selectVariant(variant: IModel): void;
+  /**
+   * Select a model variant. Must be one of the variants in `variants`.
+   * @throws Error if `variant` is not valid for this model.
+   */
+  selectVariant(variant: IModel): void;
 }

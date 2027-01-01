@@ -98,11 +98,11 @@ package. Retained handles use these same completion rules after removal or cance
 The runtime identifies generative artifacts by model ID and normalized path, so
 independent catalogs can load different packages with the same public model ID.
 
-The simple registry examples for [Python](../sdk_v2/python/examples/azure_registry_catalog.py),
-[C++](../sdk_v2/cpp/examples/azure_registry_catalog/main.cc),
-[C#](../sdk_v2/cs/examples/AzureRegistryCatalog/Program.cs),
-[JavaScript](../sdk_v2/js/examples/azure_registry_catalog.mjs), and
-[Rust](../sdk_v2/rust/examples/azure_registry_catalog.rs) download and load
+The simple registry examples for [Python](../sdk/python/examples/azure_registry_catalog.py),
+[C++](../sdk/cpp/examples/azure_registry_catalog/main.cc),
+[C#](../sdk/cs/examples/AzureRegistryCatalog/Program.cs),
+[JavaScript](../sdk/js/examples/azure_registry_catalog.mjs), and
+[Rust](../sdk/rust/examples/azure_registry_catalog.rs) download and load
 `qwen2.5-0.5b` from `azureml-dev`, send one prompt, then clean up.
 Review the model license before running; change the registry/model names for your catalog.
 Java's existing speech-recognition preview is unchanged and does not expose registry catalogs.

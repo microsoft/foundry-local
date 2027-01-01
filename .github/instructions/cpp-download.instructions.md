@@ -1,6 +1,6 @@
 ---
 description: "Use when working on DownloadManager, model caching, model downloads, IsModelCached, or debugging why a model fails to download or loads incorrectly."
-applyTo: "sdk_v2/cpp/src/download/**"
+applyTo: "sdk/cpp/src/download/**"
 ---
 # Download Manager
 

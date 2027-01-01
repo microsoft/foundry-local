@@ -1,12 +1,12 @@
 ---
 description: Use when changing the C ABI (foundry_local_c.h) and validating C# tests, or when C# tests fail with stale-ABI symptoms (struct/layout mismatches, dispatch falling through unexpectedly).
-applyTo: sdk_v2/cs/**
+applyTo: sdk/cs/**
 ---
 
 # C# Tests Auto-Load the C++ **RelWithDebInfo** Build
 
-The C# project (`sdk_v2/cs/src/Microsoft.AI.Foundry.Local.csproj`) auto-detects
-`sdk_v2/cpp/build/Windows/RelWithDebInfo/bin/RelWithDebInfo/foundry_local.dll`
+The C# project (`sdk/cs/src/Microsoft.AI.Foundry.Local.csproj`) auto-detects
+`sdk/cpp/build/Windows/RelWithDebInfo/bin/RelWithDebInfo/foundry_local.dll`
 for inner-loop dev and writes a `foundry_local.native.cfg` redirect file. The
 test project copies this redirect to its output, so `dotnet test` always loads
 the **RelWithDebInfo** native binary. The auto-detect block only checks the
@@ -23,7 +23,7 @@ function signatures in `c_api.cc`), you **must rebuild RelWithDebInfo** before
 running C# tests:
 
 ```powershell
-cd sdk_v2/cpp
+cd sdk/cpp
 python build.py --build --config RelWithDebInfo
 ```
 

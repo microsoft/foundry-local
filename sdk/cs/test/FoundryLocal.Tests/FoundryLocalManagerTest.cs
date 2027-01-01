@@ -7,10 +7,14 @@
 namespace Microsoft.AI.Foundry.Local.Tests;
 
 using System;
+using System.Collections.Generic;
+using System.Linq;
 
 using Microsoft.AI.Foundry.Local;
-using Microsoft.AI.Foundry.Local.Detail;
 
+using TUnit.Core.Exceptions;
+
+[SkipUnlessIntegration]
 public class FoundryLocalManagerTests
 {
     [Test]
@@ -57,22 +61,7 @@ public class FoundryLocalManagerTests
     [Test]
     public async Task Catalog_ListCachedLoadUnload_Succeeds()
     {
-        List<string> logSink = new();
-        var logger = Utils.CreateCapturingLoggerMock(logSink);
-        using var loadManager = new ModelLoadManager(null, Utils.CoreInterop, logger.Object);
-
-        List<Utils.InteropCommandInterceptInfo> intercepts = new()
-        {
-            new Utils.InteropCommandInterceptInfo
-            {
-                CommandName = "initialize",
-                CommandInput = null,
-                ResponseData = "Success",
-                ResponseError = null
-            }
-        };
-        var coreInterop = Utils.CreateCoreInteropWithIntercept(Utils.CoreInterop, intercepts);
-        using var catalog = await Catalog.CreateAsync(loadManager, coreInterop.Object, logger.Object);
+        var catalog = await FoundryLocalManager.Instance.GetCatalogAsync();
         await Assert.That(catalog).IsNotNull();
 
         var models = await catalog.ListModelsAsync();
@@ -83,13 +72,20 @@ public class FoundryLocalManagerTests
 
         if (cachedModels.Count == 0)
         {
-            Console.WriteLine("No cached models found; skipping get path/load/unload test.");
-            return;
+            throw new SkipTestException("No cached models found; skipping get path/load/unload test.");
         }
 
         // find smallest. pick first if no local models have size info.
-        var smallest = cachedModels.Where(m => m.Info.FileSizeMb > 0).OrderBy(m => m.Info.FileSizeMb).FirstOrDefault();
-        var variant = smallest ?? cachedModels[0];
+        // Restrict to CPUExecutionProvider — other EPs (CUDA, WebGPU, ...) require a
+        // bootstrapper to be downloaded/registered first via DownloadAndRegisterEps.
+        var loadable = cachedModels.Where(m => m.Info.Runtime?.ExecutionProvider == "CPUExecutionProvider").ToList();
+        if (loadable.Count == 0)
+        {
+            throw new SkipTestException("No cached CPU-EP models; skipping load/unload test.");
+        }
+
+        var smallest = loadable.Where(m => m.Info.FileSizeMb > 0).OrderBy(m => m.Info.FileSizeMb).FirstOrDefault();
+        var variant = smallest ?? loadable[0];
 
         Console.WriteLine($"Testing GetPath/Load/Unload with ModelId: {variant.Id}");
         var path = await variant.GetPathAsync();
@@ -98,6 +94,45 @@ public class FoundryLocalManagerTests
 
         // We unload any loaded models during cleanup for all tests
         // await variant.UnloadAsync();
+    }
+
+    // The following EP-discovery tests mirror the C++ integration tests
+    // (EpDetectionApiTest.GetDiscoverableEps_*). They exercise the native
+    // flEpInfo* struct-array ABI boundary so an accidental ABI break (or a
+    // marshalling regression that reads garbage on a second call) is caught
+    // in CI without requiring any model download or EP registration.
+
+    [Test]
+    public async Task Manager_DiscoverEps_NamesAreNonEmpty()
+    {
+        // The contract allows an empty list (a machine may have no discoverable EPs).
+        // The array itself must be non-null, and any returned entry must have a
+        // non-empty name.
+        var eps = FoundryLocalManager.Instance.DiscoverEps();
+        await Assert.That(eps).IsNotNull();
+
+        foreach (var ep in eps)
+        {
+            await Assert.That(ep.Name).IsNotNullOrWhitespace();
+        }
+    }
+
+    [Test]
+    public async Task Manager_DiscoverEps_IsConsistentAcrossCalls()
+    {
+        // Two consecutive calls must return the same set of EP names. Order is
+        // not guaranteed by the contract, so compare as sets — this still
+        // catches a binding that reads garbage on the second invocation.
+        var first = FoundryLocalManager.Instance.DiscoverEps();
+        var second = FoundryLocalManager.Instance.DiscoverEps();
+
+        await Assert.That(first).IsNotNull();
+        await Assert.That(second).IsNotNull();
+
+        var firstNames = new HashSet<string>(first.Select(e => e.Name));
+        var secondNames = new HashSet<string>(second.Select(e => e.Name));
+
+        await Assert.That(secondNames.SetEquals(firstNames)).IsTrue();
     }
 }
 

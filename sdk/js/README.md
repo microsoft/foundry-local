@@ -1,354 +1,612 @@
-# Foundry Local JS SDK
+# Foundry Local SDK — JavaScript / TypeScript
 
-The Foundry Local JS SDK provides a JavaScript/TypeScript interface for running AI models locally on your machine. Discover, download, load, and run inference — all without cloud dependencies.
+Native bindings around the Foundry Local **C++ SDK**, surfaced as an ESM npm package
+(`foundry-local-sdk`). This README is the orientation guide for a developer who has just
+cloned the repo and wants to build, test, and debug the JS SDK.
+
+For a user-facing introduction to the inference API and cross-language examples, see
+[Inference with the Foundry Local SDK](../INFERENCING.md).
+
+> The architecture is described in the [design notes](docs/Design.md). The
+> implementation conventions live in
+> [.github/instructions/js-sdk.instructions.md](../../.github/instructions/js-sdk.instructions.md)
+> and [.github/instructions/js-sdk-items.instructions.md](../../.github/instructions/js-sdk-items.instructions.md).
+> Read those before changing the addon or item types.
 
 ## Features
 
-- **Local-first AI** — Run models entirely on your machine with no cloud calls
-- **Model catalog** — Browse and discover available models, check what's cached or loaded
-- **Automatic model management** — Download, load, unload, and remove models from cache
-- **Chat completions** — OpenAI-compatible chat API with both synchronous and streaming responses
-- **Embeddings** — Generate text embeddings via OpenAI-compatible API
-- **Audio transcription** — Transcribe audio files locally with streaming support
-- **Multi-variant models** — Models can have multiple variants (e.g., different quantizations) with automatic selection of the best cached variant
-- **Embedded web service** — Start a local HTTP service for OpenAI-compatible API access
-- **WinML support** — Automatic execution provider download on Windows for NPU/GPU acceleration
-- **Configurable inference** — Control temperature, max tokens, top-k, top-p, frequency penalty, and more
+- **Model catalog** — browse public models and inspect cached or loaded state
+- **Bring your own model (BYOM)** — register existing local model assets without copying or taking ownership of them
+- **Native inference** — run chat, embeddings, audio, ranking, and decision sessions directly through the C++ engine
+- **Streaming and tool calling** — consume streamed items and run multi-turn tool-enabled chat
+- **Embedded web service** — optionally expose OpenAI-compatible HTTP endpoints
 
-## Installation
+---
 
-```bash
-npm install foundry-local-sdk
+## Native shared hosting
+
+Set `useSharedHost: true` in `FoundryLocalManager` configuration to route existing model/session APIs through the
+native host included in the npm package. The default remains in-process. Metadata, discovery and model downloads do
+not start the host; execution, cache removal, EP download/registration or `manager.startWebService()` starts or joins it.
+Clients must match the Foundry native build, IPC protocol, platform and effective catalog, data/cache, provider, web,
+logs directory/level, telemetry and additional settings other than `UserAgent`. Dependency hashes and packaging paths
+do not split hosts; the first starter's verified runtime serves all clients. This cannot be combined with
+`serviceEndpoint`; hosted mode never falls back to in-process execution.
+
+`manager.dispose()` releases only this client. After the final owner, the host drains admitted work, allows a
+five-second reconnect grace and exits normally. Keep the manager alive while using its HTTP endpoint; HTTP
+connections are not owners. Explicit model unload stays shared and rejects in-use models. Web-service Stop rejects
+other owners or active HTTP work.
+
+`manager.urls` observes listeners without starting the service and returns `[]` after disposal. See the
+[shared-host requirements](../cpp/README.md#quick-start) for inherited environment/cwd and Linux prerequisites.
+
+## 1. Architecture in 30 seconds
+
+```
+your TS/JS code
+      │
+      ▼
+ public TS surface  ──►  src/             (Manager, Catalog, Model, Session, Item, ItemQueue, ...)
+      │
+      ▼
+ Node-API C++ addon ──►  native/src/      (foundry_local_node.node, C++20, node-addon-api)
+      │
+      ▼
+ C++ wrapper header ──►  ../cpp/include/foundry_local_cpp.h   (header-only, C++17)
+      │
+      ▼
+ C ABI              ──►  foundry_local.{dll,so,dylib}         (built from ../cpp/src/)
+      │
+      ▼
+ ONNX Runtime + ORT-GenAI
 ```
 
-## TypeScript support
+The addon talks to the **C++ wrapper**, never directly to the C ABI. If the wrapper is
+missing something, fix the wrapper rather than reaching past it.
 
-The package is authored in TypeScript and ships with bundled type declarations (`.d.ts` files) alongside the compiled JavaScript. No `@types/foundry-local-sdk` package or manual ambient declarations are needed.
+Request preflight captures state synchronously, executes token counting on a worker, and keeps the
+manager-owned runtime alive until completion.
+`contextLimitTokens` is the Engine's structural request capacity or the Generator's model context.
+`fits` does not reserve cache or guarantee immediate admission while other requests are active.
 
-Importing from `foundry-local-sdk` in a TypeScript project gives you full type information and IntelliSense for every public API, including `FoundryLocalManager`, `Catalog`, `ChatClient`, `AudioClient`, `EmbeddingClient`, `ResponsesClient`, `LiveAudioTranscriptionSession`, and all of their associated option and response types.
+Both `session.processRequest(request, { signal })` and `session.processStreamingRequest(request, { signal })`
+accept an `AbortSignal`. Pre-aborted signals prevent submission; aborting removes queued requests or cancels active
+inference. Cancellation rejects with `AbortError`, but a completed native response can win the race. Compatibility
+chat, audio, and embedding methods accept the same options as their last argument; for chat without tools, use
+`client.completeChat(messages, undefined, { signal })`.
+Cancellation is cooperative once a worker is active, so that worker can temporarily keep `model.unload()` blocked.
+Await the request's settlement before disposing the session and unloading the model.
 
-## WinML: Automatic Hardware Acceleration (Windows)
+### Ranking and typed decisions
 
-On Windows, install the WinML package to enable automatic execution provider management. The SDK can discover, download, and register hardware-specific execution providers (e.g., Qualcomm QNN for NPU acceleration) without manual driver or EP setup.
+`RankingSession` and `DecisionSession` use the same contracts as
+`POST /v1/rank` and `POST /v1/systemone`:
 
-> **Note:** `foundry-local-sdk-winml` is a Windows-only package. Its install script downloads WinML artifacts during installation and may fail on macOS or Linux.
-```bash
-npm install foundry-local-sdk-winml
-```
+```ts
+import { DecisionSession, RankingSession } from "foundry-local-sdk";
 
-To use a newer Windows ML runtime DLL, set `FOUNDRY_LOCAL_WINDOWS_AI_MACHINELEARNING_VERSION` before installing or rebuilding `foundry-local-sdk-winml`; the install script downloads `Microsoft.Windows.AI.MachineLearning.dll` from that NuGet version.
-
-When WinML is enabled:
-- Execution providers like `QNNExecutionProvider`, `OpenVINOExecutionProvider`, etc. are downloaded and registered on the fly, enabling NPU/GPU acceleration without manual configuration
-- **No code changes needed** — your application code stays the same whether WinML is enabled or not
-
-### Explicit EP Management
-
-You can explicitly discover and download execution providers using the `discoverEps()` and `downloadAndRegisterEps()` methods:
-
-```typescript
-// Discover available EPs and their status
-const eps = manager.discoverEps();
-for (const ep of eps) {
-    console.log(`${ep.name} — registered: ${ep.isRegistered}`);
+let ranking: RankingSession | undefined;
+let rankingFailure: unknown;
+try {
+  await cachedRankingModel.load();
+  ranking = new RankingSession(cachedRankingModel);
+  const ranked = await ranking.rank({
+    context: { weather: "rain" },
+    question: "Which activity is best?",
+    answers: ["picnic", "museum"],
+  });
+  console.log(ranked.ranked.map(({ candidate, rank, prob }) => ({ candidate, rank, prob })));
+} catch (error) {
+  rankingFailure = error;
+  throw error;
+} finally {
+  try {
+    ranking?.dispose();
+  } catch (error) {
+    rankingFailure ??= error;
+  }
+  try {
+    await cachedRankingModel.unload();
+  } catch (error) {
+    rankingFailure ??= error;
+  }
+  if (rankingFailure !== undefined) throw rankingFailure;
 }
 
-// Download and register all available EPs
-const result = await manager.downloadAndRegisterEps();
-console.log(`Success: ${result.success}, Status: ${result.status}`);
-
-// Download only specific EPs
-const result2 = await manager.downloadAndRegisterEps([eps[0].name]);
-```
-
-#### Per-EP download progress
-
-Pass an optional `progressCallback` to receive `(epName, percent)` updates as each EP downloads (`percent` is 0–100):
-
-```typescript
-let currentEp = '';
-await manager.downloadAndRegisterEps((epName, percent) => {
-    if (epName !== currentEp) {
-        if (currentEp !== '') {
-            process.stdout.write('\n');
-        }
-        currentEp = epName;
-    }
-    process.stdout.write(`\r  ${epName}  ${percent.toFixed(1)}%`);
-});
-process.stdout.write('\n');
-```
-
-#### Cancelling model and EP downloads
-
-Use an `AbortController` with either `downloadAndRegisterEps()` or `model.download()`. Aborting the signal rejects the in-progress download promise.
-
-```typescript
-// manager and model already initialized
-const controller = new AbortController();
-setTimeout(() => controller.abort(), 5000);
-
-await manager.downloadAndRegisterEps(controller.signal);
-await model.download(controller.signal);
-```
-
-Catalog access does not block on EP downloads. Call `downloadAndRegisterEps()` when you need hardware-accelerated execution providers.
-
-## Quick Start
-
-```typescript
-import { FoundryLocalManager } from 'foundry-local-sdk';
-
-const manager = FoundryLocalManager.create({
-    appName: 'foundry_local_samples',
-    logLevel: 'info'
-});
-
-// Get the model object
-const modelAlias = 'qwen2.5-0.5b';
-const model = await manager.catalog.getModel(modelAlias);
-
-// Download the model
-console.log(`\nDownloading model ${modelAlias}...`);
-await model.download((progress) => {
-    process.stdout.write(`\rDownloading... ${progress.toFixed(2)}%`);
-});
-
-// Load the model
-await model.load();
-
-// Create chat client
-const chatClient = model.createChatClient();
-
-// Example chat completion
-console.log('\nTesting chat completion...');
-const completion = await chatClient.completeChat([
-    { role: 'user', content: 'Why is the sky blue?' }
-]);
-console.log(completion.choices[0]?.message?.content);
-
-// Example streaming completion
-console.log('\nTesting streaming completion...');
-for await (const chunk of chatClient.completeStreamingChat(
-    [{ role: 'user', content: 'Write a short poem about programming.' }]
-)) {
-    const content = chunk.choices?.[0]?.delta?.content;
-    if (content) {
-        process.stdout.write(content);
-    }
-}
-console.log('\n');
-
-// Unload the model
-await model.unload();
-```
-
-## Usage
-
-### Browsing the Model Catalog
-
-The `Catalog` lets you discover what models are available, which are already cached locally, and which are currently loaded in memory.
-
-```typescript
-const catalog = manager.catalog;
-
-// List all available models
-const models = await catalog.getModels();
-models.forEach(model => {
-    console.log(`${model.alias} — cached: ${model.isCached}`);
-});
-
-// See what's already downloaded
-const cached = await catalog.getCachedModels();
-
-// See what's currently loaded in memory
-const loaded = await catalog.getLoadedModels();
-```
-
-### Loading and Running Models
-
-Each model can have multiple variants (different quantizations or formats). The SDK automatically selects the best available variant, preferring cached versions. All models implement the `IModel` interface.
-
-```typescript
-const model = await catalog.getModel('qwen2.5-0.5b');
-
-// Download if not cached (with optional progress tracking)
-if (!model.isCached) {
-    await model.download((progress) => {
-        console.log(`Download: ${progress}%`);
-    });
-}
-
-// Load into memory and run inference
-await model.load();
-const chatClient = model.createChatClient();
-```
-
-You can also select a specific variant manually:
-
-```typescript
-const variants = model.variants;
-model.selectVariant(variants[0]);
-```
-
-### Chat Completions
-
-The `ChatClient` follows the OpenAI Chat Completion API structure.
-
-```typescript
-const chatClient = model.createChatClient();
-
-// Configure settings
-chatClient.settings.temperature = 0.7;
-chatClient.settings.maxTokens = 800;
-chatClient.settings.topP = 0.9;
-
-// Synchronous completion
-const response = await chatClient.completeChat([
-    { role: 'system', content: 'You are a helpful assistant.' },
-    { role: 'user', content: 'Explain quantum computing in simple terms.' }
-]);
-console.log(response.choices[0].message.content);
-```
-
-### Streaming Responses
-
-For real-time output, use streaming:
-
-```typescript
-for await (const chunk of chatClient.completeStreamingChat(
-    [{ role: 'user', content: 'Write a short poem about programming.' }]
-)) {
-    const content = chunk.choices?.[0]?.delta?.content;
-    if (content) {
-        process.stdout.write(content);
-    }
+let decisions: DecisionSession | undefined;
+let decisionFailure: unknown;
+try {
+  await cachedDecisionModel.load();
+  decisions = new DecisionSession(cachedDecisionModel);
+  const result = await decisions.decide({
+    state: { weather: "rain" },
+    questions: {
+      umbrella: { type: "noul", instructions: "Should I take an umbrella?" },
+      activity: {
+        type: "choice",
+        criteria: { indoors: "Visit a museum", outdoors: "Have a picnic" },
+      },
+      suitability: {
+        type: "score",
+        criteria: ["unsuitable", "acceptable", "ideal"],
+      },
+    },
+  });
+  for (const [id, answer] of Object.entries(result.answers)) {
+    if (answer.type === "noul") console.log(id, answer.noul);
+    if (answer.type === "choice") console.log(id, answer.choice);
+    if (answer.type === "score") console.log(id, answer.score);
+  }
+} catch (error) {
+  decisionFailure = error;
+  throw error;
+} finally {
+  try {
+    decisions?.dispose();
+  } catch (error) {
+    decisionFailure ??= error;
+  }
+  try {
+    await cachedDecisionModel.unload();
+  } catch (error) {
+    decisionFailure ??= error;
+  }
+  if (decisionFailure !== undefined) throw decisionFailure;
 }
 ```
 
-### Embeddings
+Obtain each model from a catalog/cache (or register a local model), then load it before constructing the session.
+Sessions are reusable for sequential requests against that loaded model. Dispose the session before awaiting
+`model.unload()`; a session borrows its caller-owned model and never unloads it. Construct the session inside the
+protected scope because construction can fail, and preserve the original request/construction error while still
+attempting both disposal and unload, as above.
 
-Generate text embeddings using the `EmbeddingClient`:
+The inherited low-level `processRequest()` API accepts exactly one
+`Item.text(JSON.stringify(payload), "openai-json")` item and returns one OpenAI JSON text item.
+Sessions validate the model task before native construction and must be disposed like chat and
+embeddings sessions.
 
-```typescript
-const embeddingClient = model.createEmbeddingClient();
+---
 
-// Single input
-const response = await embeddingClient.generateEmbedding(
-    'The quick brown fox jumps over the lazy dog'
-);
-const embedding = response.data[0].embedding; // number[]
-console.log(`Dimensions: ${embedding.length}`);
+## 2. Prerequisites
 
-// Batch input
-const batchResponse = await embeddingClient.generateEmbeddings([
-    'The quick brown fox',
-    'The capital of France is Paris'
-]);
-// batchResponse.data[0].embedding, batchResponse.data[1].embedding
+| Tool             | Version           | Notes                                                          |
+|------------------|-------------------|----------------------------------------------------------------|
+| Node.js          | **20 LTS or newer** | ESM-only package, `engines.node >= 20`.                       |
+| npm              | bundled with Node | (or pnpm/yarn — npm scripts are what's tested).                |
+| Python           | 3.10+             | Required by `node-gyp` **and** by `sdk/cpp/build.py`.       |
+| CMake            | 3.28+             | Drives the C++ build.                                          |
+| C++ toolchain    | C++20 capable     | MSVC 19.38+ (VS 2022 17.8), Clang 16+, or GCC 12+.             |
+| vcpkg            | bootstrapped      | The C++ build uses a vendored vcpkg manifest; see `../cpp/`.   |
+
+Platform-specific:
+
+- **Windows:** Install "Desktop development with C++" workload in Visual Studio 2022 or
+  2026, plus the Windows 10/11 SDK. `node-gyp` auto-discovers MSVC (see the VS 2026 caveat
+  below if you're on that toolchain). PowerShell 7 recommended.
+
+  > **Visual Studio 2026 (VS 18) requires node-gyp ≥ 12.1.0.** Older node-gyp versions
+  > (including 11.5.0, which is what ships with current Node 23) only recognize
+  > VS 2017–2022, and when they detect they're running inside a VS dev prompt they refuse
+  > to fall back to another installation — the build fails with `unknown version
+  > "undefined"` / `could not find a version of Visual Studio 2017 or newer to use`.
+  > Fixes, in order of preference:
+  >
+  > 1. Bump the bundled node-gyp:
+  >    ```pwsh
+  >    npm install --save-dev node-gyp@^12.1.0
+  >    ```
+  > 2. Build from a plain PowerShell (not a VS Developer prompt) so node-gyp auto-discovers
+  >    your VS 2022 install.
+  > 3. Pin the toolset to VS 2022:
+  >    ```pwsh
+  >    npm config set msvs_version 2022
+  >    ```
+- **Linux:** `build-essential`, `libssl-dev`, and the Foundry Local ORT/GenAI runtime
+  dependencies the C++ build pulls in via vcpkg.
+- **macOS:** Xcode Command Line Tools; deployment target is `11.0`.
+
+You do **not** need to install `node-gyp` globally — it ships as a dev-dependency.
+
+---
+
+## 3. Building
+
+The JS package depends on the **C++ SDK** being built first. The native addon links against
+`foundry_local.{dll,so,dylib}` and copies it (plus ORT runtime siblings) into
+`prebuilds/<platform>-<arch>/`.
+
+### 3.1 Build the C++ SDK first
+
+From the repo root:
+
+```pwsh
+python sdk/cpp/build.py --configure --build --config RelWithDebInfo
 ```
 
-### Audio Transcription
+Output lands at:
 
-Transcribe audio files locally using the `AudioClient`:
-
-```typescript
-const audioClient = model.createAudioClient();
-audioClient.settings.language = 'en';
-
-// Synchronous transcription
-const result = await audioClient.transcribe('/path/to/audio.wav');
-
-// Streaming transcription
-for await (const chunk of audioClient.transcribeStreaming('/path/to/audio.wav')) {
-    console.log(chunk);
-}
+```
+sdk/cpp/build/Windows/<Config>/bin/<Config>/ or
+sdk/cpp/build/<Linux|macOS>/<Config>/bin/
+   ├── foundry_local.{dll,so,dylib}     ← the C ABI library
+   ├── onnxruntime*                     ← ORT siblings
+   └── onnxruntime-genai*               ← GenAI siblings
 ```
 
-### Embedded Web Service
+> **Important:** always invoke `build.py`. Do not call `cmake --build` directly and do not
+> pass `--build_dir` — those skip the platform segment in the output path and the JS
+> `copy-native` script (and the C# tests) won't find the binaries. See
+> [.github/instructions/cpp-build.instructions.md](../../.github/instructions/cpp-build.instructions.md).
 
-Start a local HTTP server that exposes an OpenAI-compatible API:
+Common configs:
 
-```typescript
-manager.startWebService();
-console.log('Service running at:', manager.urls);
+| Config             | When                                                                     |
+|--------------------|--------------------------------------------------------------------------|
+| `Debug`            | Stepping through native code, full PDBs, no optimization.                |
+| `RelWithDebInfo`   | Default for dev — optimized but symbols intact. The npm scripts default here. |
+| `Release`          | Ship config, no PDBs.                                                    |
 
-// Use with any OpenAI-compatible client library
-// ...
+The JS build defaults to `RelWithDebInfo`. To build the addon against a different config,
+set `FOUNDRY_LOCAL_CPP_CONFIG` before running the npm scripts:
 
-manager.stopWebService();
-```
-
-### Configuration
-
-The SDK is configured via `FoundryLocalConfig` when creating the manager:
-
-| Option | Description | Default |
-|--------|-------------|---------|
-| `appName` | **Required.** Application name for logs and telemetry. | — |
-| `appDataDir` | Directory where application data should be stored | `~/.{appName}` |
-| `logLevel` | Logging level: `trace`, `debug`, `info`, `warn`, `error`, `fatal` | `warn` |
-| `modelCacheDir` | Directory for downloaded models | `~/.{appName}/cache/models` |
-| `logsDir` | Directory for log files | `~/.{appName}/logs` |
-| `libraryPath` | Path to native Foundry Local Core libraries | Auto-discovered |
-| `serviceEndpoint` | URL of an existing external service to connect to | — |
-| `webServiceUrls` | URL(s) for the embedded web service to bind to | — |
-
-## API Reference
-
-Auto-generated class documentation lives in [`docs/classes/`](docs/classes/):
-
-- [FoundryLocalManager](docs/classes/FoundryLocalManager.md) — SDK entry point, web service management
-- [Catalog](docs/classes/Catalog.md) — Model discovery and browsing
-- [IModel](docs/README.md#imodel) — Model interface: variant selection, download, load, inference
-- [ChatClient](docs/classes/ChatClient.md) — Chat completions (sync and streaming)
-- [AudioClient](docs/classes/AudioClient.md) — Audio transcription (sync and streaming)
-- [ModelLoadManager](docs/classes/ModelLoadManager.md) — Low-level model loading management
-
-## Contributing: Building from Source
-
-### Prerequisites
-
-- **Node.js 20+**
-- **Python 3.x** — required by `node-gyp` for compiling the native addon
-- **C/C++ toolchain**:
-  - **Windows**: Visual Studio Build Tools (the "Desktop development with C++" workload)
-  - **Linux**: `build-essential` (`apt install build-essential`)
-  - **macOS**: Xcode Command Line Tools (`xcode-select --install`)
-
-### Build Steps
-
-```bash
-# 1. Install JS dependencies (also downloads native core binaries)
-npm install
-
-# 2. Build the Node-API native addon (compiles C code and copies to prebuilds/)
-npm run build:native
-
-# 3. Build the TypeScript source
+```pwsh
+$env:FOUNDRY_LOCAL_CPP_CONFIG = "Debug"
 npm run build
-
-# 4. Run tests
-npm test
-
-# 5. Pack the SDK into a .tgz (includes prebuilt addon for your platform)
-npm run pack
 ```
 
-> **Note:** `npm run build:native` compiles the addon only for your current platform. The published npm package includes prebuilt addons for all supported platforms (win32-x64, win32-arm64, linux-x64, linux-arm64, darwin-arm64), which are compiled in CI.
+### 3.2 Build the JS package
 
-## Running Tests
+From `sdk/js/`:
+
+```pwsh
+npm install
+npm run build
+```
+
+`npm run build` is the umbrella script. It runs, in order:
+
+1. **`copy-native:dev`** — copies `foundry_local.{dll,so,dylib}` and its ORT/GenAI siblings
+   from `../cpp/build/<Platform>/<Config>/bin/<Config>/` into
+   `prebuilds/<process.platform>-<process.arch>/`.
+2. **`build:native`** — `node-gyp rebuild` produces `foundry_local_node.node`
+   (the addon) and copies it into the same `prebuilds/` directory.
+3. **`build:ts`** — `tsc -p tsconfig.build.json` produces `dist/`.
+
+If you only changed TypeScript: `npm run build:ts`.
+If you only changed C++ in `native/src/`: `npm run build:native`.
+If you only rebuilt the C++ SDK: `npm run copy-native:dev` followed by `npm run build:native`
+(the addon needs to relink against any ABI changes).
+
+### 3.3 Why C++20 for the addon but C++17 for the wrapper header?
+
+The addon source files (`native/src/*.cc`) compile at **C++20** — this is an internal
+choice that matches node-gyp's default and avoids the MSVC D9025 "overriding /std" warning.
+The **C++ wrapper header** (`foundry_local_cpp.h`) stays C++17-consumable because external
+C++ consumers need to include it from any toolchain. The addon happily includes a C++17
+header from a C++20 TU.
+
+### 3.4 Native runtime install (ORT / ORT-GenAI via NuGet)
+
+`npm install` runs [`script/install-native.cjs`](script/install-native.cjs) as an install
+lifecycle step, which downloads the ONNX Runtime and ORT-GenAI native binaries from NuGet and stages
+them into `prebuilds/<platform>-<arch>/`. Three modes are supported:
+
+- **`http` (default)** — talks to the NuGet v3 HTTP protocol directly (service index ->
+  `PackageBaseAddress` -> `.nupkg`) with Node's built-in `https` module. No external tools
+  required. Feeds are queried anonymously; use `dotnet` or `nuget` mode for feeds that
+  require authentication.
+- **`dotnet`** — shells out to `dotnet restore` against a throwaway project. Use this for a
+  private feed whose auth is wired through the .NET credential-provider ecosystem (e.g. the
+  Azure Artifacts Credential Provider) or a `NuGet.config`. Cross-platform, needs only the
+  .NET SDK.
+- **`nuget`** — shells out to `nuget.exe install` (or a `nuget` on PATH) once per artifact.
+  Useful when your feed's auth is supplied by a NuGet/Visual Studio credential provider
+  (`CredentialProvider.Microsoft`, etc.) that `dotnet restore` can't host — for example a
+  netfx-only provider plugin. `dotnet` remains the cross-platform option when both work.
+
+Set `FOUNDRY_LOCAL_SKIP_INSTALL=1` to skip the step entirely (e.g. when building from source
+and copying binaries via `copy-native:dev` instead).
+
+By default, HTTP mode tries NuGet.org first, then the Microsoft package feed proxy
+(`https://packagefeedproxy.microsoft.io/nuget/v3/index.json`), then the public ORT-Nightly Azure Artifacts feed.
+The proxy provides a fallback for networks that block direct NuGet.org access. Explicit feed overrides replace
+this list; `dotnet` and `nuget` modes receive the same default sources but control their own source selection.
+
+| Variable                          | Applies to          | Purpose                                                                                             |
+|------------------------------------|--------------------|-------------------------------------------------------------------------------------------------------|
+| `FOUNDRY_LOCAL_NUGET_MODE`         | all                | `http` (default), `dotnet`, or `nuget`. Any other value is rejected.                                  |
+| `FOUNDRY_LOCAL_NUGET_FEEDS`        | all                | `;`-separated NuGet v3 service index URLs. Replaces the public defaults entirely. `http` mode requires HTTPS; `dotnet`/`nuget` do not. |
+| `FOUNDRY_LOCAL_NUGET_CONFIG`       | `dotnet`, `nuget`  | Path to a `NuGet.config`. When set, the config owns package sources (`--configfile`/`-ConfigFile`, no `--source`/`-Source`). Rejected in `http` mode. |
+| `FOUNDRY_LOCAL_DOTNET_COMMAND`     | `dotnet` only       | Command or path to the `dotnet` executable. Defaults to `dotnet`. Rejected in `http`/`nuget` mode. |
+| `FOUNDRY_LOCAL_NUGET_COMMAND`      | `nuget` only        | Command or path to the `nuget` executable. Defaults to `nuget.exe` on Windows, `nuget` elsewhere. Rejected in `http`/`dotnet` mode. |
+
+Authentication is delegated to the NuGet tooling in `dotnet`/`nuget` mode (a `NuGet.config`
+or a credential provider), so no credentials pass through this script. Query strings and
+fragments (which can carry SAS tokens) are stripped from every logged or thrown URL, and
+`nuget`/`dotnet` mode never print their full command line — only stdout/stderr on failure,
+with URLs redacted.
+
+**Example — custom anonymous feed, HTTP mode (PowerShell):**
+
+```pwsh
+$env:FOUNDRY_LOCAL_NUGET_FEEDS = "https://pkgs.dev.azure.com/my-org/_packaging/my-feed/nuget/v3/index.json"
+npm install
+```
+
+**Example — dotnet mode with a NuGet.config (either shell):**
+
+The `NuGet.config` owns the package sources (and any credentials), so no feed variable is set here.
+
+```pwsh
+$env:FOUNDRY_LOCAL_NUGET_MODE = "dotnet"
+$env:FOUNDRY_LOCAL_NUGET_CONFIG = "C:\secrets\NuGet.config"
+npm install
+```
 
 ```bash
+export FOUNDRY_LOCAL_NUGET_MODE=dotnet
+export FOUNDRY_LOCAL_NUGET_CONFIG=/etc/secrets/NuGet.config
+npm install
+```
+
+**Example — nuget mode against a private Azure Artifacts feed, authenticated via
+a NuGet/Visual Studio credential provider (PowerShell):**
+
+```pwsh
+$env:FOUNDRY_LOCAL_NUGET_MODE = "nuget"
+$env:FOUNDRY_LOCAL_NUGET_COMMAND = "C:\tools\nuget\nuget.exe"
+$env:FOUNDRY_LOCAL_NUGET_FEEDS = "https://pkgs.dev.azure.com/my-org/_packaging/my-feed/nuget/v3/index.json"
+npm install
+```
+
+This mode is useful precisely when the feed's anonymous access is disabled and auth is
+supplied out-of-band by a NuGet/Visual Studio credential provider (`CredentialProvider.Microsoft`)
+that `dotnet restore` cannot host — `nuget.exe` on Windows can invoke netfx credential provider
+plugins. `dotnet` remains the cross-platform option when your feed's credential provider supports it.
+
+---
+
+## 4. Using the C++ SDK directly (without the JS layer)
+
+The C++ SDK is a first-class consumer of the same library the addon links against. You can
+use it from a standalone C++ project to reproduce, debug, or prototype behavior outside the
+JS layer:
+
+```cpp
+// my_repro.cc — link against foundry_local + include the wrapper header
+#include "foundry_local_cpp.h"
+
+int main() {
+    foundry_local::ManagerOptions opts;
+    opts.app_name = "my-repro";
+    foundry_local::Manager mgr(opts);
+    auto catalog = mgr.GetCatalog();
+    auto model = catalog.GetModel("qwen2.5-0.5b-instruct-generic-cpu");
+    model->Load();
+    foundry_local::ChatSession sess(*model);
+    foundry_local::Request req;
+    req.AddItem(foundry_local::Item::Text("Hello"));
+    auto resp = sess.ProcessRequest(req);
+    // ...
+}
+```
+
+Build it against:
+
+- Header: `sdk/cpp/include/foundry_local_cpp.h`
+- Import lib (Windows) / shared lib (POSIX): from
+  `sdk/cpp/build/<Platform>/<Config>/bin/<Config>/`
+- C++ standard: **17 or newer** (the header is C++17-clean)
+
+The integration tests under `sdk/cpp/test/sdk_api/` are the canonical examples — read
+[audio_transcriptions_test.cc](../cpp/test/sdk_api/audio_transcriptions_test.cc) or
+[streaming_audio_test.cc](../cpp/test/sdk_api/streaming_audio_test.cc) for end-to-end usage
+patterns. Their TS equivalents under `sdk/js/test/` mirror them line-for-line where
+practical, which is useful when chasing a JS-layer regression: reproduce in C++, confirm
+the wrapper behavior, then trace the divergence into the addon.
+
+The other SDKs (`sdk/cs/`, `sdk/python/`) consume the **same** `foundry_local`
+binary. Their tests are an equally valid reference for behavior.
+
+### 4.1 Register local model assets (BYOM)
+
+The backward-compatible `manager.catalog` property and `manager.getCatalog()` return the public catalog. Select the
+mutable local catalog explicitly, build caller-owned metadata, and register an existing model directory:
+
+```ts
+import { CatalogType, FoundryLocalManager, ModelInfoStringProperty, MutableModelInfo } from "foundry-local-sdk";
+
+using manager = FoundryLocalManager.create({ appName: "byom-example" });
+const localCatalog = manager.getCatalog(CatalogType.Local);
+using metadata = new MutableModelInfo().setStringProperty(ModelInfoStringProperty.Task, "chat-completion");
+const model = await localCatalog.registerModel("C:/models/my-model", "my-model-generic-cpu:1", metadata);
+
+// Registration copies metadata and never takes ownership of or deletes model assets.
+console.log(model.info.id);
+await localCatalog.unregisterModel(model.info.id);
+```
+
+Model IDs use `<name>:<version>`. `registerModel()` and `unregisterModel()` dispatch file work off the event loop.
+Explicit `registerModelSync()` and `unregisterModelSync()` variants are available for synchronous callers.
+
+Models registered with task `coding` use the existing text-only `ChatSession` interface. See
+[coding models](../INFERENCING.md#coding-models) for capability and compatibility details.
+
+---
+
+### 4.2 Azure ML registry catalog
+
+After `az login`, select a registry with
+`manager.getCatalog(CatalogType.AzureRegistry, { name: "azureml-dev", credential: "azure_cli" })`.
+The optional credential defaults to `azure_cli`; `workload_identity` is also supported.
+This requires native API v4 or newer. Public and local catalog calls are unchanged.
+See the short [registry example](examples/azure_registry_catalog.mjs).
+It downloads and loads `qwen2.5-0.5b` from `azureml-dev`, sends one chat prompt, and unloads it.
+Review the model license before running; adjust the registry/model names as needed.
+
+## 5. Testing
+
+Test runner: **Vitest**. From `sdk/js/`:
+
+```pwsh
+npm test           # one-shot run
+npm run test:watch # watch mode
+```
+
+### 5.1 The two flavors of test
+
+- **Cache-only / JS-layer tests** — run unconditionally as long as the addon is built.
+  They use an in-memory fake catalog (`test/_fixtures/cacheOnlyManager.ts`) to exercise
+  Manager, Catalog, Model, Request, ItemQueue, Item, and Session validation paths without
+  loading real models.
+- **Real-model integration tests** — gated by the `FOUNDRY_TEST_DATA_DIR` environment
+  variable. They construct a real `Manager` pointed at the cache, load the model, and run
+  inference. Used for `ChatSession`, `EmbeddingsSession`, `AudioSession`, streaming, etc.
+
+### 5.2 Running the real-model tests
+
+Point `FOUNDRY_TEST_DATA_DIR` at a directory that holds the cached model variants. The C++
+SDK's `SharedTestEnv` and the C# / Python test suites use the same cache layout, so the
+same directory works across SDKs:
+
+```pwsh
+$env:FOUNDRY_TEST_DATA_DIR = "D:\path\to\foundry-local-test-models"
 npm test
 ```
 
-See `test/README.md` for details on prerequisites and setup.
+When the variable is **unset**, those tests show up as **`skipped`** in the vitest summary
+— not passed. That distinction matters: a clean run without the cache should look like
+`70 passed | 20 skipped (90)`, never `90 passed (90)`. If the count of skipped tests is
+zero and you didn't set the cache, the gating logic is broken — file a bug.
 
-## Running Examples
+The fixture lives in [test/_fixtures/realModelManager.ts](test/_fixtures/realModelManager.ts).
+In CI, if the requested model is **not already cached**, the fixture skips rather than
+triggering a multi-gigabyte download. Local developers implicitly opt into downloads simply
+by setting `FOUNDRY_TEST_DATA_DIR`.
 
-```bash
-npm run example
+### 5.3 Running a single test file or test
+
+```pwsh
+npx vitest run test/audio-session.test.ts
+npx vitest run -t "transcribes Recording.mp3"
 ```
 
-This runs the chat completion example in `examples/chat-completion.ts`.
+### 5.4 Lint / format
+
+```pwsh
+npm run lint       # biome check
+npm run format     # biome format --write
+```
+
+---
+
+## 6. Debugging
+
+### 6.1 Debugging TypeScript / JS
+
+Use VS Code's JavaScript debugger:
+
+1. Open the test file you want to debug.
+2. From the command palette: **"JavaScript Debug Terminal"**.
+3. In that terminal: `npx vitest run path/to/file.test.ts`.
+
+Breakpoints in TS source and the `dist/` output both bind correctly — the vitest config
+turns on source maps. For a quick `console.log`-style print, vitest forwards stdout to the
+terminal in real time.
+
+### 6.2 Debugging the native addon (C++)
+
+The addon is a `.node` file loaded into the Node process. Debug it like any native DLL/SO
+loaded into Node:
+
+**Windows (MSVC):**
+
+1. Build the **C++ SDK in `Debug`** and the addon against it:
+   ```pwsh
+   python sdk/cpp/build.py --build --config Debug
+   $env:FOUNDRY_LOCAL_CPP_CONFIG = "Debug"
+   cd sdk/js
+   npm run copy-native:dev
+   npm run build:native
+   ```
+2. In VS Code, create a launch configuration of type `cppvsdbg` that launches `node.exe`
+   with arguments `node_modules/vitest/vitest.mjs run test/your-file.test.ts` and `cwd`
+   set to `sdk/js`. Set breakpoints in `native/src/*.cc`.
+3. Symbols for `foundry_local.dll` are in the same `bin/Debug/` directory as the DLL —
+   the debugger picks them up automatically.
+
+**Linux / macOS:**
+
+Use `lldb` or `gdb`:
+
+```bash
+lldb -- node node_modules/vitest/vitest.mjs run test/your-file.test.ts
+```
+
+### 6.3 Debugging the C++ SDK itself
+
+If the failure is inside the C++ wrapper or implementation (not the JS layer), reproduce
+it against the C++ integration tests — they're faster to iterate on and have proper symbols:
+
+```pwsh
+python sdk/cpp/build.py --build --config Debug
+cd sdk/cpp/build/Windows/Debug/bin/Debug
+.\sdk_integration_tests.exe --gtest_filter="AudioSessionFixture.TranscribeFromUri"
+```
+
+`--gtest_filter` is essential — the full suite loads multiple models and takes ~10 minutes.
+
+### 6.4 ORT / GenAI load failures
+
+If the addon throws on first use with a `LoadLibrary` / `dlopen` error, the most likely
+cause is that the ORT/GenAI sibling DLLs aren't next to `foundry_local_node.node`. Rerun
+`npm run copy-native:dev`. The required sibling list is in
+[script/copy-native.mjs](script/copy-native.mjs).
+
+For the deeper contract, see
+[.github/instructions/ort-loading-contract.instructions.md](../../.github/instructions/ort-loading-contract.instructions.md).
+
+---
+
+## 7. Repository layout (this package)
+
+```
+sdk/js/
+├── binding.gyp              # node-gyp build descriptor for the addon
+├── package.json             # npm scripts, deps
+├── tsconfig.json            # base TS config (editors)
+├── tsconfig.build.json      # build TS config (emits dist/)
+├── biome.json               # lint/format config
+├── vitest.config.ts         # test runner config
+│
+├── src/                     # public TS surface (Manager, Catalog, Model, Session, ...)
+├── native/src/              # node-addon-api C++ addon (C++20)
+├── script/                  # build helper scripts (copy-native, pack-prebuilds, gyp helpers)
+├── test/                    # vitest test files
+│   └── _fixtures/           # shared test fixtures (cacheOnlyManager, realModelManager)
+├── docs/                    # design docs
+├── prebuilds/               # GENERATED — addon + native deps per <platform>-<arch>
+└── dist/                    # GENERATED — emitted JS + .d.ts
+```
+
+`prebuilds/` and `dist/` are gitignored and regenerated by `npm run build`. Never edit them
+by hand.
+
+---
+
+## 8. Where to file changes
+
+| Change                                                  | Edit here                                        |
+|---------------------------------------------------------|--------------------------------------------------|
+| Public TS API surface                                   | `src/`                                           |
+| Addon / native binding logic                            | `native/src/`                                    |
+| A new test                                              | `test/` (mirror an existing file's structure)    |
+| C ABI surface or C++ wrapper                            | `../cpp/` (escalate — affects all language SDKs) |
+| ORT/GenAI loading rules                                 | See ort-loading-contract instructions           |
+| Item discriminated union                                | See js-sdk-items instructions                   |
+
+When in doubt, the C# and Python SDKs (`sdk/cs/`, `sdk/python/`) have already
+worked out the wrapper-call mapping for nearly every operation. Mirror them; do not invent
+a new mapping.

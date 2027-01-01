@@ -1,24 +1,28 @@
 //! OpenAI-compatible embedding client.
-
-use std::sync::Arc;
+#![allow(deprecated)] // this module implements the deprecated OpenAI facade
 
 use async_openai::types::embeddings::CreateEmbeddingResponse;
 use serde_json::{json, Value};
 
-use crate::detail::core_interop::CoreInterop;
+use crate::detail::native::NativeModel;
 use crate::error::{FoundryLocalError, Result};
 
 /// Client for OpenAI-compatible embedding generation backed by a local model.
+#[deprecated(
+    since = "2.0.0",
+    note = "The OpenAI direct clients are deprecated; use the Session API instead \
+            (`EmbeddingsSession::new(&model)`)."
+)]
 pub struct EmbeddingClient {
     model_id: String,
-    core: Arc<CoreInterop>,
+    model: NativeModel,
 }
 
 impl EmbeddingClient {
-    pub(crate) fn new(model_id: &str, core: Arc<CoreInterop>) -> Self {
+    pub(crate) fn new(model_id: &str, model: NativeModel) -> Self {
         Self {
             model_id: model_id.to_owned(),
-            core,
+            model,
         }
     }
 
@@ -44,16 +48,10 @@ impl EmbeddingClient {
     }
 
     async fn execute_request(&self, request: Value) -> Result<CreateEmbeddingResponse> {
-        let params = json!({
-            "Params": {
-                "OpenAICreateRequest": serde_json::to_string(&request)?
-            }
-        });
+        let request_json = serde_json::to_string(&request)?;
+        let model = self.model.clone();
 
-        let raw = self
-            .core
-            .execute_command_async("embeddings".into(), Some(params))
-            .await?;
+        let raw = crate::detail::session::run_openai_json(model, request_json).await?;
 
         // Patch the response to add fields required by async_openai types
         // that the server doesn't return (object on each item, usage)

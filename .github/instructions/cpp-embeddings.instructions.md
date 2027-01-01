@@ -1,6 +1,6 @@
 ---
 description: "Use when working on embeddings inference, EmbeddingsSession, EmbeddingsHandler, embedding models, or debugging embedding test failures."
-applyTo: "sdk_v2/cpp/src/inferencing/generative/embeddings/**"
+applyTo: "sdk/cpp/src/inferencing/generative/embeddings/**"
 ---
 # Embeddings Architecture
 

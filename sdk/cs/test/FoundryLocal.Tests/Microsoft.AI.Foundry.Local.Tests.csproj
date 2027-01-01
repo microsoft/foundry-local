@@ -1,45 +1,74 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <!-- net462 is a Windows-only framework -->
-    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('Windows'))">net462;net8.0</TargetFrameworks>
-    <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('Windows'))">net8.0</TargetFrameworks>
+    <IsWindows Condition="$([MSBuild]::IsOSPlatform('Windows'))">true</IsWindows>
+
+    <!-- Always test on the .NET (Core) LTS pair. The Windows default SKU also targets
+         net462 to exercise the netstandard2.0 surface of the SDK end-to-end: the
+         netstandard-only DllLoader path, the Utf8 unsafe-pointer fallback, the
+         System.Memory / Bcl.AsyncInterfaces / System.Threading.Channels polyfills,
+         and the vtable async/await pipeline all run on .NET Framework. CI and local
+         scripts pass an explicit framework filter so the .NET (Core) test suite
+         only runs once. -->
+    <TargetFrameworks>net8.0</TargetFrameworks>
+    <TargetFrameworks Condition="'$(IsWindows)' == 'true'">net462;net8.0</TargetFrameworks>
+
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
-    <UseWinML>false</UseWinML>
+    <IsPackable>false</IsPackable>
+    <UseAppHost>false</UseAppHost>
+  </PropertyGroup>
+
+  <!--
+    CA2000 is downgraded here for the same reason as the SDK project: tests construct Items and hand
+    ownership to Request/ItemQueue, after which the C# wrapper's Dispose() is a no-op (see
+    docs/item-data-ownership.md). CA2000 can't model that transfer and only produces false positives
+    on the hand-off. Unlike the SDK project, IDisposableAnalyzers does not flow here (it is referenced
+    PrivateAssets=all), but that is acceptable: this is non-shipping test code with no leak risk.
+  -->
+  <PropertyGroup>
+    <NoWarn>$(NoWarn);CA2000</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Microsoft.AI.Foundry.Local.csproj" />
   </ItemGroup>
 
+  <PropertyGroup Condition="'$(RuntimeIdentifier)'=='' And '$(TargetFramework)' != ''
+                            And $([MSBuild]::GetTargetFrameworkIdentifier('$(TargetFramework)')) != '.NETFramework'">
+    <RuntimeIdentifier>$(NETCoreSdkRuntimeIdentifier)</RuntimeIdentifier>
+  </PropertyGroup>
+
   <!--
     .NET Framework test executables default to Prefer32Bit=true, causing the build to
     look for a RID-specific target that restore doesn't generate. Set RuntimeIdentifier
     explicitly so restore and build agree.
   -->
-  <PropertyGroup Condition="$([MSBuild]::GetTargetFrameworkIdentifier('$(TargetFramework)')) == '.NETFramework'">
-    <RuntimeIdentifier>$(NETCoreSdkRuntimeIdentifier)</RuntimeIdentifier>
+  <PropertyGroup Condition="'$(TargetFramework)' != ''
+                            And $([MSBuild]::GetTargetFrameworkIdentifier('$(TargetFramework)')) == '.NETFramework'">
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
   </PropertyGroup>
 
-  <PropertyGroup Condition="'$(UseWinML)'=='true'">
-    <TargetFrameworks>net8.0-windows10.0.18362.0;</TargetFrameworks>
-    <!-- Microsoft.Windows.AI.MachineLearning requires Windows 10 19H1 (build 18362) or later. -->
-    <TargetPlatformMinVersion>10.0.18362.0</TargetPlatformMinVersion>
-    <WindowsPackageType>None</WindowsPackageType>
-    <RuntimeIdentifier>$(NETCoreSdkRuntimeIdentifier)</RuntimeIdentifier>
-  </PropertyGroup>
-
-  <!-- copies appsettings.Test.json to output directory so tests can find it -->
-  <ItemGroup>
-    <None Update="appsettings.Test.json">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
+  <!-- netstandard2.0 polyfills required when targeting .NET Framework. The SDK exposes
+       Span<T>, IAsyncEnumerable<T>, Channel<T>, and uses init/required modifiers — none
+       of which exist in mscorlib on net462. PolySharp synthesizes the language-feature
+       attributes; the others provide the actual runtime types. -->
+  <ItemGroup Condition="$([MSBuild]::GetTargetFrameworkIdentifier('$(TargetFramework)')) == '.NETFramework'">
+    <PackageReference Include="PolySharp" Version="1.15.0" PrivateAssets="all" />
+    <PackageReference Include="System.Memory" Version="4.6.0" />
+    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="9.0.9" />
+    <PackageReference Include="System.Threading.Channels" Version="9.0.9" />
   </ItemGroup>
 
   <ItemGroup>
     <None Include="../../../testdata/Recording.mp3" Link="testdata/Recording.mp3">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="../../../testdata/Recording.pcm" Link="testdata/Recording.pcm">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="../../../testdata/Taittinger.jpg" Link="testdata/Taittinger.jpg">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>
@@ -49,12 +78,8 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
-    <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="9.0.15" />
-    <PackageReference Include="Microsoft.Extensions.Configuration" Version="9.0.15" />
-    <PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="9.0.15" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="9.0.9" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.0.0" />
-    <PackageReference Include="Moq" Version="4.20.72" />
-    <PackageReference Include="RichardSzalay.MockHttp" Version="7.0.0" />
     <PackageReference Include="TUnit" Version="0.63.3" />
     <PackageReference Include="TUnit.Core" Version="0.63.3" />
   </ItemGroup>
