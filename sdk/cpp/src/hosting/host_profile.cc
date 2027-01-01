@@ -3,6 +3,7 @@
 #include "hosting/host_profile.h"
 
 #include "exception.h"
+#include "hosting/runtime_telemetry_environment.h"
 #include "telemetry/telemetry_environment.h"
 #include "util/sha256.h"
 #include "util/string_utils.h"
@@ -73,8 +74,7 @@ HostProfile BuildHostProfile(const Configuration& configuration, const RuntimeId
   options.erase("UserAgent");
   const auto telemetry_option = options.find("DisableNonessentialTelemetry");
   const bool disable_nonessential = config.disable_nonessential_telemetry ||
-                                    (telemetry_option != options.end() && IsTruthy(telemetry_option->second)) ||
-                                    TelemetryEnvironment::IsTelemetryDisabledByEnvVar();
+                                    (telemetry_option != options.end() && IsTruthy(telemetry_option->second));
   options.erase("DisableNonessentialTelemetry");
 
   Json catalogs = Json::array();
@@ -93,6 +93,7 @@ HostProfile BuildHostProfile(const Configuration& configuration, const RuntimeId
                              {"http_endpoints", config.web_service_endpoints},
                              {"execution_options", std::move(options)},
                              {"disable_nonessential_telemetry", disable_nonessential},
+                             {"runtime_telemetry_environment", CaptureRuntimeTelemetryEnvironment()},
                              {"telemetry_hard_disabled", TelemetryEnvironment::IsCiEnvironment()}}}};
   profile.key = Sha256String(profile.compatibility.dump());
   return profile;

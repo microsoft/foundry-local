@@ -142,6 +142,10 @@ BootstrapDescriptor DecodeBootstrapDescriptor(const Json& value) {
     }
 
     descriptor.configuration = DecodeConfiguration(value, descriptor.compatibility.at("profile"));
+    const auto& telemetry = descriptor.compatibility.at("profile").at("runtime_telemetry_environment");
+    if (!telemetry.is_null() && !telemetry.is_array()) {
+      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "invalid native host runtime telemetry environment");
+    }
     return descriptor;
   } catch (const Json::exception&) {
     FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "invalid native host bootstrap descriptor");

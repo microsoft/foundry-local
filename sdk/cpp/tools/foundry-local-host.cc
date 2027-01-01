@@ -5,6 +5,7 @@
 #include "hosting/bootstrap_descriptor.h"
 #include "hosting/host_state.h"
 #include "hosting/process_watch.h"
+#include "hosting/runtime_telemetry_environment.h"
 #include "util/scope_guard.h"
 #include "version.h"
 
@@ -203,6 +204,8 @@ int Run(const std::filesystem::path& descriptor_path, int launch_lease = -1) {
     if (starter.IsExited()) {
       return 0;
     }
+
+    hosting::ApplyRuntimeTelemetryEnvironment(descriptor.compatibility.at("profile").at("runtime_telemetry_environment"));
 
     // Parent preloads are not inherited. Keep all three modules until the manager and its workers are gone.
     Library ort(descriptor.ort.path, true);

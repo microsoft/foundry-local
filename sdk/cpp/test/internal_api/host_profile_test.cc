@@ -3,6 +3,8 @@
 #include "configuration.h"
 #include "exception.h"
 #include "hosting/host_profile.h"
+#include "utils/scoped_environment_variable.h"
+#include "hosting/runtime_telemetry_environment.h"
 #include "util/utf8_path.h"
 #include "utils/temp_path.h"
 
@@ -10,6 +12,10 @@
 
 #include <filesystem>
 #include <string>
+
+#ifdef _WIN32
+#undef SetEnvironmentVariable
+#endif
 
 namespace {
 
@@ -133,6 +139,53 @@ TEST(HostProfileTest, PreservesTelemetryPolicyAndRejectsClientOnlyConfiguration)
 
   config.external_service_url = "http://127.0.0.1:1234";
   EXPECT_THROW(fl::hosting::BuildHostProfile(config, Runtime()), fl::Exception);
+}
+
+TEST(HostProfileTest, SeparatesAndRestoresRuntimeTelemetryEnvironment) {
+  fl::test::ScopedEnvironmentVariable saved("ORT_DISABLE_TELEMETRY", "0");
+  auto config = Configuration();
+  config.disable_nonessential_telemetry = true;
+  const auto enabled = fl::hosting::BuildHostProfile(config, Runtime());
+  fl::test::SetEnvironmentVariable("ORT_DISABLE_TELEMETRY", "1");
+  const auto disabled = fl::hosting::BuildHostProfile(config, Runtime());
+  EXPECT_NE(enabled.key, disabled.key);
+  EXPECT_EQ(enabled.compatibility["profile"]["disable_nonessential_telemetry"],
+            disabled.compatibility["profile"]["disable_nonessential_telemetry"]);
+
+  const std::string long_value(256, 'x');
+  for (const auto* setting : {"0", "1", "false", "on", "other", long_value.c_str()}) {
+    fl::test::SetEnvironmentVariable("ORT_DISABLE_TELEMETRY", setting);
+    const auto captured = fl::hosting::CaptureRuntimeTelemetryEnvironment();
+    fl::test::SetEnvironmentVariable("ORT_DISABLE_TELEMETRY", "changed");
+    fl::hosting::ApplyRuntimeTelemetryEnvironment(nlohmann::json::parse(captured.dump()));
+    EXPECT_EQ(fl::hosting::CaptureRuntimeTelemetryEnvironment(), captured);
+  }
+
+  fl::test::SetEnvironmentVariable("ORT_DISABLE_TELEMETRY", std::nullopt);
+  const auto unset = fl::hosting::CaptureRuntimeTelemetryEnvironment();
+  EXPECT_TRUE(unset.is_null());
+  fl::test::SetEnvironmentVariable("ORT_DISABLE_TELEMETRY", "1");
+  fl::hosting::ApplyRuntimeTelemetryEnvironment(unset);
+  EXPECT_TRUE(fl::hosting::CaptureRuntimeTelemetryEnvironment().is_null());
+  EXPECT_THROW(fl::hosting::ApplyRuntimeTelemetryEnvironment(nlohmann::json::array({0})), std::runtime_error);
+#ifdef _WIN32
+  ASSERT_TRUE(SetEnvironmentVariableW(L"ORT_DISABLE_TELEMETRY", L""));
+#else
+  fl::test::SetEnvironmentVariable("ORT_DISABLE_TELEMETRY", "");
+#endif
+  const auto empty = fl::hosting::CaptureRuntimeTelemetryEnvironment();
+  EXPECT_TRUE(empty.is_array());
+  EXPECT_TRUE(empty.empty());
+  fl::test::SetEnvironmentVariable("ORT_DISABLE_TELEMETRY", "1");
+  fl::hosting::ApplyRuntimeTelemetryEnvironment(empty);
+  EXPECT_EQ(fl::hosting::CaptureRuntimeTelemetryEnvironment(), empty);
+#ifdef _WIN32
+  ASSERT_TRUE(SetEnvironmentVariableW(L"ORT_DISABLE_TELEMETRY", L"\u6f22"));
+  const auto unicode = fl::hosting::CaptureRuntimeTelemetryEnvironment();
+  fl::test::SetEnvironmentVariable("ORT_DISABLE_TELEMETRY", "0");
+  fl::hosting::ApplyRuntimeTelemetryEnvironment(unicode);
+  EXPECT_EQ(fl::hosting::CaptureRuntimeTelemetryEnvironment(), unicode);
+#endif
 }
 
 }  // namespace
