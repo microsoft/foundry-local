@@ -189,6 +189,11 @@ jobs:
           ctest --test-dir $env:BUILD_ROOT -C $env:BUILD_CONFIG --output-on-failure --no-tests=error `
             --output-junit "$env:TEST_RESULTS/cpp-checks.xml" -R "^($($checks -join '|'))"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($IsWindows) {
+            ctest --test-dir $env:BUILD_ROOT -C $env:BUILD_CONFIG --output-on-failure --no-tests=error `
+              --output-junit "$env:TEST_RESULTS/cpp-winml-loading.xml" -R '^sdk-winml-loading$'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Run native unit tests
         env:

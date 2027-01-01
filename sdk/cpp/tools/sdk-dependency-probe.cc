@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -33,10 +34,28 @@ void Check(const flApi& api, flStatus* status) {
   api.Status_Release(status);
   throw std::runtime_error(message);
 }
+
+#ifdef _WIN32
+void CheckWinML(const std::filesystem::path& expected) {
+  const auto module = GetModuleHandleW(L"Microsoft.Windows.AI.MachineLearning.dll");
+  if (expected.empty() && !module) return;
+  if (!module) throw std::runtime_error("Expected WinML to be loaded");
+
+  std::wstring loaded(32768, L'\0');
+  const auto length = GetModuleFileNameW(module, loaded.data(), static_cast<DWORD>(loaded.size()));
+  if (length == 0 || length == loaded.size()) throw std::runtime_error("Cannot resolve loaded WinML path");
+
+  loaded.resize(length);
+  if (expected.empty() || !std::filesystem::equivalent(loaded, expected)) {
+    throw std::runtime_error("Unexpected WinML location: " + fl::PathToUtf8(loaded));
+  }
+}
+#endif
 }  // namespace
 
 int Run(const std::filesystem::path& library_arg, const std::filesystem::path& home_arg,
-        std::optional<std::string> model_id, bool ensure_model) {
+        std::optional<std::string> model_id, bool ensure_model,
+        [[maybe_unused]] const std::optional<std::filesystem::path>& expected_winml = std::nullopt) {
   try {
     const auto library = std::filesystem::absolute(library_arg);
     const auto home = std::filesystem::absolute(home_arg);
@@ -66,8 +85,12 @@ int Run(const std::filesystem::path& library_arg, const std::filesystem::path& h
     const auto create_start = Clock::now();
     flManager* manager = nullptr;
     Check(*api, api->Manager_Create(config, &manager));
+    std::unique_ptr<flManager, decltype(api->Manager_Release)> manager_handle(manager, api->Manager_Release);
     const double create_ms = Milliseconds(create_start);
     config_api->Configuration_Release(config);
+#ifdef _WIN32
+    if (expected_winml) CheckWinML(*expected_winml);
+#endif
 
     double download_ms = 0;
     uintmax_t download_bytes = 0;
@@ -97,7 +120,7 @@ int Run(const std::filesystem::path& library_arg, const std::filesystem::path& h
     }
 
     const auto destroy_start = Clock::now();
-    api->Manager_Release(manager);
+    manager_handle.reset();
     if (ensure_model) {
       std::printf("Ready: %s\n", model_id->c_str());
       return 0;
@@ -121,6 +144,19 @@ int wmain(int argc, wchar_t* argv[]) {
 int main(int argc, char* argv[]) {
 #endif
   const auto arg = [&](int index) { return fl::PathToUtf8(std::filesystem::path(argv[index])); };
+#ifdef _WIN32
+  if ((argc == 5 || argc == 6) && arg(3) == "--expect-winml") {
+    const auto directory = argc == 6 ? AddDllDirectory(argv[5]) : nullptr;
+    if (argc == 6 && !directory) {
+      std::fprintf(stderr, "Cannot register the WinML directory: %lu\n", GetLastError());
+      return 1;
+    }
+
+    const auto result = Run(argv[1], argv[2], std::nullopt, false, std::filesystem::path(argv[4]));
+    if (directory) RemoveDllDirectory(directory);
+    return result;
+  }
+#endif
   const bool ensure_model = argc >= 4 && arg(3) == "--ensure-model";
   if (ensure_model ? argc != 5 : (argc != 3 && argc != 4)) {
     std::fprintf(stderr, "Expected: sdk-dependency-probe <library> <isolated-home> [[--ensure-model] model-id]\n");

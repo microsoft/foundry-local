@@ -34,6 +34,12 @@ if(NOT CMAKE_CROSSCOMPILING AND NOT ANDROID AND NOT IOS)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/test_telemetry_port.py)
 endif()
 
+if(WIN32 AND TARGET sdk-dependency-probe AND WinMLEpCatalog_FOUND)
+    add_test(NAME sdk-winml-loading
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/winml-loading-test.py
+            $<TARGET_FILE:sdk-dependency-probe> $<TARGET_FILE:foundry_local> ${CMAKE_CURRENT_BINARY_DIR})
+endif()
+
 if(APPLE)
     add_test(NAME native-exports
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/native-library-test.py
@@ -191,6 +197,10 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     target_sources(foundry_local_tests PRIVATE internal_api/telemetry_test.rc)
     target_compile_definitions(foundry_local_tests PRIVATE FOUNDRY_LOCAL_TEST_HOST_VERSION_RESOURCE=1)
+endif()
+
+if(WinMLEpCatalog_FOUND)
+    target_sources(foundry_local_tests PRIVATE internal_api/winml_dll_loader_test.cc)
 endif()
 
 if(FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS)
