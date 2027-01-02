@@ -104,6 +104,84 @@ struct BuiltInEpInventory {
   OrtEnv& Env() { return *reinterpret_cast<OrtEnv*>(this); }
 };
 
+#ifdef _WIN32
+// Mirrors GenAI's qwen3.5 replay path (#1381): an env-level CopyTensors initializes the WebGPU plugin's data transfer
+// on the registration the manager owns. Also returns how many WebGPU EP devices the shared OrtEnv lists per hardware
+// device so callers can detect the same plugin being registered more than once.
+size_t CopyThroughSharedWebGpuEnvironment() {
+  const OrtApi& api = *OrtGetApiBase()->GetApi(ORT_API_VERSION);
+  const auto check = [&api](OrtStatus* status) {
+    if (status != nullptr) {
+      const std::string message = api.GetErrorMessage(status);
+      api.ReleaseStatus(status);
+      ADD_FAILURE() << message;
+      return false;
+    }
+
+    return true;
+  };
+
+  OrtEnv* env = nullptr;
+  if (!check(api.CreateEnv(ORT_LOGGING_LEVEL_WARNING, "webgpu-lifecycle-test", &env))) {
+    return 0;
+  }
+
+  ScopeGuard release_env([&]() noexcept { api.ReleaseEnv(env); });
+  const OrtEpDevice* const* devices = nullptr;
+  size_t device_count = 0;
+  if (!check(api.GetEpDevices(env, &devices, &device_count))) {
+    return 0;
+  }
+
+  const OrtEpDevice* webgpu = nullptr;
+  std::vector<const OrtHardwareDevice*> hardware;
+  size_t max_per_hardware = 0;
+  for (size_t i = 0; i < device_count; ++i) {
+    if (std::string_view(api.EpDevice_EpName(devices[i])) != "WebGpuExecutionProvider") {
+      continue;
+    }
+
+    webgpu = webgpu != nullptr ? webgpu : devices[i];
+    hardware.push_back(api.EpDevice_Device(devices[i]));
+    max_per_hardware = std::max<size_t>(max_per_hardware, std::count(hardware.begin(), hardware.end(), hardware.back()));
+  }
+
+  if (webgpu == nullptr) {
+    ADD_FAILURE() << "WebGPU EP device is not registered";
+    return 0;
+  }
+
+  OrtAllocator* gpu_allocator = nullptr;
+  OrtAllocator* cpu_allocator = nullptr;
+  const OrtMemoryInfo* gpu_memory = api.EpDevice_MemoryInfo(webgpu, OrtDeviceMemoryType_DEFAULT);
+  if (gpu_memory == nullptr || !check(api.GetSharedAllocator(env, gpu_memory, &gpu_allocator)) ||
+      gpu_allocator == nullptr || !check(api.GetAllocatorWithDefaultOptions(&cpu_allocator))) {
+    ADD_FAILURE() << "WebGPU shared allocator is unavailable";
+    return max_per_hardware;
+  }
+
+  const int64_t shape[] = {4};
+  OrtValue* cpu_value = nullptr;
+  OrtValue* gpu_value = nullptr;
+  ScopeGuard release_values([&]() noexcept {
+    api.ReleaseValue(gpu_value);
+    api.ReleaseValue(cpu_value);
+  });
+  if (check(api.CreateTensorAsOrtValue(cpu_allocator, shape, 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &cpu_value)) &&
+      check(api.CreateTensorAsOrtValue(gpu_allocator, shape, 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &gpu_value))) {
+    float* data = nullptr;
+    if (check(api.GetTensorMutableData(cpu_value, reinterpret_cast<void**>(&data)))) {
+      std::fill(data, data + 4, 1.0f);
+      const OrtValue* sources[] = {cpu_value};
+      OrtValue* destinations[] = {gpu_value};
+      check(api.CopyTensors(env, sources, destinations, nullptr, 1));
+    }
+  }
+
+  return max_per_hardware;
+}
+#endif
+
 }  // namespace
 
 #ifdef _WIN32
@@ -156,6 +234,7 @@ TEST(WebGpuManagerLifecycleTest, ReleasesAndRecreatesAfterModelLoad) {
     ASSERT_NE(model, nullptr);
     model->Load();
     ASSERT_TRUE(model->IsLoaded());
+    EXPECT_EQ(CopyThroughSharedWebGpuEnvironment(), 1u) << "WebGPU EP devices per hardware device";
     if (unload_before_release) {
       model->Unload();
       EXPECT_FALSE(model->IsLoaded());

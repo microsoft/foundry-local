@@ -301,36 +301,15 @@ Manager::Manager(const Configuration& config) : config_(config) {
   // prepares an EP, this callback registers it with ORT via the C API.
   EpRegistrationCallback register_ep = [this, &log = *logger_](const std::string& registration_name,
                                                                const std::filesystem::path& library_path) -> bool {
-    OrtStatus* status =
-        ort_api_->RegisterExecutionProviderLibrary(ort_env_, registration_name.c_str(), library_path.c_str());
-    if (status != nullptr) {
-      const char* msg = ort_api_->GetErrorMessage(status);
-      log.Log(LogLevel::Warning, std::string("EP registration: RegisterExecutionProviderLibrary failed for '") +
-                                     registration_name + "': " + (msg ? msg : "unknown"));
-      ort_api_->ReleaseStatus(status);
+    // GenAI shares this OrtEnv; never register the same library again through OGA (see RegisterEpLibrary, #1381).
+    const bool registered = detail::RegisterEpLibrary(
+        *ort_api_, *ort_env_, registration_name, library_path.c_str(), registered_ep_libraries_,
+        [&](const char* msg) {
+          log.Log(LogLevel::Warning, std::string("EP registration: RegisterExecutionProviderLibrary failed for '") +
+                                         registration_name + "': " + (msg ? msg : "unknown"));
+        });
+    if (!registered) {
       return false;
-    }
-
-    registered_ep_libraries_.push_back(registration_name);
-    if (registration_name == "Foundry.WebGPU") {
-      constexpr std::string_view oga_registration_name =
-          "WebGpuExecutionProvider";
-      try {
-        OgaRegisterExecutionProviderLibrary(oga_registration_name.data(),
-                                            PathToUtf8(library_path).c_str());
-        registered_ep_libraries_.emplace_back(oga_registration_name);
-      } catch (const std::exception& error) {
-        OrtStatus* unregister_status =
-            ort_api_->UnregisterExecutionProviderLibrary(
-                ort_env_, registration_name.c_str());
-        if (unregister_status != nullptr)
-          ort_api_->ReleaseStatus(unregister_status);
-        registered_ep_libraries_.pop_back();
-        log.Log(LogLevel::Warning,
-                std::string("EP registration: ORT GenAI registration failed for '") +
-                    registration_name + "': " + error.what());
-        return false;
-      }
     }
 
     auto version = GetEpVersion(*ort_api_, *ort_env_, registration_name);
@@ -486,7 +465,7 @@ Manager::~Manager() {
   telemetry_.reset();
 
   // GenAI retains EP-backed helper sessions until shutdown; ORT requires those sessions to be gone before unregistering.
-  // Use our ORT environment to unregister both names; GenAI's unregister would recreate globals after shutdown.
+  // Unregister through our ORT environment; GenAI's unregister would recreate its globals after shutdown.
   detail::ShutdownAndUnregisterEpLibraries(
       ort_api_, ort_env_, registered_ep_libraries_, [] { OgaShutdown(); },
       [&safe_log](const std::string& name, const char* msg) {

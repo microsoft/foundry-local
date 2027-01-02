@@ -44,8 +44,10 @@ struct RecordingEpShutdown {
   OrtApi api{};
   std::vector<std::string> events;
   bool fail_first_unregister = false;
+  bool fail_register = false;
 
   RecordingEpShutdown() {
+    api.RegisterExecutionProviderLibrary = &Register;
     api.UnregisterExecutionProviderLibrary = &Unregister;
     api.GetErrorMessage = &GetErrorMessage;
     api.ReleaseStatus = &ReleaseStatus;
@@ -54,7 +56,7 @@ struct RecordingEpShutdown {
   OrtEnv* Env() { return reinterpret_cast<OrtEnv*>(this); }
 
   void Run(const OrtApi* api_to_use, OrtEnv* env_to_use) {
-    const std::vector<std::string> names{"Foundry.WebGPU", "WebGpuExecutionProvider"};
+    const std::vector<std::string> names{"Foundry.CUDA", "Foundry.WebGPU"};
     detail::ShutdownAndUnregisterEpLibraries(
         api_to_use, env_to_use, names, [this] { events.emplace_back("shutdown"); },
         [this](const std::string& name, const char* message) {
@@ -62,10 +64,20 @@ struct RecordingEpShutdown {
         });
   }
 
+  static OrtStatus* ORT_API_CALL Register(OrtEnv* env, const char* name, const ORTCHAR_T*) noexcept {
+    auto& recording = *reinterpret_cast<RecordingEpShutdown*>(env);
+    recording.events.emplace_back(std::string("register:") + name);
+    if (recording.fail_register) {
+      return reinterpret_cast<OrtStatus*>(new Status{&recording});
+    }
+
+    return nullptr;
+  }
+
   static OrtStatus* ORT_API_CALL Unregister(OrtEnv* env, const char* name) noexcept {
     auto& recording = *reinterpret_cast<RecordingEpShutdown*>(env);
     recording.events.emplace_back(std::string("unregister:") + name);
-    if (recording.fail_first_unregister && std::string_view(name) == "WebGpuExecutionProvider") {
+    if (recording.fail_first_unregister && std::string_view(name) == "Foundry.WebGPU") {
       return reinterpret_cast<OrtStatus*>(new Status{&recording});
     }
 
@@ -87,8 +99,8 @@ TEST(EpLibraryLifecycleTest, ShutsDownBeforeUnregisteringInReverseOrder) {
   RecordingEpShutdown recording;
   recording.Run(&recording.api, recording.Env());
 
-  EXPECT_EQ(recording.events, (std::vector<std::string>{"shutdown", "unregister:WebGpuExecutionProvider",
-                                                        "unregister:Foundry.WebGPU"}));
+  EXPECT_EQ(recording.events,
+            (std::vector<std::string>{"shutdown", "unregister:Foundry.WebGPU", "unregister:Foundry.CUDA"}));
 }
 
 TEST(EpLibraryLifecycleTest, ReleasesFailureStatusAndContinuesUnregistering) {
@@ -96,22 +108,57 @@ TEST(EpLibraryLifecycleTest, ReleasesFailureStatusAndContinuesUnregistering) {
   recording.fail_first_unregister = true;
   recording.Run(&recording.api, recording.Env());
 
-  EXPECT_EQ(recording.events, (std::vector<std::string>{
-                                  "shutdown", "unregister:WebGpuExecutionProvider",
-                                  "error:WebGpuExecutionProvider:test error", "release status",
-                                  "unregister:Foundry.WebGPU"}));
+  EXPECT_EQ(recording.events,
+            (std::vector<std::string>{"shutdown", "unregister:Foundry.WebGPU", "error:Foundry.WebGPU:test error",
+                                      "release status", "unregister:Foundry.CUDA"}));
 }
 
 TEST(EpLibraryLifecycleTest, ContinuesWhenFailureReportingThrows) {
   RecordingEpShutdown recording;
   recording.fail_first_unregister = true;
-  const std::vector<std::string> names{"Foundry.WebGPU", "WebGpuExecutionProvider"};
+  const std::vector<std::string> names{"Foundry.CUDA", "Foundry.WebGPU"};
 
   EXPECT_NO_THROW(detail::ShutdownAndUnregisterEpLibraries(
       &recording.api, recording.Env(), names, [&] { recording.events.emplace_back("shutdown"); },
       [](const std::string&, const char*) { throw std::runtime_error("logging failed"); }));
-  EXPECT_EQ(recording.events, (std::vector<std::string>{"shutdown", "unregister:WebGpuExecutionProvider",
-                                                        "release status", "unregister:Foundry.WebGPU"}));
+  EXPECT_EQ(recording.events, (std::vector<std::string>{"shutdown", "unregister:Foundry.WebGPU", "release status",
+                                                        "unregister:Foundry.CUDA"}));
+}
+
+// Regression test for #1381: the WebGPU plugin must be registered once on the shared OrtEnv. A second registration of
+// the same library (formerly made for GenAI) let one factory release run the plugin's process-global cleanup while the
+// other registration was still live, so its later teardown aborted the process.
+TEST(EpLibraryLifecycleTest, RegistersEachLibraryOnceAndUnregistersOnlyThatName) {
+  RecordingEpShutdown recording;
+  std::vector<std::string> registered;
+  std::vector<std::string> errors;
+  const auto path = ORT_TSTR("webgpu_plugin_ep.dll");
+
+  EXPECT_TRUE(detail::RegisterEpLibrary(recording.api, *recording.Env(), "Foundry.WebGPU", path, registered,
+                                        [&](const char* message) { errors.emplace_back(message); }));
+  EXPECT_EQ(registered, std::vector<std::string>{"Foundry.WebGPU"});
+  EXPECT_TRUE(errors.empty());
+
+  detail::ShutdownAndUnregisterEpLibraries(
+      &recording.api, recording.Env(), registered, [&] { recording.events.emplace_back("shutdown"); },
+      [&](const std::string& name, const char*) { errors.push_back(name); });
+  EXPECT_EQ(recording.events,
+            (std::vector<std::string>{"register:Foundry.WebGPU", "shutdown", "unregister:Foundry.WebGPU"}));
+  EXPECT_TRUE(errors.empty());
+}
+
+TEST(EpLibraryLifecycleTest, FailedRegistrationReleasesStatusAndRecordsNothing) {
+  RecordingEpShutdown recording;
+  recording.fail_register = true;
+  std::vector<std::string> registered{"Foundry.CUDA"};
+  std::vector<std::string> errors;
+
+  EXPECT_FALSE(detail::RegisterEpLibrary(recording.api, *recording.Env(), "Foundry.WebGPU",
+                                         ORT_TSTR("webgpu_plugin_ep.dll"), registered,
+                                         [&](const char* message) { errors.emplace_back(message); }));
+  EXPECT_EQ(registered, std::vector<std::string>{"Foundry.CUDA"});
+  EXPECT_EQ(errors, std::vector<std::string>{"test error"});
+  EXPECT_EQ(recording.events, (std::vector<std::string>{"register:Foundry.WebGPU", "release status"}));
 }
 
 TEST(EpLibraryLifecycleTest, ShutsDownWithoutAnOrtApiOrEnvironment) {
