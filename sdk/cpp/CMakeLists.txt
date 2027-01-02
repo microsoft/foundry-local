@@ -237,10 +237,8 @@ if(WinMLEpCatalog_FOUND)
     )
 endif()
 
-# CUDA/WebGPU EP bootstrappers are compiled on every non-Android platform.
-# Per-platform IsSupportedPlatform() gates runtime instantiation, so on
-# platforms without a published bundle (e.g. exotic Linux archs) the code is
-# present but inert.
+# EP bootstrappers are compiled on non-Android platforms and instantiated
+# only where their runtime platform and configuration requirements are met.
 set(FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS ON)
 if(ANDROID)
     set(FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS OFF)
@@ -251,6 +249,7 @@ if(FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS)
         src/ep_detection/cuda_ep_bootstrapper.cc
         src/ep_detection/cuda_ep_manifest.cc
         src/ep_detection/ep_bundle_installer.cc
+        src/ep_detection/mlx_ep_bootstrapper.cc
         src/ep_detection/nvml_gpu_detector.cc
         src/ep_detection/webgpu_ep_bootstrapper.cc
     )

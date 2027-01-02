@@ -503,6 +503,17 @@ TEST(ModelLoadManagerTest, LoadGenericGpuModel_ExplicitCudaOverride_StillSelects
   EXPECT_EQ(ep.prepared_ep, "CUDAExecutionProvider");
 }
 
+TEST(ModelLoadManagerTest, GenericGpuModelWithConfiguredMlxDoesNotSelectWebGpu) {
+  AmdGpuEpDetector ep;
+  ep.providers = {"MLXExecutionProvider", "WebGpuExecutionProvider"};
+  fl::StderrLogger logger;
+  fl::ModelLoadManager mgr(ep, logger);
+  TempModelDir dir("generic-gpu-mlx", "MLXExecutionProvider");
+
+  EXPECT_THROW(mgr.LoadModel(dir.path(), "model-generic-gpu:1"), fl::Exception);
+  EXPECT_EQ(ep.prepared_ep, "MLXExecutionProvider");
+}
+
 TEST(ModelLoadManagerTest, LoadRuntimeIdWithFullDmlProviderName_DoesNotRequireDownloadableEp) {
   CpuOnlyDetector ep;
   fl::StderrLogger logger;

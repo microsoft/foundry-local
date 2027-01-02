@@ -552,8 +552,9 @@ ModelLoadManager::LoadResult ModelLoadManager::LoadModel(std::string_view model_
 
   if (resolved_ep == ExecutionProvider::kDefault) {
     // OGA overrides only the decoder provider, so avoid promoting multimodal models to CUDA while component sessions
-    // remain configured for another device. Text-only models retain the CUDA preference.
-    if (id_str.find("generic-gpu") != std::string::npos) {
+    // remain configured for another device. Keep the package's explicit MLX selection over the generic GPU heuristic.
+    if (id_str.find("generic-gpu") != std::string::npos &&
+        EPUtils::StringtoEP(genai_config.DefaultProviderView()) != ExecutionProvider::kMLX) {
       const bool is_multimodal = genai_config.model && genai_config.model->IsMultiModal();
       if (!is_multimodal && HasEP("CUDAExecutionProvider")) {
         resolved_ep = ExecutionProvider::kCUDA;

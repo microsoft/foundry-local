@@ -50,6 +50,14 @@ TEST(ExecutionProviderTest, EPtoGenAIReturnsExpectedProviderNames) {
   EXPECT_EQ(EPUtils::EPtoGenAI(ExecutionProvider::kQNN), "QNN");
 }
 
+TEST(ExecutionProviderTest, MlxAliasesUseCanonicalPluginName) {
+  for (const auto name : {"mlx", "MLXExecutionProvider", "MlxExecutionProvider"}) {
+    EXPECT_EQ(EPUtils::StringtoEP(name), ExecutionProvider::kMLX);
+    EXPECT_EQ(EPUtils::RequiredEpForConfigProvider(name), "MLXExecutionProvider");
+  }
+  EXPECT_EQ(EPUtils::EPtoGenAI(ExecutionProvider::kMLX), "MLXExecutionProvider");
+}
+
 TEST(ExecutionProviderTest, RoundTripPreservesSupportedNonDefaultProviders) {
   const auto providers = {
       ExecutionProvider::kCUDA,

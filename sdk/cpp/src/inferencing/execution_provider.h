@@ -22,6 +22,7 @@ enum class ExecutionProvider {
   kRyzenAI = 8,
   kQNN = 9,
   kAMDGPU = 10,
+  kMLX = 11,
 };
 
 struct EPUtils {
@@ -64,11 +65,12 @@ struct EPUtils {
       std::string normalized(ep);
       std::transform(normalized.begin(), normalized.end(), normalized.begin(),
                      [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (normalized == "mlx") return ExecutionProvider::kMLX;
       for (const auto provider : {ExecutionProvider::kCPU, ExecutionProvider::kCUDA,
                                  ExecutionProvider::kWebGPU, ExecutionProvider::kOpenVINO,
                                  ExecutionProvider::kTensorRT_RTX, ExecutionProvider::kVitisAI,
                                  ExecutionProvider::kRyzenAI, ExecutionProvider::kQNN,
-                                 ExecutionProvider::kAMDGPU}) {
+                                 ExecutionProvider::kAMDGPU, ExecutionProvider::kMLX}) {
         for (const auto name : {EPtoRegistrationName(provider), EPtoGenAI(provider)}) {
           std::string candidate(name);
           std::transform(candidate.begin(), candidate.end(), candidate.begin(),
@@ -101,6 +103,8 @@ struct EPUtils {
         return "QNN";
       case ExecutionProvider::kAMDGPU:
         return "AMDGPU";
+      case ExecutionProvider::kMLX:
+        return EPtoRegistrationName(ep);
       default:
         return "";
     }
@@ -128,6 +132,8 @@ struct EPUtils {
         return "QNNExecutionProvider";
       case ExecutionProvider::kAMDGPU:
         return "AMDGPUExecutionProvider";
+      case ExecutionProvider::kMLX:
+        return "MLXExecutionProvider";
       default:
         return "";
     }
