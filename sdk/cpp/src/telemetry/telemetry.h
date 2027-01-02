@@ -130,7 +130,7 @@ struct AudioUsageInfo {
   std::string execution_provider;
   std::string user_agent;
   std::string correlation_id;
-  std::string audio_source;  // "file", "openai_json_file", or "streaming_pcm"; never a path/name
+  std::string audio_source;  // "file", "openai_json_file", "upload", or "streaming_pcm"; never a path/name
   std::string language;      // Request/session language hint when provided; empty if unset
   bool stream = false;
   bool indirect = false;

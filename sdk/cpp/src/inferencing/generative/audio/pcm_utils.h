@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 #pragma once
 
+#include "exception.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -14,6 +16,15 @@ namespace fl {
 std::vector<float> ConvertS16LEToFloat(const uint8_t* pcm_bytes, size_t byte_count);
 
 namespace AudioInternal {
+
+// Preserve the native WAV validation code, but keep the caller-safe reason separate from the diagnostic stack.
+class InvalidWav : public Exception {
+ public:
+  InvalidWav(const CodeLocation& location, const std::string& reason)
+      : Exception(location, reason, FOUNDRY_LOCAL_ERROR_INVALID_USAGE), reason(reason) {}
+
+  const std::string reason;
+};
 
 /// Load a mono or multichannel 16 kHz PCM16/float32 WAV file and mix it to mono float32 samples.
 std::vector<float> LoadPcmWavAsFloatSamples(const std::string& audio_file_path);

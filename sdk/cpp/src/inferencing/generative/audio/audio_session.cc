@@ -30,6 +30,7 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 #include <ort_genai.h>
+#include <sstream>
 #include <unordered_map>
 
 namespace fl {
@@ -69,6 +70,8 @@ constexpr int32_t kStreamingSampleRate = 16000;
 constexpr int32_t kStreamingChannels = 1;
 constexpr size_t kMaxWavDataBytes = 64ull * 1024ull * 1024ull;
 constexpr size_t kMaxWavSamples = kMaxWavDataBytes / sizeof(float);
+
+std::vector<float> ReadPcmWavAsFloatSamples(std::istream& in);
 
 // Concatenate the per-token strings into a single buffer with one allocation.
 std::string JoinTokens(const std::vector<std::string>& token_texts) {
@@ -248,8 +251,7 @@ void AudioSession::ProcessRequestImpl(const Request& request, Response& response
     }
   }
 
-  // Create the audio generator
-  // TODO: support inline data (has_data path) — requires OnnxAudioGenerator overload for byte buffers
+  // Standalone native AUDIO items still require a URI; uploaded files use the OpenAI request path.
   if (!has_uri) {
     FL_LOG_AND_THROW(logger_, FOUNDRY_LOCAL_ERROR_NOT_IMPLEMENTED,
                      "Inline audio data without streaming (ItemQueue) is not yet supported. "
@@ -258,9 +260,9 @@ void AudioSession::ProcessRequestImpl(const Request& request, Response& response
 
   // Strip optional `file://` scheme prefix and percent-decode so URIs like
   // `file:///C:/My%20Audio.wav` work the same as a plain path.
-  std::string audio_path = PathFromFileUri(audio_item.uri);
+  const AudioItem file(PathFromFileUri(audio_item.uri));
 
-  auto generator = OnnxAudioGenerator::Create(audio_path, temperature, Model(), language);
+  auto generator = OnnxAudioGenerator::Create(file, temperature, Model(), language);
   audio_telemetry_details_ = AudioTelemetryDetails{
       .source = "file",
       .language = AudioInternal::SanitizeLanguageForTelemetry(language),
@@ -512,21 +514,25 @@ void AudioSession::ProcessAudioTranscriptionJson(const std::string& request_json
   auto req = req_json.get<AudioTranscriptionRequest>();
   response.openai_json_message_count = TelemetryInternal::CountParsedJsonMessages(req_json);
 
-  // Validate required fields
-  if (req.filename.empty()) {
+  const bool uploaded = original_request.items.size() == 2 &&
+                        original_request.items[1]->type == FOUNDRY_LOCAL_ITEM_AUDIO;
+  const AudioItem file(req.filename);
+  const auto& audio = uploaded ? static_cast<const AudioItem&>(*original_request.items[1]) : file;
+  if (uploaded && (!audio.data || !audio.data_size || !audio.uri.empty() || !req.filename.empty())) {
+    FL_LOG_AND_THROW(logger_, FOUNDRY_LOCAL_ERROR_INVALID_ARGUMENT, "Expected audio bytes without a file path");
+  }
+  if (!uploaded && req.filename.empty()) {
     FL_LOG_AND_THROW(logger_, FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Missing required field: filename");
   }
 
-  // Validate file exists
-  namespace fs = std::filesystem;
-  if (!fs::exists(req.filename)) {
+  if (!uploaded && !std::filesystem::exists(req.filename)) {
     FL_LOG_AND_THROW(logger_, FOUNDRY_LOCAL_ERROR_INVALID_USAGE, fmt::format("Audio file not found: '{}'", req.filename));
   }
 
   // Nemotron speech models are RNNT-based and do not use the Whisper-oriented OnnxAudioGenerator path below.
   // Route file transcription through StreamingProcessor so nemotron_speech models can decode correctly.
   if (IsNemotronSpeechModel()) {
-    ProcessNemotronFileTranscription(req, original_request, response);
+    ProcessNemotronFileTranscription(req, audio, original_request, response);
     return;
   }
 
@@ -546,9 +552,9 @@ void AudioSession::ProcessAudioTranscriptionJson(const std::string& request_json
   }
 
   // Create the audio generator
-  auto generator = OnnxAudioGenerator::Create(req.filename, temperature, Model(), language);
+  auto generator = OnnxAudioGenerator::Create(audio, temperature, Model(), language);
   audio_telemetry_details_ = AudioTelemetryDetails{
-      .source = "openai_json_file",
+      .source = uploaded ? "upload" : "openai_json_file",
       .language = AudioInternal::SanitizeLanguageForTelemetry(language),
   };
   int prompt_tokens = generator->PromptTokenCount();
@@ -684,7 +690,7 @@ void AudioSession::RunNemotronDecodePass(std::unique_ptr<OgaNamedTensors> tensor
                        completion_tokens);
 }
 
-void AudioSession::ProcessNemotronFileTranscription(const AudioTranscriptionRequest& req,
+void AudioSession::ProcessNemotronFileTranscription(const AudioTranscriptionRequest& req, const AudioItem& audio,
                                                     const Request& original_request,
                                                     Response& response) {
   if (original_request.IsCancellationRequested()) {
@@ -704,7 +710,14 @@ void AudioSession::ProcessNemotronFileTranscription(const AudioTranscriptionRequ
     }
   }
 
-  auto samples = AudioInternal::LoadPcmWavAsFloatSamples(req.filename);
+  std::vector<float> samples;
+  if (audio.uri.empty()) {
+    std::istringstream in(std::string(static_cast<const char*>(audio.data), audio.data_size));
+    samples = ReadPcmWavAsFloatSamples(in);
+  } else {
+    samples = AudioInternal::LoadPcmWavAsFloatSamples(audio.uri);
+  }
+
   auto& oga_model = Model().GetOgaModel();
   auto processor = OgaStreamingProcessor::Create(oga_model);
   auto tokenizer = OgaTokenizer::Create(oga_model);
@@ -745,7 +758,7 @@ void AudioSession::ProcessNemotronFileTranscription(const AudioTranscriptionRequ
   response.usage.completion_tokens = completion_tokens;
   response.usage.total_tokens = completion_tokens;
   audio_telemetry_details_ = AudioTelemetryDetails{
-      .source = "openai_json_file",
+      .source = audio.uri.empty() ? "upload" : "openai_json_file",
       .language = AudioInternal::SanitizeLanguageForTelemetry(language),
       .duration_ms = AudioInternal::AudioDurationMsFromSamples(audio_samples),
       .sample_rate = kStreamingSampleRate,
@@ -795,11 +808,19 @@ std::vector<float> AudioInternal::LoadPcmWavAsFloatSamples(const std::string& au
              fmt::format("Failed to open audio file: '{}'", audio_file_path));
   }
 
+  return ReadPcmWavAsFloatSamples(in);
+}
+
+namespace {
+
+std::vector<float> ReadPcmWavAsFloatSamples(std::istream& in) {
+  using AudioInternal::InvalidWav;
+
   in.seekg(0, std::ios::end);
   std::streamoff file_size = in.tellg();
   in.seekg(0, std::ios::beg);
   if (file_size < 12) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Invalid WAV file: too small for RIFF/WAVE header.");
+    throw InvalidWav(FL_WHERE_WITH_STACK, "Invalid WAV file: too small for RIFF/WAVE header.");
   }
 
   char riff[4];
@@ -810,7 +831,7 @@ std::vector<float> AudioInternal::LoadPcmWavAsFloatSamples(const std::string& au
   in.read(wave, sizeof(wave));
 
   if (!in || std::strncmp(riff, "RIFF", 4) != 0 || std::strncmp(wave, "WAVE", 4) != 0) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Invalid WAV file: missing RIFF/WAVE header.");
+    throw InvalidWav(FL_WHERE_WITH_STACK, "Invalid WAV file: missing RIFF/WAVE header.");
   }
 
   int16_t audio_format = 0;
@@ -831,13 +852,13 @@ std::vector<float> AudioInternal::LoadPcmWavAsFloatSamples(const std::string& au
     const std::string chunk_id(chunk_id_chars, sizeof(chunk_id_chars));
     const std::streamoff chunk_start = in.tellg();
     if (chunk_start < 0 || chunk_start + static_cast<std::streamoff>(chunk_size) > file_size) {
-      FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Corrupted WAV chunk.");
+      throw InvalidWav(FL_WHERE_WITH_STACK, "Corrupted WAV chunk.");
     }
 
     if (chunk_id == "fmt ") {
       if (chunk_size < 16) {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-                 fmt::format("Invalid WAV fmt chunk size {}; expected at least 16.", chunk_size));
+        throw InvalidWav(FL_WHERE_WITH_STACK,
+                         fmt::format("Invalid WAV fmt chunk size {}; expected at least 16.", chunk_size));
       }
 
       in.read(reinterpret_cast<char*>(&audio_format), sizeof(audio_format));
@@ -855,29 +876,26 @@ std::vector<float> AudioInternal::LoadPcmWavAsFloatSamples(const std::string& au
         in.seekg(remaining, std::ios::cur);
       }
       if (!in) {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Corrupted WAV fmt chunk.");
+        throw InvalidWav(FL_WHERE_WITH_STACK, "Corrupted WAV fmt chunk.");
       }
 
       if (channels <= 0 || sample_rate <= 0 || bits_per_sample <= 0) {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Missing or invalid WAV fmt fields.");
+        throw InvalidWav(FL_WHERE_WITH_STACK, "Missing or invalid WAV fmt fields.");
       }
       if (sample_rate != 16000) {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-                 fmt::format("Expected 16kHz WAV input, got {}Hz.", sample_rate));
+        throw InvalidWav(FL_WHERE_WITH_STACK, fmt::format("Expected 16kHz WAV input, got {}Hz.", sample_rate));
       }
       if ((audio_format != 1 || bits_per_sample != 16) && (audio_format != 3 || bits_per_sample != 32)) {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-                 fmt::format("Unsupported WAV format: audioFormat={}, bitsPerSample={}.", audio_format,
-                             bits_per_sample));
+        throw InvalidWav(FL_WHERE_WITH_STACK, fmt::format("Unsupported WAV format: audioFormat={}, bitsPerSample={}.",
+                                                         audio_format, bits_per_sample));
       }
     } else if (chunk_id == "data") {
       if (channels <= 0 || sample_rate <= 0 || bits_per_sample <= 0) {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Missing WAV fmt chunk before data.");
+        throw InvalidWav(FL_WHERE_WITH_STACK, "Missing WAV fmt chunk before data.");
       }
       if (chunk_size > kMaxWavDataBytes) {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-                 fmt::format("WAV data chunk exceeds the maximum supported size ({} bytes).",
-                             kMaxWavDataBytes));
+        throw InvalidWav(FL_WHERE_WITH_STACK, fmt::format("WAV data chunk exceeds the maximum supported size "
+                                                         "({} bytes).", kMaxWavDataBytes));
       }
 
       data.resize(chunk_size);
@@ -885,48 +903,47 @@ std::vector<float> AudioInternal::LoadPcmWavAsFloatSamples(const std::string& au
         in.read(reinterpret_cast<char*>(data.data()), chunk_size);
       }
       if (!in) {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Corrupted WAV data chunk.");
+        throw InvalidWav(FL_WHERE_WITH_STACK, "Corrupted WAV data chunk.");
       }
       break;
     } else {
       in.seekg(chunk_size, std::ios::cur);
       if (!in) {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Corrupted WAV chunk.");
+        throw InvalidWav(FL_WHERE_WITH_STACK, "Corrupted WAV chunk.");
       }
     }
 
     if (chunk_size % 2 == 1) {
       in.seekg(1, std::ios::cur);
       if (!in) {
-        FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Corrupted WAV padding byte.");
+        throw InvalidWav(FL_WHERE_WITH_STACK, "Corrupted WAV padding byte.");
       }
     }
   }
 
   if (channels <= 0 || sample_rate <= 0 || bits_per_sample <= 0) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Missing or invalid WAV fmt chunk.");
+    throw InvalidWav(FL_WHERE_WITH_STACK, "Missing or invalid WAV fmt chunk.");
   }
   if (sample_rate != 16000) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-             fmt::format("Expected 16kHz WAV input, got {}Hz.", sample_rate));
+    throw InvalidWav(FL_WHERE_WITH_STACK, fmt::format("Expected 16kHz WAV input, got {}Hz.", sample_rate));
   }
   if (data.empty()) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "WAV data chunk is missing or empty.");
+    throw InvalidWav(FL_WHERE_WITH_STACK, "WAV data chunk is missing or empty.");
   }
 
   const size_t bytes_per_sample = static_cast<size_t>(bits_per_sample / 8);
   if ((audio_format != 1 || bits_per_sample != 16) && (audio_format != 3 || bits_per_sample != 32)) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-             fmt::format("Unsupported WAV format: audioFormat={}, bitsPerSample={}.", audio_format, bits_per_sample));
+    throw InvalidWav(FL_WHERE_WITH_STACK, fmt::format("Unsupported WAV format: audioFormat={}, bitsPerSample={}.",
+                                                     audio_format, bits_per_sample));
   }
   if (bytes_per_sample == 0 || data.size() % (bytes_per_sample * static_cast<size_t>(channels)) != 0) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE, "Corrupted WAV data size.");
+    throw InvalidWav(FL_WHERE_WITH_STACK, "Corrupted WAV data size.");
   }
 
   const size_t frame_count = data.size() / (bytes_per_sample * static_cast<size_t>(channels));
   if (frame_count > kMaxWavSamples) {
-    FL_THROW(FOUNDRY_LOCAL_ERROR_INVALID_USAGE,
-             fmt::format("WAV sample count exceeds the maximum supported size ({} samples).", kMaxWavSamples));
+    throw InvalidWav(FL_WHERE_WITH_STACK,
+                     fmt::format("WAV sample count exceeds the maximum supported size ({} samples).", kMaxWavSamples));
   }
 
   std::vector<float> samples;
@@ -960,5 +977,7 @@ std::vector<float> AudioInternal::LoadPcmWavAsFloatSamples(const std::string& au
 
   return samples;
 }
+
+}  // namespace
 
 }  // namespace fl

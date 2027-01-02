@@ -8,18 +8,76 @@
 #include "catalog.h"
 #include "contracts/audio_transcriptions.h"
 #include "inferencing/generative/audio/audio_session.h"
+#include "inferencing/generative/audio/pcm_utils.h"
 #include "inferencing/model_load_manager.h"
 #include "inferencing/session/session_manager.h"
 #include "inferencing/session/session_registration.h"
+#include "items/audio_item.h"
 #include "items/text_item.h"
+#include "service/audio_transcription_form.h"
+#include "service/request_lifetime.h"
 #include "service/web_service.h"
 #include "telemetry/telemetry_action_tracker.h"
+#include "util/string_utils.h"
+
+#include <oatpp/core/data/stream/BufferStream.hpp>
 
 #include <filesystem>
 #include <fmt/format.h>
+#include <fstream>
+#include <string_view>
 #include <thread>
+#include <utility>
 
 namespace fl {
+
+namespace {
+
+constexpr size_t kMaxUploadBytes = 64 * 1024 * 1024;
+constexpr size_t kMaxLegacyJsonBytes = 64 * 1024;
+constexpr const char* kUnsupportedMedia =
+    "Expected multipart/form-data with 'file' or application/json with 'filename'";
+
+// Only return diagnostics known not to contain local paths, stack traces or input bytes.
+std::pair<Status, std::string> AudioError(const std::exception& ex) {
+  if (const auto* wav = dynamic_cast<const AudioInternal::InvalidWav*>(&ex)) {
+    return {Status::CODE_400, wav->reason};
+  }
+  if (const auto* error = dynamic_cast<const fl::Exception*>(&ex)) {
+    const auto status = StatusForException(*error);
+    return {status, status.code == Status::CODE_400.code ? "Invalid audio request" : "Audio transcription failed"};
+  }
+
+  // GenAI exposes decoder failures as std::runtime_error with a component tag, not an error code.
+  if (std::string_view(ex.what()).starts_with("[AudioDecoder]:")) {
+    return {Status::CODE_400, "Could not decode audio. Provide a valid audio file supported by the selected model."};
+  }
+
+  return {Status::CODE_500, "Audio transcription failed"};
+}
+
+std::pair<Status, std::string> RecordAudioError(const std::exception& ex, ActionTracker* tracker, ILogger& logger) {
+  auto error = AudioError(ex);
+  if (error.first.code == Status::CODE_400.code) {
+    if (tracker) {
+      tracker->SetStatus(ActionStatus::kClientError);
+    }
+  } else {
+    if (tracker) {
+      tracker->RecordException(ex);
+      // INVALID_USAGE can mean a model setup failure here, not bad audio.
+      if (ActionStatusFromException(ex) == ActionStatus::kClientError) {
+        tracker->SetStatus(ActionStatus::kFailure);
+      }
+    }
+
+    logger.Log(LogLevel::Error, fmt::format("Audio transcription inference failed: {}", ex.what()));
+  }
+
+  return error;
+}
+
+}  // namespace
 
 // ========================================================================
 // AudioTranscriptionsHandler — POST /v1/audio/transcriptions
@@ -30,27 +88,83 @@ AudioTranscriptionsHandler::AudioTranscriptionsHandler(ServiceContext& ctx) : ct
 // --- Extracted steps ---
 
 std::shared_ptr<HttpRequestHandler::OutgoingResponse> AudioTranscriptionsHandler::ParseAndValidateRequest(
-    const std::string& body, AudioTranscriptionRequest& req) {
-  nlohmann::json req_json;
+    const IncomingRequest& request, HttpRequestBody& body, AudioTranscriptionRequest& req, Request& session_request) {
+  const auto header = request.getHeader("Content-Type");
+  const auto media_type = header ? ToLower(Trim(header->substr(0, header->find(';')))) : "application/json";
 
-  try {
-    req_json = nlohmann::json::parse(body);
-  } catch (const nlohmann::json::parse_error& ex) {
-    return ErrorResponse(Status::CODE_400, "Invalid JSON", ex.what());
+  const bool upload = media_type == "multipart/form-data";
+  const bool legacy_json = media_type == "text/plain" || media_type == "application/x-www-form-urlencoded";
+  if (!upload && !legacy_json && media_type != "application/json") {
+    return ErrorResponse(Status::CODE_415, kUnsupportedMedia);
   }
 
+  nlohmann::json fields;
+  std::vector<uint8_t> file;
+  std::string json_text;
   try {
-    req = req_json.get<AudioTranscriptionRequest>();
-  } catch (const nlohmann::json::exception& ex) {
-    return ErrorResponse(Status::CODE_400, "Invalid request", ex.what());
+    if (upload) {
+      const auto boundary = multipart::Multipart::parseBoundaryFromHeaders(request.getHeaders());
+      if (!boundary || boundary->empty()) {
+        return ErrorResponse(Status::CODE_400, "Missing multipart boundary");
+      }
+
+      AudioTranscriptionForm form(boundary);
+      body.Transfer(form, kMaxUploadBytes);
+      file = form.ReadFields(fields);
+      json_text = fields.dump();
+    } else {
+      // Plain curl -d and fetch can send raw JSON under a text or form media type. Never buffer arbitrary uploads
+      // to guess their type, and don't URL-decode the JSON or change the filename.
+      oatpp::data::stream::BufferOutputStream buffer;
+      body.Transfer(buffer, legacy_json ? kMaxLegacyJsonBytes : kMaxUploadBytes);
+      json_text = std::move(*buffer.toString());
+      if (json_text.empty() && !legacy_json) {
+        return ErrorResponse(Status::CODE_400, "Empty request body");
+      }
+
+      fields = nlohmann::json::parse(json_text);
+    }
+
+    if (fields.contains("response_format") && fields.at("response_format") != "json") {
+      return ErrorResponse(Status::CODE_400, "Unsupported response_format", "Only 'json' is supported");
+    }
+
+    req = fields.get<AudioTranscriptionRequest>();
+  } catch (const nlohmann::json::parse_error&) {
+    if (legacy_json) return ErrorResponse(Status::CODE_415, kUnsupportedMedia);
+    return ErrorResponse(Status::CODE_400, "Invalid JSON", "Use multipart/form-data for audio uploads");
+  } catch (const nlohmann::json::exception&) {
+    return ErrorResponse(Status::CODE_400, "Expected JSON with string fields 'model' and 'filename'");
+  } catch (const std::length_error&) {
+    if (legacy_json) return ErrorResponse(Status::CODE_415, kUnsupportedMedia);
+    return ErrorResponse(Status::CODE_413, "Audio request exceeds 64 MiB");
+  } catch (const std::invalid_argument& ex) {
+    return ErrorResponse(Status::CODE_400, ex.what());
+  } catch (const std::runtime_error&) {
+    return ErrorResponse(Status::CODE_400, "Invalid request body", "Check HTTP framing and multipart boundary");
   }
 
   if (req.model.empty()) {
     return ErrorResponse(Status::CODE_400, "Missing required field: model");
   }
 
-  if (req.filename.empty()) {
-    return ErrorResponse(Status::CODE_400, "Missing required field: filename");
+  if (!upload) {
+    if (req.filename.empty()) {
+      return ErrorResponse(Status::CODE_400, "Missing required field: filename");
+    }
+
+    std::error_code ec;
+    if (req.filename.find('\0') != std::string::npos || !std::filesystem::is_regular_file(req.filename, ec) ||
+        !std::ifstream(req.filename, std::ios::binary).good()) {
+      return ErrorResponse(Status::CODE_400, "Audio file not found or unreadable",
+                           "Provide a filename accessible to the server");
+    }
+  }
+
+  session_request.AddOwnedItem(
+      std::make_unique<TextItem>(std::move(json_text), FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON));
+  if (upload) {
+    session_request.AddOwnedItem(std::make_unique<AudioItem>(std::move(file)));
   }
 
   return nullptr;
@@ -77,12 +191,6 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> AudioTranscriptionsHandler
   return nullptr;
 }
 
-// --- Build an OPENAI_JSON-tagged TEXT request item for AudioSession ---
-
-void AudioTranscriptionsHandler::BuildOpenAIJsonRequest(const std::string& body, Request& session_request) {
-  session_request.AddOwnedItem(std::make_unique<TextItem>(body, FOUNDRY_LOCAL_TEXT_ITEM_TYPE_OPENAI_JSON));
-}
-
 // --- Main handler ---
 
 std::shared_ptr<HttpRequestHandler::OutgoingResponse> AudioTranscriptionsHandler::handle(
@@ -90,17 +198,12 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> AudioTranscriptionsHandler
   auto route_ctx = InvocationContext::Direct(GetUserAgent(request));
   auto tracker = std::make_unique<ActionTracker>(Action::kOpenAIAudioTranscribe, ctx_.telemetry, route_ctx);
 
-  auto body_str = request->readBodyToString();
-  if (!body_str || body_str->empty()) {
-    tracker->SetStatus(ActionStatus::kClientError);
-    return ErrorResponse(Status::CODE_400, "Empty request body");
-  }
-
-  // 1. Parse & validate
   AudioTranscriptionRequest req;
-  if (auto err = ParseAndValidateRequest(body_str->c_str(), req)) {
+  Request session_request;
+  HttpRequestBody body(*request);
+  if (auto err = ParseAndValidateRequest(*request, body, req, session_request)) {
     tracker->SetStatus(ActionStatus::kClientError);
-    return err;
+    return body.Reject(std::move(err));
   }
 
   bool stream = req.stream.value_or(false);
@@ -108,36 +211,18 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> AudioTranscriptionsHandler
   ctx_.logger.Log(LogLevel::Debug,
                   fmt::format("HandleAudioTranscriptionRequest: model={} stream={}", req.model, stream));
 
-  // 2. Validate file path
-  try {
-    if (!std::filesystem::exists(req.filename)) {
-      tracker->SetStatus(ActionStatus::kClientError);
-      return ErrorResponse(Status::CODE_400, "Audio file not found", "'" + req.filename + "'");
-    }
-  } catch (const std::filesystem::filesystem_error& ex) {
-    tracker->SetStatus(ActionStatus::kClientError);
-    return ErrorResponse(Status::CODE_400, "Invalid file path", ex.what());
-  }
-
-  // 3. Resolve model
-  std::string model_name = req.model;
   Model* model = nullptr;
   GenAIModelInstance* loaded = nullptr;
-  if (auto err = ResolveModel(model_name, model, loaded)) {
+  if (auto err = ResolveModel(req.model, model, loaded)) {
     tracker->SetStatus(ActionStatus::kClientError);
     return err;
   }
 
-  tracker->SetModelId(model_name);
-
-  // 4. Build an OPENAI_JSON-tagged TEXT request item — pass original body directly
-  Request session_request;
-  BuildOpenAIJsonRequest(body_str->c_str(), session_request);
+  tracker->SetModelId(req.model);
 
   // The session and the inference it drives are indirect children of this route.
   auto session_ctx = route_ctx.AsIndirect();
 
-  // 5. Dispatch to streaming or non-streaming
   try {
     auto session = CreateSessionWithTelemetry<AudioSession>(*model, *loaded, ctx_, session_ctx);
 
@@ -151,12 +236,8 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> AudioTranscriptionsHandler
       return response;
     }
   } catch (const std::exception& ex) {
-    if (tracker) {
-      tracker->RecordException(ex);
-    }
-
-    ctx_.logger.Log(LogLevel::Error, fmt::format("Audio transcription inference failed: {}", ex.what()));
-    return ErrorResponse(Status::CODE_500, "Inference failed", ex.what());
+    const auto [status, message] = RecordAudioError(ex, tracker.get(), ctx_.logger);
+    return ErrorResponse(status, message);
   } catch (...) {
     ctx_.logger.Log(LogLevel::Error, "Audio transcription failed with unknown exception type");
     return ErrorResponse(Status::CODE_500, "Inference failed", "Unknown error");
@@ -244,15 +325,10 @@ std::shared_ptr<HttpRequestHandler::OutgoingResponse> AudioTranscriptionsHandler
         route_tracker->SetStatus(ActionStatus::kSuccess);
       }
     } catch (const std::exception& ex) {
-      logger.Log(LogLevel::Error, fmt::format("Audio streaming transcription failed: {}", ex.what()));
-
       // Push error to stream so client doesn't hang
-      nlohmann::json error = {{"error", {{"message", ex.what()}}}};
+      const auto [status, message] = RecordAudioError(ex, route_tracker.get(), logger);
+      nlohmann::json error = {{"error", {{"message", message}, {"type", ErrorTypeForStatus(status)}}}};
       stream->Push("data: " + error.dump() + "\n\n");
-
-      if (route_tracker) {
-        route_tracker->RecordException(ex);
-      }
     }
 
     stream->Finish();
