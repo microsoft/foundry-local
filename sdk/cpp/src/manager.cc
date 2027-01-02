@@ -25,6 +25,7 @@
 #include "ep_detection/ep_types.h"
 #include "ep_detection/runtime_version_info.h"
 #if FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS
+#include "ep_detection/mlx_ep_bootstrapper.h"
 #include "ep_detection/webgpu_ep_bootstrapper.h"
 #endif
 #include "exception.h"
@@ -372,6 +373,9 @@ Manager::Manager(const Configuration& config) : config_(config) {
 #if defined(__aarch64__)
   // macOS uses ORT's built-in WebGPU provider, never the separately downloaded plugin.
   bootstrappers.push_back(std::make_unique<BuiltInWebGpuEpBootstrapper>(*ort_api_, *ort_env_, *logger_));
+  if (const auto mlx_library = Utils::GetPathEnv(kMlxEpLibraryEnv); mlx_library && !mlx_library->empty()) {
+    bootstrappers.push_back(std::make_unique<MlxEpBootstrapper>(PathFromUtf8(*mlx_library), register_ep));
+  }
 #endif
 #else
   // Avoid downloading WebGPU when ORT's pre-registration hardware inventory has no GPU.

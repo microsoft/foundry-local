@@ -864,6 +864,14 @@ manager.DownloadAndRegisterEps({}, [](std::string_view name, float percent) {
 });
 ```
 
+On Apple silicon, set `FOUNDRY_LOCAL_MLX_EP_LIBRARY` to the absolute path of
+`libonnxruntime_mlx_ep.dylib` **before** creating the manager (or starting the
+Foundry daemon). The plug-in's MLX dependencies must be resolvable by macOS.
+`DownloadAndRegisterEps` registers that local library as `MLXExecutionProvider`;
+there is no MLX download endpoint yet. In a compatible local GenAI model package,
+select `MLXExecutionProvider` in `genai_config.json` and retain the model's
+provider options and Engine settings.
+
 ### Start the embedded web service
 
 ```cpp

@@ -387,10 +387,13 @@ GenAIModelInstance::GenAIModelInstance(std::string model_id,
                      "failed to create OGA config for model ", model_id_, ": ", e.what());
   }
 
-  // Every explicit EP overrides the main decoder provider from genai_config.json. CPU is OGA's default when the
+  // Explicit EP selections override the main decoder provider from genai_config.json unless the model already
+  // configures the selected MLX plugin. Keep that plugin's provider options intact. CPU is OGA's default when the
   // provider list is empty, and EPtoGenAI intentionally has no CPU name, so CPU clears the list without appending a
   // provider. DFlash has separate provider options and is not changed by these main decoder overrides.
-  if (ep_ != ExecutionProvider::kDefault) {
+  const bool use_configured_mlx = ep_ == ExecutionProvider::kMLX &&
+                                  genai_config_.DefaultProviderView() == EPUtils::EPtoGenAI(ep_);
+  if (ep_ != ExecutionProvider::kDefault && !use_configured_mlx) {
     try {
       logger_.Log(LogLevel::Information,
                   fmt::format("model {} applying explicit main decoder EP override: {}", model_id_,

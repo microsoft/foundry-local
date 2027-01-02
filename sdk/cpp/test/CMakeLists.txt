@@ -197,6 +197,7 @@ if(FOUNDRY_LOCAL_HAS_EP_BOOTSTRAPPERS)
     target_sources(foundry_local_tests PRIVATE
         internal_api/cuda_ep_bootstrapper_test.cc
         internal_api/ep_bundle_installer_test.cc
+        internal_api/mlx_ep_bootstrapper_test.cc
         internal_api/nvml_gpu_detector_test.cc
         internal_api/webgpu_ep_bootstrapper_test.cc
     )
